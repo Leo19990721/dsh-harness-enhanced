@@ -5,6 +5,7 @@ window.__ModuleLoader__.load({
     /* __FAILED_MESSAGE_UI__ */
     /* __DIRECTORY_LINK_CLIENT__ */
     /* __SUBAGENT_UI_CLIENT__ */
+    /* __COPY_TOOLTIP_CLIENT__ */
 
     const overflow = 'button[type="button"][data-row-key^="overflow:"][aria-expanded]';
     const listArea = '[data-sidebar-list-area]';
@@ -131,6 +132,7 @@ window.__ModuleLoader__.load({
       inject: ['slots'],
       apply(ctx) {
         ctx.effect(() => attach(window), 'harness-enhanced: expand remaining sessions');
+        ctx.effect(() => attachCopyTooltip(window), 'harness-enhanced: dismiss stale code copy tooltips');
         hideSidebarMore(ctx.slots);
         ctx.inject(['slots', 'sessions', 'connection', 'locale', 'contextMenus'], scope => {
           scope.effect(() => attachDirectoryLinks(scope), 'harness-enhanced: local Chat links');

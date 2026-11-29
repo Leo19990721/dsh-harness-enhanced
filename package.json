@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-harness-enhanced",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "private": true,
   "type": "module",
   "description": "Expand sessions, simplify the sidebar, recover unsent text, compact context by route, auto-allow live models for subagents, surface unfinished goals, and improve subagent list and model visibility.",

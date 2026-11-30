@@ -16,7 +16,7 @@
 
 | 插件名 | 目标版本 | 文件名 | 下载地址 |
 | --- | --- | --- | --- |
-| `dsh-subscriptions-enhanced` | `0.4.19` | `dsh-subscriptions-enhanced-0.4.19.tgz` | `https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/download/v0.4.19/dsh-subscriptions-enhanced-0.4.19.tgz` |
+| `dsh-subscriptions-enhanced` | `0.4.21` | `dsh-subscriptions-enhanced-0.4.21.tgz` | `https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/download/v0.4.21/dsh-subscriptions-enhanced-0.4.21.tgz` |
 | `@local/dsh-toolbox-enhanced` | `0.1.8` | `dsh-toolbox-enhanced-0.1.8.tgz` | `https://github.com/Leo19990721/dsh-toolbox-enhanced/releases/download/v0.1.8/dsh-toolbox-enhanced-0.1.8.tgz` |
 | `@local/dsh-harness-enhanced` | `0.1.12` | `local-dsh-harness-enhanced-0.1.12.tgz` | `https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/v0.1.12/local-dsh-harness-enhanced-0.1.12.tgz` |
 

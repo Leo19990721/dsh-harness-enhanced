@@ -16,9 +16,11 @@
 
 | 插件名 | 目标版本 | 文件名 | 下载地址 |
 | --- | --- | --- | --- |
-| `dsh-subscriptions-enhanced` | `0.4.23` | `dsh-subscriptions-enhanced-0.4.23.tgz` | `https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/download/v0.4.23/dsh-subscriptions-enhanced-0.4.23.tgz` |
+| `dsh-subscriptions-enhanced` | `0.4.24` | `dsh-subscriptions-enhanced-0.4.24.tgz` | `https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/download/v0.4.24/dsh-subscriptions-enhanced-0.4.24.tgz` |
 | `@local/dsh-toolbox-enhanced` | `0.1.8` | `dsh-toolbox-enhanced-0.1.8.tgz` | `https://github.com/Leo19990721/dsh-toolbox-enhanced/releases/download/v0.1.8/dsh-toolbox-enhanced-0.1.8.tgz` |
 | `@local/dsh-harness-enhanced` | `0.1.12` | `local-dsh-harness-enhanced-0.1.12.tgz` | `https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/v0.1.12/local-dsh-harness-enhanced-0.1.12.tgz` |
+
+   订阅增强 [v0.4.24](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/tag/v0.4.24)（[提交 `ff484c1`](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/commit/ff484c101dc791054c958ed6b28a4efeb7632e4e)）的归档 SHA-256 为 `8fdbbda854d8f2819b26c1d11634f502c2c3e414917e852ab76447d79b18618d`。本机已安装插件可经 DSH V4 原生队列唤醒 owner 已交互过的 Antigravity 根会话（`google.allowPluginReminders` 默认开启，可热关闭）；README 同步澄清 `codexTaste.enabled` 的生效时点。
 
 3. **只升级，不降级**。按语义版本（SemVer）比较，不按字符串排序（如 `0.4.9` 低于 `0.4.15`）：
    - 未安装（既无依赖记录，也无安装清单），或实装版本低于表中版本：安装或升级到表中版本。

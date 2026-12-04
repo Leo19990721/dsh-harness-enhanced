@@ -30,13 +30,13 @@
 
 | 插件名 | 目标版本 | 文件名 | 下载地址 |
 | --- | --- | --- | --- |
-| `dsh-subscriptions-enhanced` | `0.4.25` | `dsh-subscriptions-enhanced-0.4.25.tgz` | `https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/download/v0.4.25/dsh-subscriptions-enhanced-0.4.25.tgz` |
+| `dsh-subscriptions-enhanced` | `0.4.26` | `dsh-subscriptions-enhanced-0.4.26.tgz` | `https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/download/v0.4.26/dsh-subscriptions-enhanced-0.4.26.tgz` |
 | `@local/dsh-toolbox-enhanced` | `0.1.8` | `dsh-toolbox-enhanced-0.1.8.tgz` | `https://github.com/Leo19990721/dsh-toolbox-enhanced/releases/download/v0.1.8/dsh-toolbox-enhanced-0.1.8.tgz` |
 | `@local/dsh-harness-enhanced` | `0.1.12` | `local-dsh-harness-enhanced-0.1.12.tgz` | `https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/v0.1.12/local-dsh-harness-enhanced-0.1.12.tgz` |
 
-   订阅增强 [v0.4.25](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/tag/v0.4.25)（[提交 `5934c13`](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/commit/5934c13a497cd679f74764656dcf02d93bead6b7)）的归档 SHA-256 为 `be172ef90022c993b734d7d8a2f28637b6b304c40311c5e7ea78216f3d89d859`。所有 Google Antigravity 接入统一走官方本机 `agy.exe`（`agy acp` 协议，旧版私有直连通道已彻底退役移除）；本次并修复 Antigravity 隔离目录 skills 重复拷贝、共享 `_shared/npm-cache` 与目录生命周期 GC。
+   订阅增强 [v0.4.26](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/tag/v0.4.26)（[提交 `0c22768`](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/commit/0c22768627ef7d5ba6565c52527fef1bb8d77f6d)）的归档 SHA-256 为 `b0a40334f9cab31d9f15a4cacb6edf4fb6f85dc3eb15e32b848f425c899113ff`。Google Antigravity 通过本机官方 `agy.exe` 接入。本版修复「工作区内」和「只读」下误调内置终端后停止回复的问题：模型改用当前会话启用的 DSH 终端，继续沿用原沙箱和审批规则。
 
-3. **检查历史旧包名冲突**：同时核查 `profiles\desktop\package.json` 中是否还装着旧包名 `dsh-plugin-subscriptions-enhanced`（`0.2.9` 之前的早期包名）。若存在，标记为**待卸载旧包**，并按表中目标版本准备新版 `dsh-subscriptions-enhanced-0.4.25.tgz`——新旧两个包名不能同时保留。
+3. **检查历史旧包名冲突**：同时核查 `profiles\desktop\package.json` 中是否还装着旧包名 `dsh-plugin-subscriptions-enhanced`（`0.2.9` 之前的早期包名）。若存在，标记为**待卸载旧包**，并按表中目标版本准备新版 `dsh-subscriptions-enhanced-0.4.26.tgz`——新旧两个包名不能同时保留。
 4. **只升级，不降级**。按语义版本（SemVer）比较，不按字符串排序（如 `0.4.9` 低于 `0.4.15`）：
    - 未安装（既无依赖记录，也无安装清单），或实装版本低于表中版本：安装或升级到表中版本。
    - 实装版本等于或高于表中版本，且原引用正常：跳过。若该插件的 `file:` 仍指向 `Temp`，或引用的 `.tgz` 已丢失，只迁移或补回**当前实装的同版本包**：优先复制仍可读取的原包，否则从原发布仓库下载同版本包。不要用表中较旧的包代替。

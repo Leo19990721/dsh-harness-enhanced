@@ -30,13 +30,13 @@
 
 | 插件名 | 目标版本 | 文件名 | 下载地址 |
 | --- | --- | --- | --- |
-| `dsh-subscriptions-enhanced` | `0.4.26` | `dsh-subscriptions-enhanced-0.4.26.tgz` | `https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/download/v0.4.26/dsh-subscriptions-enhanced-0.4.26.tgz` |
+| `dsh-subscriptions-enhanced` | `0.4.27` | `dsh-subscriptions-enhanced-0.4.27.tgz` | `https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/download/v0.4.27/dsh-subscriptions-enhanced-0.4.27.tgz` |
 | `@local/dsh-toolbox-enhanced` | `0.1.8` | `dsh-toolbox-enhanced-0.1.8.tgz` | `https://github.com/Leo19990721/dsh-toolbox-enhanced/releases/download/v0.1.8/dsh-toolbox-enhanced-0.1.8.tgz` |
 | `@local/dsh-harness-enhanced` | `0.1.12` | `local-dsh-harness-enhanced-0.1.12.tgz` | `https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/v0.1.12/local-dsh-harness-enhanced-0.1.12.tgz` |
 
-   订阅增强 [v0.4.26](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/tag/v0.4.26)（[提交 `0c22768`](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/commit/0c22768627ef7d5ba6565c52527fef1bb8d77f6d)）的归档 SHA-256 为 `b0a40334f9cab31d9f15a4cacb6edf4fb6f85dc3eb15e32b848f425c899113ff`。Google Antigravity 通过本机官方 `agy.exe` 接入。本版修复「工作区内」和「只读」下误调内置终端后停止回复的问题：模型改用当前会话启用的 DSH 终端，继续沿用原沙箱和审批规则。
+   订阅增强 [v0.4.27](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/tag/v0.4.27)（[提交 `c423d1c`](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/commit/c423d1c183b7d1406a54fd5868f1407e96714aa9)）的归档 SHA-256 为 `1a36a3c4ecbe65a1d5b9aa56368ac1439b42adf8b06b3963b83c0c3bfd3ff5b7`。Google Antigravity 通过本机官方 `agy.exe` 接入。先开 DSH、后开代理时能自动恢复模型；「工作区内」和「只读」可直接读取权限范围内的文件，并在同一会话复读已上传附件和对话归档。修改文件仍遵守原有沙箱和审批。
 
-3. **检查历史旧包名冲突**：同时核查 `profiles\desktop\package.json` 中是否还装着旧包名 `dsh-plugin-subscriptions-enhanced`（`0.2.9` 之前的早期包名）。若存在，标记为**待卸载旧包**，并按表中目标版本准备新版 `dsh-subscriptions-enhanced-0.4.26.tgz`——新旧两个包名不能同时保留。
+3. **检查历史旧包名冲突**：同时核查 `profiles\desktop\package.json` 中是否还装着旧包名 `dsh-plugin-subscriptions-enhanced`（`0.2.9` 之前的早期包名）。若存在，标记为**待卸载旧包**，并按表中目标版本准备新版 `dsh-subscriptions-enhanced-0.4.27.tgz`——新旧两个包名不能同时保留。
 4. **只升级，不降级**。按语义版本（SemVer）比较，不按字符串排序（如 `0.4.9` 低于 `0.4.15`）：
    - 未安装（既无依赖记录，也无安装清单），或实装版本低于表中版本：安装或升级到表中版本。
    - 实装版本等于或高于表中版本，且原引用正常：跳过。若该插件的 `file:` 仍指向 `Temp`，或引用的 `.tgz` 已丢失，只迁移或补回**当前实装的同版本包**：优先复制仍可读取的原包，否则从原发布仓库下载同版本包。不要用表中较旧的包代替。
@@ -121,5 +121,6 @@ pause
 - `agy.exe` 是否原本就绪或本次已补装；
 - 哪些插件需要安装、升级、同版本迁移或卸载旧包名，哪些已达目标版本或更高、无需处理；
 - `AGENTS.md` 是否有更新；
+- 如本机使用 FlClash 或 Clash Party，建议让代理开机自启。订阅增强 `v0.4.27` 也支持先开 DSH、后开代理时自动恢复模型；
 - 若生成了桌面 `更新DSH插件.cmd`，提醒用户：**彻底退出 DSH Desktop（含右下角托盘图标）→ 双击桌面的 `更新DSH插件.cmd` → 跑完关闭窗口再手动重开 DSH**（桌面脚本用完可直接删除；`%USERPROFILE%\.dsh\plugin-packages\` 下的 `.tgz` 请保留勿删）；
 - 若本次刚补装了 `agy.exe` 或从早年旧版订阅插件升级，另提醒用户：重开 DSH 后原有旧版 Antigravity 直连账号会自动停用，打开 **「设置 → 模型 → 订阅账号 → Google Antigravity」点「登录」** 走一次官方授权即可（普通聊天模式就能直接选 Gemini 和 Antigravity Claude）。

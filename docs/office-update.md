@@ -23,11 +23,11 @@
 
 | 插件名 | 目标版本 | 文件名 | 下载地址 |
 | --- | --- | --- | --- |
-| `dsh-subscriptions-enhanced` | `0.4.29` | `dsh-subscriptions-enhanced-0.4.29.tgz` | [下载](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/download/v0.4.29/dsh-subscriptions-enhanced-0.4.29.tgz) |
+| `dsh-subscriptions-enhanced` | `0.4.30` | `dsh-subscriptions-enhanced-0.4.30.tgz` | [下载](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/download/v0.4.30/dsh-subscriptions-enhanced-0.4.30.tgz) |
 | `@local/dsh-toolbox-enhanced` | `0.1.8` | `dsh-toolbox-enhanced-0.1.8.tgz` | [下载](https://github.com/Leo19990721/dsh-toolbox-enhanced/releases/download/v0.1.8/dsh-toolbox-enhanced-0.1.8.tgz) |
 | `@local/dsh-harness-enhanced` | `0.1.12` | `local-dsh-harness-enhanced-0.1.12.tgz` | [下载](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/v0.1.12/local-dsh-harness-enhanced-0.1.12.tgz) |
 
-   订阅增强 [v0.4.29](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/tag/v0.4.29) 的安装包为 `343,815` 字节，SHA-256 为 `91af91fd3728927b14dcdeb57d0f1cb7c98cfb1a32d8096b07393a2604ef7772`。受限模式会把越界文件操作和被拦截命令的原因返回给模型，避免误调用后整轮没有正文。此版也修复了 Windows 11 未开开发者模式时续聊可能找不到技能的问题。
+   订阅增强 [v0.4.30](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/tag/v0.4.30) 的安装包为 `344,498` 字节，SHA-256 为 `f9d55afe7c061f1cffc05ca22180e3bd7e0aa8d734aedf535b4fdf14a7c528a7`。此版修复 Antigravity 空闲关闭超时后会话锁死的问题；旧进程退出并释放会话目录后，在原会话重新发送即可续聊。
 
 3. **检查历史旧包名冲突**：同时核查 `profiles\desktop\package.json` 中是否还装着旧包名 `dsh-plugin-subscriptions-enhanced`（`0.2.9` 之前的早期包名）。若存在，标记为**待卸载旧包**，并按表中规则准备新版 `dsh-subscriptions-enhanced`；新旧两个包名不要同时保留。
 4. **只升级，不降级**。按语义版本（SemVer）比较，不按字符串排序（如 `0.4.9` 低于 `0.4.15`）：
@@ -35,7 +35,7 @@
    - 实装版本等于或高于表中版本，且原引用正常：跳过。若该插件的 `file:` 仍指向 `Temp`，或引用的 `.tgz` 已丢失，只迁移或补回**当前实装的同版本包**：优先复制仍可读取的原包，否则从原发布仓库下载同版本包。不要用表中较旧的包代替。
    - 有依赖记录但查不到实装版本时，不要当作未安装；先用原包清单或锁文件确认版本。若仍无法确认版本，或需要修复的 `file:` 引用找不到同版本包，说明具体问题，不生成可能降级或因缺包而失败的脚本。
 5. 表中固定版本可用 [README 的免克隆命令](../README.md#windows-批量部署)去掉 `-Install` 后暂存；该命令不修改 profile。若手工下载同版本迁移包，先保存为 `%USERPROFILE%\.dsh\plugin-packages\<文件名>.part`，用 `Invoke-WebRequest -UseBasicParsing -MaximumRedirection 5 -TimeoutSec 120`：
-   - 以 GitHub Release API 的 SHA-256 和大小核对归档；如果同时发布 `.sha256`，还要和该文件的摘要一致。订阅增强 `0.4.29` 必须与上列固定值一致。
+   - 以 GitHub Release API 的 SHA-256 和大小核对归档；如果同时发布 `.sha256`，还要和该文件的摘要一致。订阅增强 `0.4.30` 必须与上列固定值一致。
    - 用系统自带 `tar.exe -xOzf "<.part路径>" package/package.json` 解析 JSON，核对 `name`、`version` 和非空的 `dsh.bundle.patch`；迁移必须核对当前实装版本。通过后再改名为 `.tgz`；失败则删除该 `.part`，先解决失败原因再更新插件。
 
 ---

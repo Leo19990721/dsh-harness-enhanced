@@ -4,7 +4,7 @@
 
 | 用途 | 参数 | 安装内容 |
 | --- | --- | --- |
-| **办公/领导推荐** | `-Profile office`（默认） | `dsh-toolbox-ui`、`dsh-windows-mcp`、`dshmarket`；Harness Enhanced `0.1.12`、Toolbox Enhanced `0.1.8`、Subscriptions Enhanced `0.4.29`。不安装手机远程。 |
+| **办公/领导推荐** | `-Profile office`（默认） | `dsh-toolbox-ui`、`dsh-windows-mcp`、`dshmarket`；Harness Enhanced `0.1.12`、Toolbox Enhanced `0.1.8`、Subscriptions Enhanced `0.4.30`。不安装手机远程。 |
 | **个人全量** | `-Profile full` | 办公 6 件套，再加 `ds-harness-remote` 和 Remote Enhanced `0.1.15`。 |
 
 **先打开 Desktop 一次，等主界面加载完，再从右下角托盘彻底退出。** 可先查看[安装脚本](docs/install-plugins.ps1)和[共用脚本](docs/desktop-deploy-common.ps1)。不克隆仓库，直接在 Windows 自带的 **Windows PowerShell 5.1** 粘贴运行：

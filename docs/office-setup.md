@@ -1,6 +1,6 @@
 # DSH 办公电脑安装手册
 
-默认安装办公 6 件套：`dsh-toolbox-ui`、`dsh-windows-mcp`、`dshmarket`，加上 Harness Enhanced `0.1.12`、Toolbox Enhanced `0.1.8`、Subscriptions Enhanced `0.4.29`。办公版不装手机远程。已有办公环境请走[增量更新](office-update.md)，别用首次安装覆盖较新的版本。
+默认安装办公 6 件套：`dsh-toolbox-ui`、`dsh-windows-mcp`、`dshmarket`，加上 Harness Enhanced `0.1.12`、Toolbox Enhanced `0.1.8`、Subscriptions Enhanced `0.4.30`。办公版不装手机远程。已有办公环境请走[增量更新](office-update.md)，别用首次安装覆盖较新的版本。
 
 ## 1. 先启动一次 Desktop
 
@@ -31,7 +31,7 @@ if ($pluginExit -ne 0 -or $playwrightExit -ne 0) {
 
 `-ExecutionPolicy Bypass` 仅对本次子进程生效，不改系统执行策略。如需指定自定义 Desktop 安装目录，可分别给两条命令加 `-DesktopInstallDir`，传软件目录（含 `DeepSeek Harness.exe`），不要填 profile 目录。
 
-安装脚本先核对 GitHub Release SHA-256、已发布的 `.sha256` 和包清单；订阅增强 `v0.4.29` 的固定 SHA-256 是 `91af91fd3728927b14dcdeb57d0f1cb7c98cfb1a32d8096b07393a2604ef7772`。请保留 `%USERPROFILE%\.dsh\plugin-packages` 里的 `.tgz`，后续更新会用到。Playwright 优先使用电脑上已有的 Chrome，找不到时用 Microsoft Edge，不下载额外浏览器；它单独使用 `%USERPROFILE%\.dsh\browser-profiles\playwright`，不会共用日常浏览器登录态。脚本保留已有的 `playwright` 配置。
+安装脚本先核对 GitHub Release SHA-256、已发布的 `.sha256` 和包清单；订阅增强 `v0.4.30` 的固定 SHA-256 是 `f9d55afe7c061f1cffc05ca22180e3bd7e0aa8d734aedf535b4fdf14a7c528a7`。请保留 `%USERPROFILE%\.dsh\plugin-packages` 里的 `.tgz`，后续更新会用到。Playwright 优先使用电脑上已有的 Chrome，找不到时用 Microsoft Edge，不下载额外浏览器；它单独使用 `%USERPROFILE%\.dsh\browser-profiles\playwright`，不会共用日常浏览器登录态。脚本保留已有的 `playwright` 配置。
 
 <details>
 <summary>手工分步安装</summary>
@@ -53,7 +53,7 @@ if ($pluginExit -ne 0 -or $playwrightExit -ne 0) {
    $archives = @(
        (Join-Path $pkgs 'local-dsh-harness-enhanced-0.1.12.tgz'),
        (Join-Path $pkgs 'dsh-toolbox-enhanced-0.1.8.tgz'),
-       (Join-Path $pkgs 'dsh-subscriptions-enhanced-0.4.29.tgz')
+       (Join-Path $pkgs 'dsh-subscriptions-enhanced-0.4.30.tgz')
    )
    & $cli plugin --profile desktop add --ignore-scripts @archives
    if ($LASTEXITCODE -ne 0) { throw '增强插件安装失败。' }

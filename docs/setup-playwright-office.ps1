@@ -12,7 +12,7 @@ Optional DeepSeek Harness program installation directory.
 param([string]$DesktopInstallDir)
 
 $ErrorActionPreference = 'Stop'
-if ($env:OS -ne 'Windows_NT') { throw '此脚本用于 Windows Desktop。' }
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw '此脚本用于 Windows Desktop。' }
 . (Join-Path $PSScriptRoot 'desktop-deploy-common.ps1')
 $dshHome = Get-DshHome
 $desktopRoot = Get-DesktopInstallDir $DesktopInstallDir

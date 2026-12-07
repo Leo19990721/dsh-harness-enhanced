@@ -20,7 +20,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if ($env:OS -ne 'Windows_NT') { throw '此脚本用于 Windows Desktop。' }
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw '此脚本用于 Windows Desktop。' }
 $tar = Get-Command tar.exe -CommandType Application -ErrorAction SilentlyContinue
 if (-not $tar) { throw '找不到 Windows 自带的 tar.exe，无法核对插件包。' }
 . (Join-Path $PSScriptRoot 'desktop-deploy-common.ps1')

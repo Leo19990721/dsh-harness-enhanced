@@ -1,16 +1,26 @@
 # Harness Enhanced
 
-## 快速安装
+## Windows 批量部署
 
-在 GitHub 用户 `Leo19990721` 的 [Harness Enhanced v0.1.12 Release](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/v0.1.12) 下载 `local-dsh-harness-enhanced-0.1.12.tgz`（不要选 Source code 压缩包）。在 DSH 「插件 → 添加插件」粘贴该 `.tgz` 的绝对路径即可，不需要把网页或下载链接的内容直接传给命令行执行。适配基准为 DSH `0.2.2-rc.5`。
+| 用途 | 参数 | 安装内容 |
+| --- | --- | --- |
+| **办公/领导推荐** | `-Profile office`（默认） | `dsh-toolbox-ui`、`dsh-windows-mcp`、`dshmarket`；Harness Enhanced `0.1.12`、Toolbox Enhanced `0.1.8`、Subscriptions Enhanced `0.4.29`。不安装手机远程。 |
+| **个人全量** | `-Profile full` | 办公 6 件套，再加 `ds-harness-remote` 和 Remote Enhanced `0.1.15`。 |
 
-办公工作规则见 [办公版 AGENTS.md](docs/office-AGENTS.md)。Windows 批量部署用 [install-plugins.ps1](docs/install-plugins.ps1)：默认只下载、校验并暂存四个版本固定的安装包。若确认要安装，请先完全退出 Desktop，再加 `-Install`；脚本不会自动打开 Desktop。
-
-不克隆仓库时，可先[查看脚本](docs/install-plugins.ps1)，再用 PowerShell 7 运行下面一行。去掉 `-Install` 即只下载和校验。
+**先打开 Desktop 一次，等主界面加载完，再从右下角托盘彻底退出。** 可先查看[安装脚本](docs/install-plugins.ps1)和[共用脚本](docs/desktop-deploy-common.ps1)。不克隆仓库，直接在 Windows 自带的 **Windows PowerShell 5.1** 粘贴运行：
 
 ```powershell
-$script = Join-Path (Get-Location).Path ('dsh-install-plugins-' + [Guid]::NewGuid().ToString('N') + '.ps1'); Invoke-WebRequest -ErrorAction Stop 'https://raw.githubusercontent.com/Leo19990721/dsh-harness-enhanced/v0.1.12/docs/install-plugins.ps1' -OutFile $script; & $script -Install
+$ErrorActionPreference = 'Stop'
+$setup = Join-Path $env:TEMP ('dsh-office-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $setup | Out-Null
+Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/Leo19990721/dsh-harness-enhanced/main/docs/install-plugins.ps1' -OutFile (Join-Path $setup 'install-plugins.ps1')
+Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/Leo19990721/dsh-harness-enhanced/main/docs/desktop-deploy-common.ps1' -OutFile (Join-Path $setup 'desktop-deploy-common.ps1')
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'install-plugins.ps1') -Install -Profile office
 ```
+
+`-ExecutionPolicy Bypass` 只作用于这次子进程，便于运行刚下载的脚本，不改系统策略。去掉 `-Install` 只下载并校验 `.tgz`；包存放在 `%USERPROFILE%\.dsh\plugin-packages`，安装后请保留。浏览器配置、桌控初始化和验收见[办公部署手册](docs/office-setup.md)；已有办公环境请用[增量更新指南](docs/office-update.md)，避免降级。
+
+只装本仓库的 Harness Enhanced 时，从 [v0.1.12 Release](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/v0.1.12) 下载 `local-dsh-harness-enhanced-0.1.12.tgz`（不要选 Source code），在「插件 → 添加插件」粘贴该 `.tgz` 的绝对路径。适配基准为 DSH `0.2.2-rc.5`。
 
 ## 代码块复制提示
 

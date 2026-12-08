@@ -1,0 +1,317 @@
+import { setImmediate as checkpoint, setTimeout as delay } from 'node:timers/promises';
+
+export const REPORT_SOURCE = 'plugin:harness-enhanced';
+const REMOTE_REASONS = new Map([
+  ['approval/request', 'approval_pending'],
+  ['user-questions/request', 'question_pending'],
+]);
+
+function* ownEventsBackwards(session) {
+  // Session.seq is the next append position, unlike SessionQuery.cursor.
+  for (let seq = session.seq - 1; seq >= session.inheritedEventCount; seq--) yield session.eventAt(seq);
+}
+
+export function isReportTurn(session) {
+  let receipt = false;
+  for (const event of ownEventsBackwards(session)) {
+    if (event.type === 'turn/end') return false;
+    if (event.type === 'turn/start') return receipt;
+    if (event.type === 'user/message' && event.data.source.kind === REPORT_SOURCE) receipt = true;
+  }
+  return false;
+}
+
+export function hasReport(session, id) {
+  for (const event of ownEventsBackwards(session)) {
+    if (event.type === 'user/message' && event.data.id === id) return true;
+    if (event.type === 'agent/inbox/spliced' && event.data.inserted.some(message => message.id === id)) return true;
+  }
+  return false;
+}
+
+// Native stop can keep the inbox. A wake that can execute again changes the
+// Agent to running synchronously (or is held by native maintenance).
+function stoppedWithInbox(session) {
+  for (const event of ownEventsBackwards(session)) {
+    if (event.type === 'turn/start') return false;
+    if (event.type === 'turn/end') {
+      const { reason } = event.data;
+      return reason.kind === 'aborted' && ['user', 'parent', 'disposed'].includes(reason.reason.kind);
+    }
+  }
+  return false;
+}
+
+function* ancestry(agent, get) {
+  const seen = new Set();
+  let header = agent.session.header;
+  for (;;) {
+    if (seen.has(header.id)) return;
+    seen.add(header.id);
+    yield header;
+    if (header.origin !== 'subagent' || !header.parentSession) return;
+    const id = header.parentSession;
+    header = get('agents').get(id)?.session.header ?? get('sessions')?.get(id)?.header;
+    if (!header) { yield { id, unknown: true }; return; }
+  }
+}
+
+export function rootOf(agent, get) {
+  if (agent.session.header.origin === 'subagent' && typeof get('subagents')?.rootOf === 'function') {
+    return get('subagents').rootOf(agent).id;
+  }
+  for (const header of ancestry(agent, get)) {
+    if (!header.unknown && header.origin !== 'subagent') return header.id;
+  }
+  throw new Error('Cannot identify the original root session');
+}
+
+// An abort ends observation, not the underlying native operation.
+export async function observeUntil(promise, signal) {
+  const abort = Promise.withResolvers();
+  const stop = () => abort.reject(signal.reason);
+  signal.addEventListener('abort', stop, { once: true });
+  if (signal.aborted) stop();
+  try { return await Promise.race([promise, abort.promise]); }
+  finally { signal.removeEventListener('abort', stop); }
+}
+
+export function upgradeActivity(get, on, warn) {
+  let revision = 0;
+  const pulse = () => { revision++; };
+  const agents = () => get('agents').list();
+  const confirmations = new WeakMap();
+  const trees = new WeakMap();
+  const external = new Map();
+  let activeHolds;
+
+  on('agent/status', ({ status }) => { if (status === 'running') pulse(); }, { global: true });
+  get('sessionProjections')?.onChanged?.((_session, key, value) => {
+    if (key === 'userQuestions' && value.active.some(question => question.state === 'continued')) pulse();
+  });
+  for (const name of ['agent/inbox/inserted', 'agent/created', 'agent/disposed', 'workspace/session-archived', 'workspace/session-unarchiving']) {
+    on(name, pulse, { global: true });
+  }
+  on('subagent/start', ({ local, runId, parentSessionId, id }) => {
+    pulse();
+    if (local === false) external.set(runId, { parentSessionId, id });
+  }, { global: true });
+  on('subagent/end', ({ runId }) => { external.delete(runId); pulse(); }, { global: true });
+  for (const event of REMOTE_REASONS.keys()) {
+    on(event, (_request, next) => { pulse(); return next(); }, { global: true });
+  }
+  const observedJobs = new Map();
+  get('jobs')?.events?.subscribe?.({ owners: 'all' }, ({ type, job }) => {
+    if (type === 'registered' || type === 'stopping') {
+      observedJobs.set(job.id, { id: job.id, owner: job.owner, status: job.status });
+      pulse();
+    } else if (type === 'settled' || type === 'removed') observedJobs.delete(job.id);
+  });
+
+  function scan(roster, held) {
+    const rows = [];
+    const add = (reason, sessionId, agentId) => rows.push({ reason, ...(sessionId && { sessionId }), ...(agentId && { agentId }) });
+    const archived = new Set(get('workspaceRegistry')?.archivedSessionIds);
+    const projections = get('sessionProjections');
+    for (const agent of roster) {
+      if (agent.status !== 'idle') add('agent_busy', agent.id);
+      const parked = archived.size && [...ancestry(agent, get)].some(header => archived.has(header.id));
+      if (!parked) {
+        const { nextTurn, nextStep } = agent.inbox;
+        const stopped = (nextTurn.length || nextStep.length) && agent.status === 'idle'
+          && agent.session.header.origin === 'subagent' && stoppedWithInbox(agent.session);
+        if (!stopped && nextTurn.length) add('inbox_next_turn', agent.id);
+        if (!stopped && nextStep.length) add('inbox_next_step', agent.id);
+        const questions = projections?.snapshot(agent.session, ['userQuestions']).values.userQuestions;
+        if (questions?.active.some(question => question.state === 'continued')) add('question_continued', agent.id);
+      }
+      if (typeof agent.runMaintenance !== 'function') add('agent_maintenance_unavailable', agent.id);
+      if (agent.status === 'idle' && !held?.has(agent)) {
+        const state = confirmations.get(agent)?.state;
+        if (state === 'pending') add('agent_maintenance', agent.id);
+        if (state === 'failed') add('agent_idle_check_failed', agent.id);
+      }
+      const tree = trees.get(agent)?.state;
+      if (tree === 'pending') add('subagent_work', agent.id);
+      if (tree === 'failed') add('subagent_check_failed', agent.id);
+    }
+    for (const { parentSessionId, id } of external.values()) add('subagent_work', parentSessionId, id);
+    const jobs = get('jobs');
+    const liveJobs = new Map(observedJobs);
+    if (typeof jobs?.list === 'function') {
+      for (const id of [undefined, ...roster.map(agent => agent.id)]) {
+        for (const job of jobs.list(id)) {
+          if (job.status === 'running' || job.status === 'stopping') liveJobs.set(job.id, { status: job.status, owner: job.owner ?? id });
+        }
+      }
+    }
+    for (const job of liveJobs.values()) add(`job_${job.status}`, job.owner);
+    for (const event of get('typertGateway')?.getPendingRemoteEvents?.() ?? []) {
+      const reason = REMOTE_REASONS.get(event.event);
+      if (reason) add(reason, undefined, typeof event.agentId === 'string' ? event.agentId : undefined);
+    }
+    return rows;
+  }
+
+  function observe(probes, agent, check) {
+    if (probes.get(agent)?.state === 'pending') return;
+    const record = { state: 'pending' };
+    probes.set(agent, record);
+    void Promise.resolve().then(check).then(
+      joined => { record.state = 'idle'; if (joined === true) pulse(); },
+      () => { record.state = 'failed'; },
+    );
+  }
+
+  async function sample(signal) {
+    const roster = agents();
+    const subagents = get('subagents');
+    const epoch = revision;
+    for (const agent of roster) {
+      if (agent.status === 'idle' && typeof agent.whenIdle === 'function') observe(confirmations, agent, () => agent.whenIdle());
+      if (agent.session.header.origin !== 'subagent' && typeof subagents?.waitForTreeWork === 'function') {
+        observe(trees, agent, () => subagents.waitForTreeWork(agent));
+      }
+    }
+    // Native tree probes join live work, including unpublished starts. Do not
+    // await ongoing work; one checkpoint distinguishes it from an idle probe.
+    await checkpoint(undefined, { signal });
+    const latest = agents();
+    return { roster: latest, active: scan(latest), ticket: epoch === revision && latest.every(agent => roster.includes(agent)) ? revision : undefined };
+  }
+
+  async function claim(ticket, lifetime, operation) {
+    if (ticket !== revision) return;
+    const release = new AbortController();
+    const maintenance = AbortSignal.any([lifetime, release.signal]);
+    const held = new Set(), holds = new Set();
+
+    function reserve(agent) {
+      if (maintenance.aborted || agent.status !== 'idle' || typeof agent.runMaintenance !== 'function') return false;
+      let done;
+      try {
+        done = agent.runMaintenance(async owner => {
+          held.add(agent);
+          try {
+            const stop = AbortSignal.any([owner, maintenance]);
+            if (!stop.aborted) await new Promise(resolve => stop.addEventListener('abort', resolve, { once: true }));
+          } finally { held.delete(agent); }
+        });
+      } catch {
+        return false; // Native work won the maintenance phase.
+      }
+      holds.add(done);
+      void done.then(() => holds.delete(done), error => {
+        holds.delete(done);
+        warn('safe idle upgrade: Agent maintenance failed', error);
+      });
+      return held.has(agent);
+    }
+
+    function releaseMaintenance() {
+      if (activeHolds === held) activeHolds = undefined;
+      release.abort();
+    }
+
+    try {
+      return await operation({
+        releaseMaintenance,
+        async admit(signal, deadline, action) {
+          // Join known work after persisting intent, before our own holds can
+          // make the native subagent tree probe wait on us.
+          const current = await sample(signal);
+          if (signal.aborted || current.ticket !== ticket || current.active.length) return;
+          for (const agent of current.roster) if (!reserve(agent)) return;
+          const latest = agents();
+          const blockers = scan(latest, held);
+          if (maintenance.aborted || signal.aborted || Date.now() >= deadline || ticket !== revision
+            || latest.length !== current.roster.length || latest.some(agent => !held.has(agent)) || blockers.length) return;
+          // No await after the final check. Only this roster is held: an
+          // earlier HMR transaction may create an Agent and await its turn.
+          activeHolds = held;
+          let native;
+          try { native = Promise.resolve(action()); }
+          catch (error) { native = Promise.reject(error); }
+          void native.then(releaseMaintenance, releaseMaintenance);
+          return { native };
+        },
+      });
+    } finally {
+      releaseMaintenance();
+      await Promise.allSettled(holds);
+    }
+  }
+
+  return { sample, claim, active: () => scan(agents(), activeHolds) };
+}
+
+export async function deliverUpgradeReport(batch, { get, freezeMessage, signal, waitMs, flushWaitMs, pollMs, mark }) {
+  const { rootId, reportMessageId } = batch;
+  const end = Date.now() + waitMs;
+  const archived = () => get('workspaceRegistry')?.archivedSessionIds?.includes(rootId);
+  const noDelivery = (status, reason) => batch.report.status === 'enqueued'
+    ? { status: 'enqueued', reason: 'flush_not_available' }
+    : { status, reason };
+  let resolving, intent = false;
+  async function persist(session) {
+    // Persist enqueue evidence before attempting the optional durability barrier.
+    await mark({ status: 'enqueued', reason: 'flush_pending' });
+    const sessions = get('sessions');
+    const timeout = AbortSignal.timeout(flushWaitMs);
+    try {
+      const flushed = await observeUntil(sessions?.flush?.(session), AbortSignal.any([signal, timeout]));
+      return flushed === true ? { status: 'reported' } : { status: 'enqueued', reason: 'flush_not_available' };
+    } catch {
+      signal.throwIfAborted();
+      return { status: 'enqueued', reason: timeout.aborted ? 'flush_timeout' : 'flush_failed' };
+    }
+  }
+  for (;;) {
+    signal.throwIfAborted();
+    if (archived()) return noDelivery('skipped', 'session_archived');
+    let agent = get('agents').get(rootId);
+    const controller = get('sessionController');
+    if (!agent && typeof controller?.resolveAgent === 'function') {
+      if (!resolving) {
+        const probe = resolving = {};
+        void Promise.resolve().then(() => controller.resolveAgent(rootId)).then(
+          result => { probe.result = result; },
+          () => { probe.result = { error: {} }; },
+        );
+      }
+      if (resolving.result?.error?.code === 'session/not-found') return noDelivery('skipped', 'session_not_found');
+      agent = resolving.result?.agent;
+    }
+    if (agent && (agent.id !== rootId || agent.session.header.origin === 'subagent')) return noDelivery('skipped', 'session_not_root');
+    if (agent && batch.report.status !== 'pending' && hasReport(agent.session, reportMessageId)) return persist(agent.session);
+    if (!intent && batch.report.status !== 'pending' && (agent || Date.now() >= end)) {
+      // Neither a prior send intent nor a lost in-memory inbox event authorizes another delivery.
+      return noDelivery('uncertain', 'delivery_unverified');
+    }
+    const ready = () => {
+      const provider = agent?.model?.current?.()?.provider ?? agent?.options?.provider;
+      return provider && (agent.ctx?.get?.('llm') ?? get('llm'))?.listProviders().some(row => row.id === provider);
+    };
+    if (agent && ready() && get('agents').get(rootId) === agent) {
+      if (!intent) { await mark({ status: 'sending' }); intent = true; }
+      signal.throwIfAborted();
+      if (archived()) return { status: 'skipped', reason: 'session_archived' };
+      if (get('agents').get(rootId) === agent && ready()) {
+        const lines = [`插件升级批次 ${batch.id}：${batch.status}`,
+          ...batch.items.map(item => {
+            const detail = safeCode(item.error?.code ?? item.result?.error?.code ?? item.result?.restartReason);
+            return `- ${item.name}@${item.version}：${item.status}${detail ? ` (${detail})` : ''}`;
+          }),
+          ...(batch.blockers?.length ? [`等待原因：${[...new Set(batch.blockers.map(row => row.reason))].join(', ')}`] : [])];
+        const message = freezeMessage({ id: reportMessageId, role: 'user', source: { kind: REPORT_SOURCE }, content: [{ type: 'text', text: lines.join('\n') }] });
+        try { agent.followup(message); }
+        catch { if (!hasReport(agent.session, reportMessageId)) return { status: 'rejected', reason: 'enqueue_rejected' }; }
+        return persist(agent.session);
+      }
+    }
+    if (Date.now() >= end) return { status: 'unavailable', reason: agent ? 'provider_unavailable' : 'session_unavailable' };
+    await delay(Math.min(pollMs, end - Date.now()), undefined, { signal, ref: false });
+  }
+}
+
+export const safeCode = value => typeof value === 'string' && /^[a-z\d_-]{1,80}$/i.test(value) ? value : undefined;

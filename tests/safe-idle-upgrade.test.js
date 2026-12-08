@@ -1,0 +1,483 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { link, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import test from 'node:test';
+import { create as tar } from 'tar';
+import { createSafeIdleUpgrade } from '../safe-idle-upgrade-host.js';
+
+const self = '@local/dsh-harness-enhanced';
+const receiptSource = { kind: 'plugin:harness-enhanced' };
+const trigger = { id: 'human', role: 'user', content: [{ type: 'text', text: 'private prompt' }], source: { kind: 'user' } };
+
+async function until(read, wanted) {
+  const deadline = Date.now() + 5_000;
+  let actual;
+  do {
+    actual = await read();
+    if (wanted(actual)) return actual;
+    await delay(10);
+  } while (Date.now() < deadline);
+  assert.fail(`Expected transition did not occur: ${JSON.stringify(actual)}`);
+}
+
+function agent(id, options = {}) {
+  const log = [{ type: 'turn/start' }, { type: 'user/message', data: trigger }];
+  let busy;
+  const self = {
+    id, status: 'idle', options: { provider: 'ordinary' }, inbox: { nextTurn: [], nextStep: [] },
+    session: { id, header: { id, ...options.header }, inheritedEventCount: 0, get seq() { return log.length; }, eventAt: seq => log[seq] },
+    log, received: [],
+    whenIdle() { return busy ?? Promise.resolve(); },
+    runMaintenance(task) {
+      if (self.status !== 'idle' || busy) throw new Error('already busy');
+      const completed = Promise.withResolvers();
+      busy = completed.promise;
+      return Promise.resolve(task(new AbortController().signal)).finally(() => {
+        busy = undefined;
+        completed.resolve();
+      });
+    },
+    followup(message) {
+      assert.equal(busy, undefined, 'receipt arrived before maintenance released');
+      this.received.push(message);
+      this.inbox.nextTurn.push(message);
+      log.push({ type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, inserted: [message] } });
+    },
+  };
+  return self;
+}
+
+async function setup(t, { install, previous = [], root = agent('root'), quiet = 20, installWaitMs, flushWaitMs = 100, flush = () => true } = {}) {
+  const dir = await mkdtemp(join(await realpath(tmpdir()), 'dsh-safe-idle-'));
+  const dataDir = join(dir, 'data');
+  const profileManifest = join(dir, 'package.json');
+  const dependencies = {};
+  await writeFile(profileManifest, '{}');
+  const live = [root], bundles = [...previous], calls = [], mounts = [], listeners = new Set();
+  const jobs = [], pending = [], providers = [root.options.provider], archived = [], flushed = [], locks = new Set();
+  const hooks = {};
+  const pluginManager = {
+    async listBundles() { return bundles; },
+    async installBundle(spec, options) {
+      calls.push({ spec, options });
+      const result = await (install?.(spec, options, bundles) ?? { changed: true, application: 'applied', stage: 'enable', target: options.expected.name });
+      if (result.application === 'applied') {
+        dependencies[options.expected.name] = `file:${spec}`;
+        await writeFile(profileManifest, JSON.stringify({ dependencies }));
+      }
+      return result;
+    },
+  };
+  const services = {
+    agents: { list: () => [...live], get: id => live.find(agent => agent.id === id) }, pluginManager,
+    jobs: { list: id => jobs.filter(job => job.owner === undefined || job.owner === id) },
+    typertGateway: { getPendingRemoteEvents: () => pending },
+    workspaceRegistry: { archivedSessionIds: archived },
+    sessions: { async flush(session) { flushed.push(session.id); return flush(session); } },
+    llm: { listProviders: () => providers.map(id => ({ id })) },
+    sandboxPolicy: { resolve: () => ({ mode: 'danger-full-access' }) },
+  };
+  const emit = (name, ...args) => Promise.all([...listeners].filter(listener => listener.name === name).map(({ fn }) => fn(...args)));
+  const on = (name, fn) => {
+    const listener = { name, fn };
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  };
+  const mount = (version = '1.0.0') => {
+    const owned = [];
+    const engine = createSafeIdleUpgrade({
+      get: name => services[name], dataDir, profileDir: dir, self: { name: self, version },
+      on(name, fn) { const off = on(name, fn); owned.push(off); return off; },
+      idleQuietMs: quiet, installWaitMs, flushWaitMs,
+      approveEscalation: async ({ effectiveMode }) => { assert.equal(effectiveMode, 'danger-full-access'); return effectiveMode; },
+      freezeMessage: message => Object.freeze(structuredClone(message)),
+      async writeFileAtomic(file, data) {
+        const temporary = `${file}.tmp`;
+        await hooks.beforeLedgerWrite?.(JSON.parse(data));
+        await writeFile(temporary, data);
+        for (let i = 0; ; i++) {
+          try { await rename(temporary, file); break; }
+          catch (error) {
+            if (!['EACCES', 'EPERM', 'EBUSY'].includes(error.code) || i === 7) throw error;
+            await delay(20);
+          }
+        }
+      },
+      async withFileLock(key, action, { waitMs = 2_000, signal } = {}) {
+        const end = Date.now() + waitMs;
+        while (locks.has(key)) {
+          if (Date.now() >= end) throw new Error(`atomic-write: timed out waiting for the writer lock at ${key}.lock`);
+          await delay(2, undefined, { signal });
+        }
+        signal?.throwIfAborted();
+        locks.add(key);
+        try { return await action(); } finally { locks.delete(key); }
+      },
+      pollMs: 5, reportWaitMs: 50,
+    });
+    const stop = () => { owned.forEach(off => off()); engine.dispose(); };
+    mounts.push({ ...engine, stop });
+    return mounts.at(-1);
+  };
+  const current = mount();
+  t.after(async () => { for (const engine of mounts) engine.stop(); await Promise.all(mounts.map(engine => engine.settled())); await rm(dir, { recursive: true, force: true }); });
+  let packIndex = 0;
+  const pack = async (name, version = '1.0.0', patch = './cordis.patch.yml') => {
+    const base = join(dir, `pack-${++packIndex}`);
+    await mkdir(join(base, 'package'), { recursive: true });
+    await writeFile(join(base, 'package', 'package.json'), JSON.stringify({ name, version, dsh: { bundle: { patch } } }));
+    await writeFile(join(base, 'package', 'cordis.patch.yml'), '[]\n');
+    const file = join(dir, `${packIndex}.tgz`);
+    await tar({ gzip: true, cwd: base, file }, ['package']);
+    return file;
+  };
+  const exec = (caller = root) => {
+    caller.ctx ??= { get: key => services[key] };
+    return { agent: caller, callId: 'call', signal: new AbortController().signal };
+  };
+  const queue = (paths, overrides, engine = current, caller = root) => engine.execute({ action: 'install_bundle', paths, ...overrides }, exec(caller));
+  const status = (id, engine = current, caller = root) => engine.execute({ action: 'status', ...(id !== undefined && { id }), includeActive: true }, exec(caller));
+  const settled = (id, engine = current) => until(() => status(id, engine), b => !!b.report && !['pending', 'sending'].includes(b.report.status) && b.report.reason !== 'flush_pending');
+  return { dir, dataDir, current, mount, root, live, bundles, calls, services, emit, pack, exec, queue, status, settled, jobs, pending, providers, archived, flushed, hooks };
+}
+
+test('checks the whole archive batch, reserves one batch during validation, and installs self last', async t => {
+  const h = await setup(t);
+  h.root.status = 'running';
+  const own = await h.pack(self, '2.0.0');
+  const other = await h.pack('other', '1.2.3-rc.1');
+  const badName = await h.pack('Bad Name');
+  const badVersion = await h.pack('bundle', 'not-a-version');
+  const badPatch = await h.pack('bundle', '../missing.yml');
+  const linked = await h.pack('hardlinked');
+  await link(linked, join(h.dir, 'hard-link.tgz'));
+  const bad = join(h.dir, 'bad.tgz');
+  await writeFile(bad, 'not gzip');
+  const alias = join(h.dir, 'linked');
+  await symlink(h.dir, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  const pathViaLink = join(alias, '1.tgz');
+  const directory = join(h.dir, 'directory.tgz');
+  await mkdir(directory);
+  for (const invalid of [bad, badName, badVersion, badPatch, pathViaLink, linked, directory, join(h.dir, 'missing.tgz'), 'relative.tgz']) {
+    await assert.rejects(h.queue([other, invalid]));
+    assert.equal((await h.status()).status, 'not_found');
+  }
+  const [first, second] = await Promise.allSettled([h.queue([own, other]), h.queue([other])]);
+  assert.equal(first.status, 'fulfilled');
+  assert.equal(second.status, 'rejected');
+  const queued = first.value;
+  assert.equal(queued.status, 'queued');
+  assert.deepEqual(queued.items.map(item => item.name), ['other', self]);
+  assert.match(queued.items[0].sha256, /^[a-f\d]{64}$/);
+  assert.deepEqual(h.calls, []);
+  h.root.status = 'idle';
+  const final = await h.settled(queued.id);
+  assert.equal(final.status, 'completed');
+  assert.deepEqual(h.calls.map(call => call.options.expected.name), ['other', self]);
+  assert.deepEqual(await readFile(h.calls[0].spec), await readFile(other));
+  const archives = join(h.dataDir, 'archives');
+  const retained = join(archives, `${randomUUID()}.tgz`);
+  const orphan = join(archives, `${randomUUID()}.tgz.tmp`);
+  await h.current.settled();
+  await writeFile(retained, 'previous package');
+  await writeFile(orphan, 'interrupted staging');
+  await writeFile(join(h.dir, 'package.json'), JSON.stringify({ dependencies: { old: `file:${retained}` } }));
+  h.current.stop();
+  const next = h.mount();
+  await until(() => readdir(archives), names => names.length === 1);
+  assert.equal(await readFile(retained, 'utf8'), 'previous package');
+  assert.equal((await h.status(queued.id, next)).status, 'completed');
+});
+
+test('a changed approved archive is never passed to the native install', async t => {
+  const h = await setup(t);
+  h.root.status = 'running';
+  const one = await h.pack('one');
+  const other = await h.pack('other');
+  const batch = await h.queue([one, other]);
+  await writeFile(one, await readFile(other));
+  h.root.status = 'idle';
+  const final = await h.settled(batch.id);
+  assert.equal(final.status, 'partial');
+  assert.equal(final.items[0].error.code, 'archive_changed');
+  assert.deepEqual(h.calls.map(call => call.options.expected.name), ['other']);
+});
+
+test('waits for the caller, child inboxes, external work, questions, approvals, jobs, and hidden maintenance', async t => {
+  const h = await setup(t);
+  const child = agent('child', { header: { origin: 'subagent', parentSession: h.root.id } });
+  const external = Promise.withResolvers();
+  const maintenance = Promise.withResolvers();
+  void child.runMaintenance(() => maintenance.promise);
+  h.services.subagents = { rootOf: () => h.root, waitForTreeWork: () => external.promise };
+  h.live.push(child);
+  h.root.status = 'running';
+  child.inbox.nextStep.push(trigger);
+  child.inbox.nextTurn.push(trigger);
+  h.jobs.push({ id: 'job', status: 'running', owner: 'child', label: 'private command' });
+  h.jobs.push({ id: 'global', status: 'stopping' });
+  h.pending.push({ event: 'user-questions/request', agentId: 'root', question: 'private question' }, { event: 'approval/request', agentId: 'root' });
+  const result = await h.queue([await h.pack('one')]);
+  const blockers = (await h.status(result.id)).active;
+  assert.deepEqual(new Set(blockers.map(row => row.reason)), new Set(['agent_busy', 'agent_maintenance', 'subagent_work', 'inbox_next_turn', 'inbox_next_step', 'job_running', 'job_stopping', 'question_pending', 'approval_pending']));
+  assert.doesNotMatch(JSON.stringify(blockers), /private|global|command/);
+  h.root.status = 'idle'; child.inbox.nextTurn.length = child.inbox.nextStep.length = 0; h.jobs.length = h.pending.length = 0;
+  await until(() => h.status(result.id), value => value.active.some(row => row.reason === 'agent_maintenance') && value.active.some(row => row.reason === 'subagent_work'));
+  assert.equal(h.calls.length, 0);
+  maintenance.resolve(); external.resolve(false);
+  assert.equal((await h.settled(result.id)).status, 'completed');
+});
+
+test('cancels queued work but not an admitted native install', async t => {
+  const native = Promise.withResolvers();
+  const h = await setup(t, { install: () => native.promise });
+  const path = await h.pack('one');
+  h.root.status = 'running';
+  const one = await h.queue([path]);
+  assert.equal((await h.current.execute({ action: 'cancel', id: one.id }, h.exec())).status, 'cancelled');
+  assert.equal((await h.settled(one.id)).status, 'cancelled');
+  h.root.inbox.nextTurn.length = 0;
+  const two = await h.queue([path]);
+  h.root.status = 'idle';
+  await until(() => h.calls.length, Boolean);
+  assert.equal((await h.current.execute({ action: 'cancel', id: two.id }, h.exec())).status, 'too_late');
+  native.resolve({ changed: true, application: 'applied', target: 'one', stage: 'enable' });
+  assert.equal((await h.settled(two.id)).status, 'completed');
+});
+
+test('transient work resets the quiet window; each package rechecks admission', async t => {
+  const first = Promise.withResolvers();
+  const h = await setup(t, { quiet: 70, install: (_, { expected }) => expected.name === 'one' ? first.promise : undefined });
+  const batch = await h.queue([await h.pack('one'), await h.pack('two')]);
+  await delay(40);
+  h.root.status = 'running'; await h.emit('agent/status', { agent: h.root, status: 'running' });
+  h.root.status = 'idle'; await h.emit('agent/status', { agent: h.root, status: 'idle' });
+  await delay(40);
+  assert.equal(h.calls.length, 0, 'brief work must restart the quiet window');
+  const lateTree = Promise.withResolvers();
+  h.hooks.beforeLedgerWrite = store => {
+    if (store.batches[batch.id].status !== 'applying') return;
+    delete h.hooks.beforeLedgerWrite;
+    h.services.subagents = { waitForTreeWork: () => lateTree.promise };
+  };
+  await until(() => h.status(batch.id), b => b.active.some(row => row.reason === 'subagent_work'));
+  assert.equal(h.calls.length, 0, 'unpublished tree work won after intent was written');
+  lateTree.resolve(true);
+  h.services.subagents.waitForTreeWork = async () => false;
+  await until(() => h.calls.length, count => count === 1);
+  const reserve = h.root.runMaintenance;
+  h.root.runMaintenance = task => {
+    h.root.runMaintenance = reserve;
+    const hold = reserve(task);
+    h.jobs.push({ id: 'job', status: 'running' });
+    return hold;
+  };
+  first.resolve({ changed: true, application: 'applied', target: 'one', stage: 'enable' });
+  await until(() => h.status(batch.id), b => b.items[0].status === 'applied' && b.active.some(row => row.reason === 'job_running'));
+  assert.equal(h.calls.length, 1, 'a job appearing during reservation wins the final check');
+  h.jobs.length = 0;
+  assert.equal((await h.settled(batch.id)).status, 'completed');
+});
+
+test('timeout retains safe blocker identity and sends the result only to the original root', async t => {
+  const h = await setup(t);
+  const child = agent('child', { header: { origin: 'subagent', parentSession: h.root.id } });
+  h.live.push(child); child.status = 'running';
+  const batch = await h.queue([await h.pack('one')], { waitTimeoutMs: 35 }, h.current, child);
+  const final = await h.settled(batch.id);
+  assert.equal(final.status, 'timed_out');
+  assert.deepEqual(final.blockers, [{ reason: 'agent_busy', sessionId: 'child' }]);
+  assert.equal(final.items[0].status, 'timed_out');
+  assert.equal(h.calls.length, 0);
+  assert.equal(child.received.length, 0);
+  assert.equal(h.root.received.length, 1);
+  assert.deepEqual(h.flushed, ['root']);
+});
+
+test('self reload waits out the old worker, recovers matching evidence, and never replays native installation', async t => {
+  const native = Promise.withResolvers();
+  const h = await setup(t, { install: () => native.promise, previous: [{ name: self, version: '1.0.0', installed: true, enabled: true }] });
+  const batch = await h.queue([await h.pack(self, '2.0.0')], { enabled: false });
+  await until(() => h.calls.length, Boolean);
+  h.current.stop();
+  const next = h.mount('2.0.0');
+  h.bundles[0] = { name: self, version: '2.0.0', installed: true, enabled: true };
+  assert.equal((await h.status(batch.id, next)).status, 'applying');
+  native.resolve({ changed: true, application: 'applied', target: self, stage: 'enable' });
+  const final = await h.settled(batch.id, next);
+  assert.equal(final.status, 'completed');
+  assert.equal(final.items[0].recovery, 'installed-and-running');
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.root.received.length, 1);
+  assert.equal(h.root.received[0].id, final.reportMessageId);
+  assert.deepEqual(final.items[0].previous, { version: '1.0.0', installed: true, enabled: true });
+  next.stop(); await next.settled();
+  // Cold takeover has no in-process ChangeResult. The native manifest must
+  // reference this request's staging path, not just the same name and version.
+  const filename = join(h.dataDir, 'ledger.json');
+  const ledger = JSON.parse(await readFile(filename, 'utf8'));
+  const record = ledger.batches[batch.id];
+  record.status = record.items[0].status = 'applying';
+  delete record.items[0].result;
+  delete record.items[0].recovery;
+  h.services.pluginManager.waitForInstall = async () => null;
+  await writeFile(filename, JSON.stringify(ledger));
+  const cold = h.mount('2.0.0');
+  assert.equal((await until(() => h.status(batch.id, cold), row => row.status !== 'applying')).status, 'completed');
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.root.received.length, 1);
+});
+
+test('already-installed and restart-required stay native outcomes; missing recovery evidence requires review', async t => {
+  const native = Promise.withResolvers();
+  const h = await setup(t, { install: (_, { expected }) => expected.name === 'old'
+    ? { changed: false, application: 'failed', stage: 'install', target: 'old', error: { code: 'already-installed' } }
+    : expected.name === 'restart'
+      ? { changed: true, application: 'restart-required', stage: 'enable', target: 'restart', restartReason: 'package-moved' } : native.promise });
+  const batch = await h.queue([await h.pack('old'), await h.pack('restart'), await h.pack(self, '2.0.0')]);
+  await until(() => h.status(batch.id), b => b.items[2].status === 'applying');
+  const before = await h.status(batch.id);
+  assert.equal(before.items[0].result.error.code, 'already-installed');
+  assert.equal(before.items[1].result.restartReason, 'package-moved');
+  h.current.stop();
+  h.bundles.push({ name: self, version: '2.0.0', installed: true, enabled: true });
+  const next = h.mount('1.0.0');
+  native.resolve({ changed: true, application: 'applied', stage: 'enable', target: self });
+  assert.equal((await h.settled(batch.id, next)).status, 'needs_review');
+  assert.equal(h.calls.length, 3);
+});
+
+test('a receipt is plain next-turn text, compatible with Antigravity, deduplicated from history, and cannot schedule another install', async t => {
+  const h = await setup(t, { root: agent('agy') });
+  h.root.options.provider = 'antigravity'; h.providers.length = 0;
+  const path = await h.pack('one');
+  const batch = await h.queue([path]);
+  await until(() => h.status(batch.id), b => b.status === 'completed');
+  assert.equal(h.root.received.length, 0);
+  h.providers.push('antigravity');
+  const final = await h.settled(batch.id);
+  const [message] = h.root.received;
+  assert.equal(message.id, final.reportMessageId);
+  assert.deepEqual(message.source, receiptSource);
+  assert.equal(message.role, 'user');
+  assert.equal(message.content.length, 1);
+  assert.equal(message.content[0].type, 'text');
+  assert.ok(message.content[0].text.trim());
+  assert.deepEqual(h.root.log.filter(row => row.data?.inserted?.[0]?.id === message.id).map(row => row.data.target), ['next-turn']);
+  const ledger = join(h.dataDir, 'ledger.json');
+  const record = JSON.parse(await readFile(ledger, 'utf8'));
+  record.batches[batch.id].report = { status: 'sending' };
+  h.current.stop(); await h.current.settled();
+  await writeFile(ledger, JSON.stringify(record));
+  const next = h.mount();
+  await h.settled(batch.id, next);
+  assert.equal(h.root.received.length, 1);
+  h.root.log.push({ type: 'turn/end' }, { type: 'turn/start' }, { type: 'user/message', data: message }, { type: 'step/start' });
+  await assert.rejects(h.queue([path], undefined, next), /status.*cancel/);
+  assert.equal((await h.status(batch.id, next)).status, 'completed');
+});
+
+test('a provider rejection is recorded against the exact receipt without sending it again', async t => {
+  const h = await setup(t);
+  const batch = await h.queue([await h.pack('one')]);
+  await h.settled(batch.id);
+  const [message] = h.root.received;
+  await h.emit('agent/inbox/claimed', { agent: h.root, message, turn: 2 });
+  await h.emit('session/event', h.root.session, { type: 'turn/end', data: { turn: 2,
+    reason: { kind: 'error', error: { code: 'AGY_CHAT_ONLY', message: 'private provider error' } } } });
+  const final = await until(() => h.status(batch.id), row => row.report.status === 'rejected');
+  assert.deepEqual(final.report, { status: 'rejected', reason: 'turn_failed', code: 'AGY_CHAT_ONLY' });
+  assert.equal(h.root.received.length, 1);
+});
+
+test('missing or isolated policy denies queue; foreign status/cancel see no batch or native logs', async t => {
+  const h = await setup(t, { install: () => ({ changed: false, application: 'failed', stage: 'install', target: 'private-target',
+    error: { code: 'operation-error', diagnostic: 'private-diagnostic' },
+    packageResult: { exitCode: 1, output: 'private-output', logPath: 'private-log-path' } }) });
+  const path = await h.pack('one');
+  h.root.ctx = { get: () => undefined }; // Do not fall back across Cordis isolation.
+  await assert.rejects(h.queue([path]), /approval is unavailable/);
+  assert.equal((await h.status()).status, 'not_found');
+  delete h.root.ctx;
+  const other = agent('unrelated'); h.live.push(other);
+  const child = agent('child', { header: { origin: 'subagent', parentSession: h.root.id } }); h.live.push(child);
+  h.root.status = other.status = 'running';
+  const batch = await h.queue([path], undefined, h.current, child);
+  const cancel = agent => h.current.execute({ action: 'cancel', id: batch.id }, h.exec(agent));
+  assert.deepEqual(await h.status(undefined, h.current, other), { status: 'not_found' });
+  assert.deepEqual(await h.status(batch.id, h.current, other), { id: batch.id, status: 'not_found' });
+  assert.equal((await cancel(other)).status, 'not_found');
+  assert.equal((await cancel(child)).status, 'not_found');
+  assert.equal((await h.status(batch.id, h.current, child)).status, 'queued');
+  assert.doesNotMatch(JSON.stringify(await h.status(batch.id)), /unrelated/);
+  h.root.status = other.status = 'idle';
+  const final = await h.settled(batch.id);
+  assert.deepEqual(final.items[0].result, { changed: false, application: 'failed', stage: 'install', error: { code: 'operation-error' }, packageResult: { exitCode: 1 } });
+  const stored = JSON.parse(await readFile(join(h.dataDir, 'ledger.json'), 'utf8'));
+  assert.equal(stored.batches[batch.id].items[0].result.packageResult.output, 'private-output');
+});
+
+test('native timeout releases maintenance but holds the lease until settlement', async t => {
+  const native = Promise.withResolvers();
+  const h = await setup(t, { installWaitMs: 40, install: () => native.promise });
+  const cancels = [];
+  h.services.pluginManager.cancelInstall = id => { cancels.push(id); return { status: 'too-late' }; };
+  const path = await h.pack('one');
+  const batch = await h.queue([path, await h.pack('two')]);
+  try {
+    const timed = await until(() => h.status(batch.id), row => row.status === 'needs_review');
+    assert.equal(timed.items[0].inFlight, true);
+    assert.equal(timed.items[1].status, 'not_started');
+    assert.equal(h.root.received.length, 0);
+    assert.deepEqual(cancels, [timed.items[0].requestId]);
+    await h.root.runMaintenance(async () => {});
+    await assert.rejects(h.queue([path]), /already active/);
+  } finally { native.resolve({ changed: true, application: 'applied', stage: 'enable' }); }
+  const final = await h.settled(batch.id);
+  assert.equal(final.items[0].inFlight, undefined);
+  assert.equal(final.items[0].result.application, 'applied');
+  assert.equal(final.status, 'needs_review');
+  assert.equal(h.calls.length, 1);
+});
+
+test('flush false or timeout is recorded as enqueued without another inbox delivery', async t => {
+  let reply = false;
+  const h = await setup(t, { flushWaitMs: 35, flush: () => reply });
+  const path = await h.pack('one');
+  const first = await h.queue([path]);
+  assert.deepEqual((await h.settled(first.id)).report, { status: 'enqueued', reason: 'flush_not_available' });
+  h.root.inbox.nextTurn.length = 0;
+  reply = new Promise(() => {});
+  const second = await h.queue([path]);
+  assert.deepEqual((await h.settled(second.id)).report, { status: 'enqueued', reason: 'flush_timeout' });
+  assert.deepEqual(h.root.received.map(message => message.id), [(await h.status(first.id)).reportMessageId, (await h.status(second.id)).reportMessageId]);
+});
+
+test('an archived root or a missing provider settles the receipt without waking another session', async t => {
+  const h = await setup(t);
+  const path = await h.pack('one');
+  const child = agent('archived-child', { header: { origin: 'subagent', parentSession: h.root.id } });
+  h.live.push(child);
+  h.archived.push(h.root.id);
+  child.inbox.nextTurn.push(trigger);
+  child.status = 'running';
+  const questions = [{ state: 'continued' }];
+  h.services.sessionProjections = { snapshot(session, keys) {
+    assert.deepEqual(keys, ['userQuestions']);
+    return { values: session === child.session ? { userQuestions: { active: questions } } : {} };
+  } };
+  const one = await h.queue([path]);
+  assert.deepEqual((await h.status(one.id)).active, [{ reason: 'agent_busy', sessionId: child.id }]);
+  child.status = 'idle';
+  assert.deepEqual((await h.settled(one.id)).report, { status: 'skipped', reason: 'session_archived' });
+  h.archived.length = h.providers.length = 0;
+  child.log.push({ type: 'turn/end', data: { reason: { kind: 'aborted', reason: { kind: 'parent' } } } });
+  const two = await h.queue([path]);
+  assert.deepEqual((await h.status(two.id)).active, [{ reason: 'question_continued', sessionId: child.id }]);
+  questions.length = 0;
+  assert.deepEqual((await h.settled(two.id)).report, { status: 'unavailable', reason: 'provider_unavailable' });
+  assert.equal(h.root.received.length, 0);
+});

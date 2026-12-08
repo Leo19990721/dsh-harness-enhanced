@@ -52,12 +52,15 @@ test('a response settled after abort is discarded', async () => {
 
 test('client and Host agree on the failure record, even when the Remote base uses unprefixed ids', async () => {
   let route;
-  apply({ inject(_keys, mount) { mount({
-    effect() {}, sessions: { get: () => true }, connection: { fetch: { register: spec => { route = spec; } } },
-    sessionQuery: { async observeSession() {
-      return { source: 'live', header: HEADER, cursor: log.at(-1).seq, inheritedEventCount: 0, events: log, [Symbol.dispose]() {} };
-    } },
-  }); } });
+  apply({ inject(keys, mount) {
+    if (!keys.includes('sessionQuery')) return;
+    mount({
+      effect() {}, sessions: { get: () => true }, connection: { fetch: { register: spec => { route = spec; } } },
+      sessionQuery: { async observeSession() {
+        return { source: 'live', header: HEADER, cursor: log.at(-1).seq, inheritedEventCount: 0, events: log, [Symbol.dispose]() {} };
+      } },
+    });
+  } });
   const view = fixtureView((url, options) => route.fetch(new Request(url, options)));
   const same = new AbortController().signal;
   const remote = failed({ uuid: OTHER_UUID });

@@ -1,9 +1,12 @@
 // Run through Electron as Node, with the signed installation supplied as the only DSH API source.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createRequire, registerHooks } from 'node:module';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { create as tar } from 'tar';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { failureProof } from '../../failure-proof.js';
@@ -19,7 +22,7 @@ registerHooks({ resolve(specifier, context, nextResolve) {
   }
   return nextResolve(specifier, context);
 } });
-const fromDsh = name => import(`@deepseek-ai/${name}`);
+const fromDsh = name => import(pathToFileURL(require.resolve(`@deepseek-ai/${name}`)).href);
 const [cordis, loader, llm, sessions, projections, prompt, tools, executor, agents, loop, meter,
   commands, presets, retry, boot, include] = await Promise.all([
   'cordis', 'cordis-plugin-loader', 'dsh-llm', 'dsh-session', 'dsh-session-projection', 'dsh-system-prompt',
@@ -65,6 +68,7 @@ class Adapter extends llm.LlmAdapter {
   async *stream(request) {
     const auxiliary = request.purpose === 'compaction';
     (auxiliary ? this.summaries : this.ordinary).push(request);
+    if (!auxiliary) await this.onOrdinary?.(request);
     if (auxiliary && this.failSummary) throw new llm.LlmError('summary failed in fixture', 'SERVER');
     if (!auxiliary && this.overflows > 0) {
       this.overflows--;
@@ -109,13 +113,14 @@ async function harness(t, options = {}) {
   ctx.llm.registerAdapter([provider], adapter);
   await ctx.plugin(loop.default, { agents: [] });
   async function create(turns = [], model = ASTRA) {
-    const sessionId = `fixture-${randomUUID()}`;
-    const seed = history(sessionId, turns);
-    const { agent } = await ctx.agents.create({ sessionId, seed, agentOptions: { provider, model },
-      async setup(agentCtx) { await ctx.agentPresets.mount(agentCtx, 'fixture'); } });
-    return agent;
+    return (await createHandle(turns, model)).agent;
   }
-  return { ctx, adapter, create, unregister };
+  async function createHandle(turns = [], model = ASTRA) {
+    const sessionId = `fixture-${randomUUID()}`;
+    return ctx.agents.create({ sessionId, seed: history(sessionId, turns), agentOptions: { provider, model },
+      async setup(agentCtx) { await ctx.agentPresets.mount(agentCtx, 'fixture'); } });
+  }
+  return { ctx, adapter, create, createHandle, unregister };
 }
 
 function history(sessionId, turns) {
@@ -436,4 +441,259 @@ test('replacing the enhanced preset with stock affects new agents, not retained 
   assert.equal(ctx.agentPresets.serviceFor(resident, 'compaction').config.auto, false);
   assert.ok(ctx.commands.find(resident, 'compact'));
   assert.ok(ctx.commands.find(fresh, 'compact'));
+});
+
+async function upgradeFixture(t, { install, hmr = false, quiet = 20, installWaitMs = 3_000 } = {}) {
+  const { ctx, adapter, create, createHandle } = await harness(t);
+  const dir = await mkdtemp(join(await realpath(tmpdir()), 'dsh-installed-upgrade-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(join(dir, 'package'));
+  await writeFile(join(dir, 'package', 'package.json'), JSON.stringify({
+    name: 'safe-idle-fixture', version: '1.0.0', dsh: { bundle: { patch: './cordis.patch.yml' } },
+  }));
+  await writeFile(join(dir, 'package', 'cordis.patch.yml'), '[]\n');
+  await writeFile(join(dir, 'package.json'), '{}');
+  const tarball = join(dir, 'bundle.tgz');
+  await tar({ cwd: dir, file: tarball, gzip: true }, ['package']);
+  if (hmr) {
+    // The test uses HMR's real serialization and transaction context. The
+    // watcher only sees the isolated directory, and never the Desktop profile.
+    const [timer, reloader] = await Promise.all([fromDsh('cordis-plugin-timer'), fromDsh('dsh-hmr')]);
+    await ctx.plugin(timer.default);
+    await ctx.plugin(reloader.default, { base: pathToFileURL(`${dir}/`).href, root: [] });
+    assert.equal(typeof ctx.hmr.runExclusive, 'function');
+  }
+  ctx.provide('profileContext', { dir });
+  ctx.provide('sandboxPolicy', { resolve: () => ({ mode: 'workspace-write' }) });
+  const asks = [], installs = [], flushed = [];
+  let reply = 'allowed-once';
+  ctx.provide('approval', { async request(ask) { asks.push(ask); return reply; } });
+  ctx.provide('pluginManager', {
+    async listBundles() { return []; },
+    async installBundle(spec, options) {
+      installs.push(options);
+      assert.deepEqual(await readFile(spec), await readFile(tarball));
+      await install?.(ctx, options);
+      return { changed: true, application: 'applied', stage: 'enable', target: options.expected.name };
+    },
+  });
+  ctx.on('session/flush', session => { flushed.push(session.id); }, { global: true });
+  const { registerSafeIdleUpgradeHost } = await import('../../safe-idle-upgrade-host.js');
+  const mount = async () => {
+    const binding = registerSafeIdleUpgradeHost(ctx, { idleQuietMs: quiet, pollMs: 10, installWaitMs });
+    await binding;
+    return binding.dispose;
+  };
+  const exec = agent => ({ agent, callId: llm.ToolCallId('upgrade-fixture'), signal: new AbortController().signal });
+  const def = () => ctx.tools.get('safe_idle_plugin_upgrade');
+  const call = (agent, args) => def().execute(args, exec(agent));
+  const queue = (agent, args) => call(agent, { action: 'install_bundle', paths: [tarball], ...args });
+  const status = (agent, id) => call(agent, { action: 'status', ...(id && { id }), includeActive: true });
+  const ledger = join(dir, 'plugin-data', 'harness-enhanced', 'safe-idle-upgrade', 'ledger.json');
+  return { ctx, adapter, create, createHandle, def, call, queue, status, mount, ledger, tarball, asks, installs, flushed, answer: value => { reply = value; } };
+}
+
+async function eventually(read, check) {
+  const end = Date.now() + 8_000;
+  let value;
+  do {
+    value = await read();
+    if (check(value)) return value;
+    await delay(10);
+  } while (Date.now() < end);
+  assert.fail(`Native fixture did not converge: ${JSON.stringify(value)}`);
+}
+
+async function within(promise, ms = 1_500) {
+  const end = new AbortController();
+  try { return await Promise.race([promise, delay(ms, undefined, { signal: end.signal }).then(() => assert.fail('Native operation did not settle'))]); }
+  finally { end.abort(); }
+}
+
+test('native Session receipt deduplicates across remount and blocks only its own turn', async t => {
+  const h = await upgradeFixture(t);
+  const agent = await h.create();
+  const binding = await h.mount();
+  assert.ok(agent.session instanceof sessions.Session);
+  assert.equal(agent.session.cursor, undefined);
+  assert.deepEqual(h.def().parameters.properties.action.enum, ['install_bundle', 'status', 'cancel']);
+  assert.equal(Object.hasOwn(h.def().parameters.properties, 'idleQuietMs'), false);
+  h.answer('rejected');
+  await assert.rejects(h.queue(agent), /the user rejected/);
+  assert.equal((await h.status(agent)).status, 'not_found');
+  h.answer('allowed-once');
+  const checked = Promise.withResolvers();
+  h.adapter.onOrdinary = async () => {
+    h.adapter.onOrdinary = undefined;
+    try { await assert.rejects(h.queue(agent), /started by an upgrade receipt/); checked.resolve(); }
+    catch (error) { checked.reject(error); }
+  };
+  const queued = await h.queue(agent);
+  assert.equal(queued.status, 'queued');
+  for (const ask of h.asks) {
+    assert.equal(ask.toolName, 'safe_idle_plugin_upgrade');
+    assert.equal(ask.callId, 'upgrade-fixture');
+    assert.ok(ask.reason.includes(JSON.stringify(h.tarball)));
+    assert.ok(ask.reason.includes(queued.items[0].sha256));
+  }
+  const done = await eventually(() => h.status(agent, queued.id), row => row.report?.status === 'reported');
+  await within(checked.promise);
+  await agent.whenIdle();
+  const id = done.reportMessageId;
+  assert.deepEqual(events(agent.session, 'user/message').find(row => row.data.id === id)?.data.source, { kind: 'plugin:harness-enhanced' });
+  await binding();
+  const store = JSON.parse(await readFile(h.ledger, 'utf8'));
+  store.batches[queued.id].report = { status: 'sending' };
+  await writeFile(h.ledger, JSON.stringify(store));
+  await h.mount();
+  await eventually(() => h.status(agent, queued.id), row => row.report?.status === 'reported');
+  const splices = events(agent.session, 'agent/inbox/spliced').filter(row => row.data.inserted.some(message => message.id === id));
+  assert.deepEqual(splices.map(row => row.data.target), ['next-turn']);
+  const { hasReport } = await import('../../safe-idle-upgrade-runtime.js');
+  const source = { kind: 'plugin:harness-enhanced' };
+  const parked = llm.createUserMessage({ source, content: text('parked receipt') });
+  agent.send(parked, 'next-turn', false);
+  assert.equal(hasReport(agent.session, parked.id), true);
+  assert.equal(events(agent.session, 'user/message').some(row => row.data.id === parked.id), false);
+  agent.cancel({ kind: 'user' });
+  const admitted = llm.createUserMessage({ source, content: text('admitted receipt') });
+  agent.session.append('user/message', admitted, append);
+  assert.equal(hasReport(agent.session, admitted.id), true);
+  assert.ok(h.flushed.includes(agent.id));
+  const ordinary = Promise.withResolvers();
+  h.adapter.onOrdinary = async () => {
+    h.adapter.onOrdinary = undefined;
+    try { ordinary.resolve(await h.queue(agent)); }
+    catch (error) { ordinary.reject(error); }
+  };
+  await send(h.ctx, agent, 'Ordinary user follow-up');
+  const second = await within(ordinary.promise);
+  assert.equal(second.status, 'queued');
+  assert.equal((await h.call(agent, { action: 'cancel', id: second.id })).status, 'cancelled');
+  assert.equal(h.installs.length, 1);
+});
+
+test('native maintenance releases on user cancel so AgentHandle.dispose settles inside installation', async t => {
+  let victim;
+  const inInstall = Promise.withResolvers(), proceed = Promise.withResolvers(), teardown = Promise.withResolvers();
+  const h = await upgradeFixture(t, { async install() {
+    inInstall.resolve();
+    await proceed.promise;
+    try {
+      await within(victim.dispose());
+      await within(h.create()); // Install-origin replacement must not wait for itself.
+      teardown.resolve();
+    }
+    catch (error) { teardown.reject(error); throw error; }
+  } });
+  const root = await h.create();
+  victim = await h.createHandle();
+  await h.mount();
+  const queued = await h.queue(root);
+  await within(inInstall.promise, 5_000);
+  assert.throws(() => victim.agent.runMaintenance(async () => {}), /already has active work/);
+  victim.agent.cancel({ kind: 'user' }, { keepInbox: true });
+  proceed.resolve();
+  await within(teardown.promise);
+  assert.equal(h.ctx.agents.get(victim.agent.id), undefined);
+  assert.equal((await eventually(() => h.status(root, queued.id), row => row.report?.status === 'reported')).status, 'completed');
+});
+
+test('native inbox keeps user messages sent before and after install timeout', async t => {
+  const entered = Promise.withResolvers(), finish = Promise.withResolvers();
+  const h = await upgradeFixture(t, { installWaitMs: 500, async install() {
+    entered.resolve();
+    await finish.promise;
+  } });
+  const agent = await h.create();
+  await h.mount();
+  const queued = await h.queue(agent);
+  const before = user('User input while maintenance holds the inbox');
+  const after = user('User input after maintenance times out');
+  try {
+    await within(entered.promise, 5_000);
+    agent.followup(before);
+    assert.deepEqual(agent.inbox.nextTurn.map(message => message.id), [before.id]);
+    assert.equal(events(agent.session, 'turn/start').length, 0);
+    const timed = await eventually(() => h.status(agent, queued.id), row => row.status === 'needs_review');
+    assert.equal(timed.items[0].inFlight, true);
+    await within(agent.whenIdle());
+    agent.followup(after);
+    await within(agent.whenIdle());
+    assert.deepEqual(events(agent.session, 'user/message').filter(row => row.data.source.kind === 'user').map(row => row.data.id), [before.id, after.id]);
+    assert.deepEqual(events(agent.session, 'turn/end').map(row => row.data.reason.kind), ['completed', 'completed']);
+  } finally { finish.resolve(); }
+  const done = await eventually(() => h.status(agent, queued.id), row => row.report?.status === 'reported');
+  assert.equal(done.status, 'needs_review');
+});
+
+test('a preceding native HMR transaction completes a new Agent turn before installation', async t => {
+  const hmrEntered = Promise.withResolvers(), installWaiting = Promise.withResolvers();
+  const order = [];
+  const h = await upgradeFixture(t, { hmr: true, async install(ctx) {
+    const installTransaction = ctx.hmr.runExclusive(async () => { order.push('install'); });
+    installWaiting.resolve();
+    await installTransaction;
+  } });
+  const rootAgent = await h.create();
+  await h.mount();
+  const message = user('User input to the Agent created during HMR');
+  const preceding = h.ctx.hmr.runExclusive(async () => {
+    hmrEntered.resolve();
+    await installWaiting.promise;
+    const agent = await h.create();
+    await delay(0); // Let any work scheduled by creation listeners run first.
+    agent.followup(message);
+    await agent.whenIdle();
+    assert.deepEqual(events(agent.session, 'user/message').filter(row => row.data.source.kind === 'user').map(row => row.data.id), [message.id]);
+    assert.equal(events(agent.session, 'turn/end').at(-1)?.data.reason.kind, 'completed');
+    order.push('first turn');
+  });
+  try {
+    await within(hmrEntered.promise);
+    const queued = await h.queue(rootAgent);
+    await within(installWaiting.promise, 5_000);
+    // The earlier transaction must finish before the install timeout can release a hold.
+    await within(preceding);
+    assert.equal((await eventually(() => h.status(rootAgent, queued.id), row => row.report?.status === 'reported')).status, 'completed');
+    assert.deepEqual(order, ['first turn', 'install']);
+  } finally {
+    installWaiting.resolve();
+    await Promise.allSettled([preceding]);
+  }
+});
+
+test('cold queued ledger mounted inside real HMR starts its install in a separate transaction', async t => {
+  let transactionEntered = 0;
+  const h = await upgradeFixture(t, { hmr: true, async install(ctx) {
+    await ctx.hmr.runExclusive(async () => { transactionEntered++; });
+  } });
+  const agent = await h.create();
+  // Seed the committed queue of a previous process: there is no earlier mount
+  // or captured dispatch context in this profile.
+  const { inspectUpgradeArchive } = await import('../../safe-idle-upgrade-storage.js');
+  const item = await inspectUpgradeArchive(h.tarball, new AbortController().signal);
+  const id = randomUUID();
+  const dataDir = resolve(h.ledger, '..');
+  await mkdir(dataDir, { recursive: true, mode: 0o700 });
+  await writeFile(h.ledger, JSON.stringify({ version: 1, latestId: id, batches: { [id]: {
+    id, status: 'queued', enabled: true, rootId: agent.id, callerId: agent.id,
+    deadline: Date.now() + 15_000, reportMessageId: randomUUID(), report: { status: 'pending' },
+    items: [{ ...item, status: 'queued' }],
+  } } }), { mode: 0o600 });
+  const { withFileLock } = await fromDsh('dsh-atomic-write');
+  const locked = Promise.withResolvers(), release = Promise.withResolvers();
+  const lease = withFileLock(join(dataDir, 'worker'), async () => { locked.resolve(); await release.promise; });
+  await within(locked.promise);
+  try {
+    await h.ctx.hmr.runExclusive(async () => {
+      await assert.rejects(h.ctx.hmr.runExclusive(async () => {}), /cannot be nested/);
+      await h.mount();
+      await delay(130); // Several internal short lock waits must expire.
+      assert.equal(h.installs.length, 0);
+    });
+  } finally { release.resolve(); await lease; }
+  assert.equal((await eventually(() => h.status(agent, id), row => row.report?.status === 'reported')).status, 'completed');
+  assert.equal(transactionEntered, 1);
+  assert.equal(h.installs.length, 1);
 });

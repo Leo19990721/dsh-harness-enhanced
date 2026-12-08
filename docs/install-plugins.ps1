@@ -29,15 +29,15 @@ $dshHome = Get-DshHome
 $community = @('dsh-toolbox-ui', 'dsh-windows-mcp', 'dshmarket')
 $requiredCommunity = @('dsh-toolbox-ui')
 $bundles = @(
-    @{ Repo = 'dsh-harness-enhanced'; Version = '0.1.12'; Asset = 'local-dsh-harness-enhanced-0.1.12.tgz'; Name = '@local/dsh-harness-enhanced' }
+    @{ Repo = 'dsh-harness-enhanced'; Version = '0.1.13'; Asset = 'local-dsh-harness-enhanced-0.1.13.tgz'; Name = '@local/dsh-harness-enhanced' }
     @{ Repo = 'dsh-toolbox-enhanced'; Version = '0.1.8'; Asset = 'dsh-toolbox-enhanced-0.1.8.tgz'; Name = '@local/dsh-toolbox-enhanced' }
     @{
         Repo = 'dsh-plugin-subscriptions-enhanced'
-        Version = '0.4.30'
-        Asset = 'dsh-subscriptions-enhanced-0.4.30.tgz'
+        Version = '0.4.32'
+        Asset = 'dsh-subscriptions-enhanced-0.4.32.tgz'
         Name = 'dsh-subscriptions-enhanced'
-        ExpectedSize = 344498
-        ExpectedHash = 'f9d55afe7c061f1cffc05ca22180e3bd7e0aa8d734aedf535b4fdf14a7c528a7'
+        ExpectedSize = 354074
+        ExpectedHash = '6a8b7539a8def75e4282c75ba0b6138db241de868d9aad19c4577b13792e8c97'
     }
 )
 if ($Profile -eq 'full') {

@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-harness-enhanced",
-  "version": "0.1.12",
+  "version": "0.1.13",
   "private": true,
   "type": "module",
   "description": "Expand sessions, simplify the sidebar, recover unsent text, compact context by route, auto-allow live models for subagents, surface unfinished goals, and improve subagent list and model visibility.",
@@ -19,7 +19,7 @@
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
-  "files": ["index.js", "failed-message.js", "failure-proof.js", "directory-link-host.js", "local-link-path.js", "subagent-models-host.js", "goal-awareness-host.js", "subagent-ui.js", "subagent-ui-client.js", "client.js", "compaction-backend.js", "compaction.js", "compaction-policy.js", "cordis.patch.yml", "locale/**/*.json", "icon.svg", "README.md"],
+  "files": ["index.js", "failed-message.js", "failure-proof.js", "directory-link-host.js", "local-link-path.js", "subagent-models-host.js", "goal-awareness-host.js", "subagent-ui.js", "subagent-ui-client.js", "client.js", "compaction-backend.js", "compaction.js", "compaction-policy.js", "safe-idle-upgrade-host.js", "safe-idle-upgrade-runtime.js", "safe-idle-upgrade-storage.js", "cordis.patch.yml", "locale/**/*.json", "icon.svg", "README.md"],
   "scripts": { "build": "node build.mjs", "test": "node build.mjs --check && node --test" },
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },
@@ -28,5 +28,9 @@
       "immediately": true,
       "inject": ["@deepseek-ai/dsh-client-ui-workspace", "@deepseek-ai/dsh-client-ui-primitives"]
     }
+  },
+  "dependencies": {
+    "semver": "^7.8.6",
+    "tar": "^7.5.24"
   }
 }

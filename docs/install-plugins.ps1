@@ -48,11 +48,11 @@ $bundles = @(
     }
     @{
         Repo = 'dsh-plugin-subscriptions-enhanced'
-        Version = '0.4.34'
-        Asset = 'dsh-subscriptions-enhanced-0.4.34.tgz'
+        Version = '0.4.35'
+        Asset = 'dsh-subscriptions-enhanced-0.4.35.tgz'
         Name = 'dsh-subscriptions-enhanced'
-        ExpectedSize = 364064
-        ExpectedHash = 'bd5823992a546ce35a02e8f5f97aa9b28e2222bd516a04bae94fb14d98c64c63'
+        ExpectedSize = 366272
+        ExpectedHash = '08f8f165ea772c9984b5121e95835518f7f5e827720a4296e46d56c2df4f9d4b'
     }
 )
 if ($Profile -eq 'full') {

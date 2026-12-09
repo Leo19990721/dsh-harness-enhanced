@@ -19,15 +19,16 @@
 ## 第 2 步：核对版本、旧包名与路径，将需更新/需迁移的包下载并校验到固定目录
 
 1. 确定持久化存放目录：`%USERPROFILE%\.dsh\plugin-packages\`（**严禁放到 `%TEMP%`**——`dsh plugin add` 会在 `profiles\desktop\package.json` 中记录 `.tgz` 的 `file:` 路径，放临时目录日后被系统清理会导致下次升级失败）。如目录不存在则创建。
-2. 核对 `%USERPROFILE%\.dsh\profiles\desktop\package.json` 中的 `dependencies`、`dsh.profile.bundles` 和 `node_modules\<包名>\package.json` 的 `version`，检查以下 3 个自研插件：
+2. 核对 `%USERPROFILE%\.dsh\profiles\desktop\package.json` 中的 `dependencies`、`dsh.profile.bundles` 和 `node_modules\<包名>\package.json` 的 `version`，检查以下 4 个自研增强插件：
 
 | 插件名 | 目标版本 | 文件名 | 下载地址 |
 | --- | --- | --- | --- |
 | `dsh-subscriptions-enhanced` | `0.4.32` | `dsh-subscriptions-enhanced-0.4.32.tgz` | [下载](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/download/v0.4.32/dsh-subscriptions-enhanced-0.4.32.tgz) |
+| `dsh-windows-mcp` | `0.2.21` | `dsh-windows-mcp-0.2.21.tgz` | [下载](https://github.com/Leo19990721/dsh-windows-mcp-enhanced/releases/download/v0.2.21/dsh-windows-mcp-0.2.21.tgz) |
 | `@local/dsh-toolbox-enhanced` | `0.1.8` | `dsh-toolbox-enhanced-0.1.8.tgz` | [下载](https://github.com/Leo19990721/dsh-toolbox-enhanced/releases/download/v0.1.8/dsh-toolbox-enhanced-0.1.8.tgz) |
 | `@local/dsh-harness-enhanced` | `0.1.13` | `local-dsh-harness-enhanced-0.1.13.tgz` | [下载](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/v0.1.13/local-dsh-harness-enhanced-0.1.13.tgz) |
 
-   订阅增强 [v0.4.32](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/tag/v0.4.32) 的安装包为 `354,074` 字节，SHA-256 为 `6a8b7539a8def75e4282c75ba0b6138db241de868d9aad19c4577b13792e8c97`。此版包含 Antigravity 热重载优雅排空（不强杀活跃前台回合、空闲进程异步回收）、跨代租约安全交接及同会话固定私有 MCP 工具前缀。
+   订阅增强 [v0.4.32](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/tag/v0.4.32) 的安装包为 `354,074` 字节，SHA-256 为 `6a8b7539a8def75e4282c75ba0b6138db241de868d9aad19c4577b13792e8c97`（含 Antigravity 热重载优雅排空、跨代租约安全交接及同会话固定私有 MCP 工具前缀）。Windows MCP 增强版 [v0.2.21](https://github.com/Leo19990721/dsh-windows-mcp-enhanced/releases/tag/v0.2.21) 的安装包为 `116,722` 字节，SHA-256 为 `2402b5323036c44d216936b6e268bf663d7c20e472207d446f83a38eb0ed6c32`（会话级「AI 控制电脑」开关按 `sessionId` 持久化落盘，重启不重置）。
 
 3. **检查历史旧包名冲突**：同时核查 `profiles\desktop\package.json` 中是否还装着旧包名 `dsh-plugin-subscriptions-enhanced`（`0.2.9` 之前的早期包名）。若存在，标记为**待卸载旧包**，并按表中规则准备新版 `dsh-subscriptions-enhanced`；新旧两个包名不要同时保留。
 4. **只升级，不降级**。按语义版本（SemVer）比较，不按字符串排序（如 `0.4.9` 低于 `0.4.15`）：

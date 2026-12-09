@@ -1,6 +1,6 @@
 # DSH 办公电脑安装手册
 
-默认安装办公 6 件套：`dsh-toolbox-ui`、`dsh-windows-mcp`、`dshmarket`，加上 Harness Enhanced `0.1.13`、Toolbox Enhanced `0.1.8`、Subscriptions Enhanced `0.4.32`。办公版不装手机远程。已有办公环境请走[增量更新](office-update.md)，别用首次安装覆盖较新的版本。
+默认安装办公 6 件套：`dsh-toolbox-ui`、`dshmarket`，加上 Harness Enhanced `0.1.13`、Toolbox Enhanced `0.1.8`、Windows MCP 增强版 `0.2.21`（重启保留各会话「AI 控制电脑」开关）、Subscriptions Enhanced `0.4.32`。办公版不装手机远程。已有办公环境请走[增量更新](office-update.md)，别用首次安装覆盖较新的版本。
 
 ## 1. 先启动一次 Desktop
 
@@ -31,7 +31,7 @@ if ($pluginExit -ne 0 -or $playwrightExit -ne 0) {
 
 `-ExecutionPolicy Bypass` 仅对本次子进程生效，不改系统执行策略。如需指定自定义 Desktop 安装目录，可分别给两条命令加 `-DesktopInstallDir`，传软件目录（含 `DeepSeek Harness.exe`），不要填 profile 目录。
 
-安装脚本先核对 GitHub Release SHA-256、已发布的 `.sha256` 和包清单；订阅增强 `v0.4.32` 的固定 SHA-256 是 `6a8b7539a8def75e4282c75ba0b6138db241de868d9aad19c4577b13792e8c97`。请保留 `%USERPROFILE%\.dsh\plugin-packages` 里的 `.tgz`，后续更新会用到。Playwright 优先使用电脑上已有的 Chrome，找不到时用 Microsoft Edge，不下载额外浏览器；它单独使用 `%USERPROFILE%\.dsh\browser-profiles\playwright`，不会共用日常浏览器登录态。脚本保留已有的 `playwright` 配置。
+安装脚本先核对 GitHub Release SHA-256、已发布的 `.sha256` 和包清单；订阅增强 `v0.4.32` 的固定 SHA-256 是 `6a8b7539a8def75e4282c75ba0b6138db241de868d9aad19c4577b13792e8c97`，Windows MCP 增强版 `v0.2.21` 的固定 SHA-256 是 `2402b5323036c44d216936b6e268bf663d7c20e472207d446f83a38eb0ed6c32`。请保留 `%USERPROFILE%\.dsh\plugin-packages` 里的 `.tgz`，后续更新会用到。Playwright 优先使用电脑上已有的 Chrome，找不到时用 Microsoft Edge，不下载额外浏览器；它单独使用 `%USERPROFILE%\.dsh\browser-profiles\playwright`，不会共用日常浏览器登录态。脚本保留已有的 `playwright` 配置。
 
 <details>
 <summary>手工分步安装</summary>
@@ -48,11 +48,12 @@ if ($pluginExit -ne 0 -or $playwrightExit -ne 0) {
    $null = Invoke-DesktopPatch -DesktopRoot $desktop -Path $patch -Action Normalize
    $cli = Join-Path $desktop 'resources\runtime\cli\bin\dsh.cmd'
    $pkgs = Join-Path $dshHome 'plugin-packages'
-   & $cli plugin --profile desktop add --ignore-scripts dsh-toolbox-ui dsh-windows-mcp dshmarket
+   & $cli plugin --profile desktop add --ignore-scripts dsh-toolbox-ui dshmarket
    if ($LASTEXITCODE -ne 0) { throw '社区插件安装失败。' }
    $archives = @(
        (Join-Path $pkgs 'local-dsh-harness-enhanced-0.1.13.tgz'),
        (Join-Path $pkgs 'dsh-toolbox-enhanced-0.1.8.tgz'),
+       (Join-Path $pkgs 'dsh-windows-mcp-0.2.21.tgz'),
        (Join-Path $pkgs 'dsh-subscriptions-enhanced-0.4.32.tgz')
    )
    & $cli plugin --profile desktop add --ignore-scripts @archives

@@ -26,11 +26,19 @@ if (-not $tar) { throw '找不到 Windows 自带的 tar.exe，无法核对插件
 . (Join-Path $PSScriptRoot 'desktop-deploy-common.ps1')
 $dshHome = Get-DshHome
 
-$community = @('dsh-toolbox-ui', 'dsh-windows-mcp', 'dshmarket')
+$community = @('dsh-toolbox-ui', 'dshmarket')
 $requiredCommunity = @('dsh-toolbox-ui')
 $bundles = @(
     @{ Repo = 'dsh-harness-enhanced'; Version = '0.1.13'; Asset = 'local-dsh-harness-enhanced-0.1.13.tgz'; Name = '@local/dsh-harness-enhanced' }
     @{ Repo = 'dsh-toolbox-enhanced'; Version = '0.1.8'; Asset = 'dsh-toolbox-enhanced-0.1.8.tgz'; Name = '@local/dsh-toolbox-enhanced' }
+    @{
+        Repo = 'dsh-windows-mcp-enhanced'
+        Version = '0.2.21'
+        Asset = 'dsh-windows-mcp-0.2.21.tgz'
+        Name = 'dsh-windows-mcp'
+        ExpectedSize = 116722
+        ExpectedHash = '2402b5323036c44d216936b6e268bf663d7c20e472207d446f83a38eb0ed6c32'
+    }
     @{
         Repo = 'dsh-plugin-subscriptions-enhanced'
         Version = '0.4.32'

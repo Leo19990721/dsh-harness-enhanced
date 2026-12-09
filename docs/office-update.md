@@ -23,12 +23,12 @@
 
 | 插件名 | 目标版本 | 文件名 | 下载地址 |
 | --- | --- | --- | --- |
-| `dsh-subscriptions-enhanced` | `0.4.32` | `dsh-subscriptions-enhanced-0.4.32.tgz` | [下载](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/download/v0.4.32/dsh-subscriptions-enhanced-0.4.32.tgz) |
+| `dsh-subscriptions-enhanced` | `0.4.33` | `dsh-subscriptions-enhanced-0.4.33.tgz` | [下载](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/download/v0.4.33/dsh-subscriptions-enhanced-0.4.33.tgz) |
 | `dsh-windows-mcp` | `0.2.21` | `dsh-windows-mcp-0.2.21.tgz` | [下载](https://github.com/Leo19990721/dsh-windows-mcp-enhanced/releases/download/v0.2.21/dsh-windows-mcp-0.2.21.tgz) |
 | `@local/dsh-toolbox-enhanced` | `0.1.8` | `dsh-toolbox-enhanced-0.1.8.tgz` | [下载](https://github.com/Leo19990721/dsh-toolbox-enhanced/releases/download/v0.1.8/dsh-toolbox-enhanced-0.1.8.tgz) |
 | `@local/dsh-harness-enhanced` | `0.1.13` | `local-dsh-harness-enhanced-0.1.13.tgz` | [下载](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/v0.1.13/local-dsh-harness-enhanced-0.1.13.tgz) |
 
-   订阅增强 [v0.4.32](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/tag/v0.4.32) 的安装包为 `354,074` 字节，SHA-256 为 `6a8b7539a8def75e4282c75ba0b6138db241de868d9aad19c4577b13792e8c97`（含 Antigravity 热重载优雅排空、跨代租约安全交接及同会话固定私有 MCP 工具前缀）。Windows MCP 增强版 [v0.2.21](https://github.com/Leo19990721/dsh-windows-mcp-enhanced/releases/tag/v0.2.21) 的安装包为 `116,722` 字节，SHA-256 为 `2402b5323036c44d216936b6e268bf663d7c20e472207d446f83a38eb0ed6c32`（会话级「AI 控制电脑」开关按 `sessionId` 持久化落盘，重启不重置）。
+   订阅增强 [v0.4.33](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/tag/v0.4.33) 的安装包为 `356,165` 字节，SHA-256 为 `703f7d2cb16080fde95c40c4e564c631cfdee0f4cc2996fa285177f3a14d7f85`（修复 Antigravity 预发帧连发消息/截图被 steer 静默丢弃、重开 ACP 同轮无正文前序消息丢失，并含热重载优雅排空及固定私有 MCP 工具前缀）。Windows MCP 增强版 [v0.2.21](https://github.com/Leo19990721/dsh-windows-mcp-enhanced/releases/tag/v0.2.21) 的安装包为 `116,722` 字节，SHA-256 为 `2402b5323036c44d216936b6e268bf663d7c20e472207d446f83a38eb0ed6c32`（会话级「AI 控制电脑」开关按 `sessionId` 持久化落盘，重启不重置）。
 
 3. **检查历史旧包名冲突**：同时核查 `profiles\desktop\package.json` 中是否还装着旧包名 `dsh-plugin-subscriptions-enhanced`（`0.2.9` 之前的早期包名）。若存在，标记为**待卸载旧包**，并按表中规则准备新版 `dsh-subscriptions-enhanced`；新旧两个包名不要同时保留。
 4. **只升级，不降级**。按语义版本（SemVer）比较，不按字符串排序（如 `0.4.9` 低于 `0.4.15`）：
@@ -36,7 +36,7 @@
    - 实装版本等于或高于表中版本，且原引用正常：跳过。若该插件的 `file:` 仍指向 `Temp`，或引用的 `.tgz` 已丢失，只迁移或补回**当前实装的同版本包**：优先复制仍可读取的原包，否则从原发布仓库下载同版本包。不要用表中较旧的包代替。
    - 有依赖记录但查不到实装版本时，不要当作未安装；先用原包清单或锁文件确认版本。若仍无法确认版本，或需要修复的 `file:` 引用找不到同版本包，说明具体问题，不生成可能降级或因缺包而失败的脚本。
 5. 表中固定版本可用 [README 的免克隆命令](../README.md#windows-批量部署)去掉 `-Install` 后暂存；该命令不修改 profile。若手工下载同版本迁移包，先保存为 `%USERPROFILE%\.dsh\plugin-packages\<文件名>.part`，用 `Invoke-WebRequest -UseBasicParsing -MaximumRedirection 5 -TimeoutSec 120`：
-   - 以 GitHub Release API 的 SHA-256 和大小核对归档；如果同时发布 `.sha256`，还要和该文件的摘要一致。订阅增强 `0.4.32` 必须与上列固定值一致。
+   - 以 GitHub Release API 的 SHA-256 和大小核对归档；如果同时发布 `.sha256`，还要和该文件的摘要一致。订阅增强 `0.4.33` 必须与上列固定值一致。
    - 用系统自带 `tar.exe -xOzf "<.part路径>" package/package.json` 解析 JSON，核对 `name`、`version` 和非空的 `dsh.bundle.patch`；迁移必须核对当前实装版本。通过后再改名为 `.tgz`；失败则删除该 `.part`，先解决失败原因再更新插件。
 
 ---

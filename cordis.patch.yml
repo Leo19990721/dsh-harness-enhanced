@@ -6,6 +6,10 @@
       name: '@local/dsh-harness-enhanced/subagent-models'
     - id: goal-awareness
       name: '@local/dsh-harness-enhanced/goal-awareness'
+    - id: local-sessions
+      name: '@local/dsh-harness-enhanced/local-sessions'
+    - id: subagent-diagnostics
+      name: '@local/dsh-harness-enhanced/subagent-diagnostics'
 - id: preset-standard
   name: '@deepseek-ai/dsh-agent-preset'
   config:

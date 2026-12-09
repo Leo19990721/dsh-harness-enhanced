@@ -1,3 +1,5 @@
+import { DEFAULT_HEALTH_COOLDOWN_MS, isProviderHardFailing } from './subagent-diagnostics-host.js';
+
 const DEFAULT_TIMEOUT_MS = 12_000;
 const POLICY_EVENT_TYPE = 'subagent/model-selection-policy';
 
@@ -57,11 +59,47 @@ function readConfiguredFallbackRoutes(ctx) {
   }
 }
 
+function resolveActiveParentRoute(agent) {
+  const current = typeof agent?.model?.current === 'function' ? agent.model.current() : undefined;
+  if (isNonEmptyString(current?.provider) && isNonEmptyString(current?.model)) {
+    return { provider: current.provider, model: current.model };
+  }
+  const opts = agent?.options;
+  if (isNonEmptyString(opts?.provider) && isNonEmptyString(opts?.model)) {
+    // Atomic selection: never pair current.provider with a different provider's model from agent.options.
+    if (!isNonEmptyString(current?.provider) || current.provider === opts.provider) {
+      return { provider: opts.provider, model: opts.model };
+    }
+  }
+  return undefined;
+}
+
+function resolveParentProvider(agent, activeRoute) {
+  const current = typeof agent?.model?.current === 'function' ? agent.model.current() : undefined;
+  if (isNonEmptyString(current?.provider)) return current.provider;
+  if (isNonEmptyString(activeRoute?.provider)) return activeRoute.provider;
+  if (isNonEmptyString(agent?.options?.provider)) return agent.options.provider;
+  return undefined;
+}
+
 export async function discoverAllowedModelRoutes(ctx, agent, cache = new Map(), options = {}) {
   const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
     ? options.timeoutMs
     : DEFAULT_TIMEOUT_MS;
   const signal = options.signal;
+  const healthOptions = {
+    ...(typeof options.now === 'number' ? { now: options.now } : {}),
+    cooldownMs: Number.isFinite(options.healthCooldownMs) && options.healthCooldownMs > 0
+      ? options.healthCooldownMs
+      : DEFAULT_HEALTH_COOLDOWN_MS,
+  };
+  const isHardFailing = providerId => {
+    if (options.filterHardFailing === false) return false;
+    if (typeof options.isProviderHardFailing === 'function') {
+      return options.isProviderHardFailing(providerId) === true;
+    }
+    return isProviderHardFailing(ctx, providerId, healthOptions);
+  };
   const llm = ctx.get?.('llm') ?? ctx.llm;
   const providers = typeof llm?.listProviders === 'function' ? llm.listProviders() : [];
   const providerIds = [];
@@ -80,14 +118,18 @@ export async function discoverAllowedModelRoutes(ctx, agent, cache = new Map(), 
     if (!seenProviders.has(cachedProvider)) cache.delete(cachedProvider);
   }
 
-  const routes = [];
-  const seenRoutes = new Set();
-  const addRoute = (provider, model) => {
+  // Collect candidate models per provider first (preserving live empty-list cache invalidation)
+  // so we can apply hard-failure filtering without ever eliminating the parent provider
+  // or the last remaining available provider.
+  const candidatesByProvider = new Map();
+  const addCandidate = (provider, model) => {
     if (!isNonEmptyString(provider) || !isNonEmptyString(model)) return;
-    const key = `${provider}\0${model}`;
-    if (seenRoutes.has(key)) return;
-    seenRoutes.add(key);
-    routes.push({ provider, model });
+    let list = candidatesByProvider.get(provider);
+    if (!list) {
+      list = [];
+      candidatesByProvider.set(provider, list);
+    }
+    if (!list.includes(model)) list.push(model);
   };
 
   if (typeof llm?.listModels === 'function' && providerIds.length > 0) {
@@ -106,33 +148,62 @@ export async function discoverAllowedModelRoutes(ctx, agent, cache = new Map(), 
         for (const model of result.value) {
           if (isNonEmptyString(model?.id)) {
             discovered.push(model.id);
-            addRoute(providerId, model.id);
           }
         }
-        if (discovered.length > 0) cache.set(providerId, discovered);
-        else cache.delete(providerId);
+        // Never overwrite an empty live model list (e.g. free/logged-out account) with stale cache.
+        if (discovered.length > 0) {
+          cache.set(providerId, discovered);
+          for (const modelId of discovered) addCandidate(providerId, modelId);
+        } else {
+          cache.delete(providerId);
+        }
       } else {
         const cached = cache.get(providerId);
         if (Array.isArray(cached)) {
-          for (const modelId of cached) addRoute(providerId, modelId);
+          for (const modelId of cached) addCandidate(providerId, modelId);
         }
       }
     }
   }
 
-  // Keep any explicitly configured routes for currently registered providers
-  // (e.g. custom endpoints whose listModels() is empty or temporarily unreachable).
+  // Keep any explicitly configured fallback routes for currently registered providers.
   for (const route of readConfiguredFallbackRoutes(ctx)) {
     if (seenProviders.size === 0 || seenProviders.has(route.provider)) {
-      addRoute(route.provider, route.model);
+      addCandidate(route.provider, route.model);
     }
   }
 
-  // Always preserve the parent session's active model if known.
-  const activeProvider = agent?.options?.provider;
-  const activeModel = agent?.options?.model;
-  if (isNonEmptyString(activeProvider) && isNonEmptyString(activeModel)) {
-    addRoute(activeProvider, activeModel);
+  const activeRoute = resolveActiveParentRoute(agent);
+  const parentProvider = resolveParentProvider(agent, activeRoute);
+
+  const availableProviders = [...candidatesByProvider.keys()];
+  let keptProviders = availableProviders.filter(
+    providerId => providerId === parentProvider || !isHardFailing(providerId),
+  );
+  // Never filter out the last available provider(s).
+  if (keptProviders.length === 0 && availableProviders.length > 0) {
+    keptProviders = availableProviders;
+  }
+
+  const routes = [];
+  const seenRoutes = new Set();
+  const addRoute = (provider, model) => {
+    if (!isNonEmptyString(provider) || !isNonEmptyString(model)) return;
+    const key = `${provider}\0${model}`;
+    if (seenRoutes.has(key)) return;
+    seenRoutes.add(key);
+    routes.push({ provider, model });
+  };
+
+  for (const providerId of keptProviders) {
+    for (const modelId of candidatesByProvider.get(providerId) ?? []) {
+      addRoute(providerId, modelId);
+    }
+  }
+
+  // Always preserve the parent session's active { provider, model } atomically if known.
+  if (activeRoute) {
+    addRoute(activeRoute.provider, activeRoute.model);
   }
 
   return routes;

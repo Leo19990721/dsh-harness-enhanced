@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Local cross-session collaboration",
+    "description": "Registers local_list_sessions, local_read_session, local_create_session, local_send_message, local_wait_sessions, local_interrupt_session, and local_get_operation for safe, approval-gated, idempotent collaboration across local root sessions."
+  }
+}

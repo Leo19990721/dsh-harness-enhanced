@@ -2,6 +2,8 @@ import { FAILED_MESSAGE_PATH, MAX_RECOVERY_EVENTS, failureProof, isCompactionId,
 import { recoverFailedText } from './failed-message.js';
 import { registerDirectoryLinkHost } from './directory-link-host.js';
 import { registerSafeIdleUpgradeHost } from './safe-idle-upgrade-host.js';
+export { registerLocalSessionsHost } from './local-sessions-host.js';
+export { registerSubagentDiagnosticsHost } from './subagent-diagnostics-host.js';
 
 const HEADERS = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
 const MAX_STORED_BYTES = 8 * 1024 * 1024;

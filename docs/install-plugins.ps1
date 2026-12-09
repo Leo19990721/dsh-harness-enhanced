@@ -29,29 +29,43 @@ $dshHome = Get-DshHome
 $community = @('dsh-toolbox-ui', 'dshmarket')
 $requiredCommunity = @('dsh-toolbox-ui')
 $bundles = @(
-    @{ Repo = 'dsh-harness-enhanced'; Version = '0.1.13'; Asset = 'local-dsh-harness-enhanced-0.1.13.tgz'; Name = '@local/dsh-harness-enhanced' }
+    @{
+        Repo = 'dsh-harness-enhanced'
+        Version = '0.1.14'
+        Asset = 'local-dsh-harness-enhanced-0.1.14.tgz'
+        Name = '@local/dsh-harness-enhanced'
+        ExpectedSize = 112374
+        ExpectedHash = '58aee38a874872b365279d015a9ba844d850f4b33769e3876cd135be1daf3465'
+    }
     @{ Repo = 'dsh-toolbox-enhanced'; Version = '0.1.8'; Asset = 'dsh-toolbox-enhanced-0.1.8.tgz'; Name = '@local/dsh-toolbox-enhanced' }
     @{
         Repo = 'dsh-windows-mcp-enhanced'
-        Version = '0.2.21'
-        Asset = 'dsh-windows-mcp-0.2.21.tgz'
+        Version = '0.2.22'
+        Asset = 'dsh-windows-mcp-0.2.22.tgz'
         Name = 'dsh-windows-mcp'
-        ExpectedSize = 116722
-        ExpectedHash = '2402b5323036c44d216936b6e268bf663d7c20e472207d446f83a38eb0ed6c32'
+        ExpectedSize = 118577
+        ExpectedHash = '74dc02cb20896a9390ab52233e390577319a71dde2ac297c6b5e058395f0046c'
     }
     @{
         Repo = 'dsh-plugin-subscriptions-enhanced'
-        Version = '0.4.33'
-        Asset = 'dsh-subscriptions-enhanced-0.4.33.tgz'
+        Version = '0.4.34'
+        Asset = 'dsh-subscriptions-enhanced-0.4.34.tgz'
         Name = 'dsh-subscriptions-enhanced'
-        ExpectedSize = 356165
-        ExpectedHash = '703f7d2cb16080fde95c40c4e564c631cfdee0f4cc2996fa285177f3a14d7f85'
+        ExpectedSize = 364064
+        ExpectedHash = 'bd5823992a546ce35a02e8f5f97aa9b28e2222bd516a04bae94fb14d98c64c63'
     }
 )
 if ($Profile -eq 'full') {
     $community += 'ds-harness-remote'
     $requiredCommunity += 'ds-harness-remote'
-    $bundles += @{ Repo = 'dsh-remote-enhanced'; Version = '0.1.15'; Asset = 'dsh-remote-enhanced-0.1.15.tgz'; Name = '@local/dsh-remote-enhanced' }
+    $bundles += @{
+        Repo = 'dsh-remote-enhanced'
+        Version = '0.1.16'
+        Asset = 'dsh-remote-enhanced-0.1.16.tgz'
+        Name = '@local/dsh-remote-enhanced'
+        ExpectedSize = 85046
+        ExpectedHash = '143a74adc49e3a480510d0692515dfc8c99fdcab3c40754b1c10b982c70e38cf'
+    }
 }
 
 $stage = Join-Path $dshHome 'plugin-packages'

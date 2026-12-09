@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "同机跨会话协作",
+    "description": "提供 local_list_sessions、local_read_session、local_create_session、local_send_message、local_wait_sessions、local_interrupt_session 与 local_get_operation，支持同机多工作区根会话只读巡检、安全委派、审批放行及幂等回执。"
+  }
+}

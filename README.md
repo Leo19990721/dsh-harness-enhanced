@@ -4,8 +4,8 @@
 
 | 用途 | 参数 | 安装内容 |
 | --- | --- | --- |
-| **办公/领导推荐** | `-Profile office`（默认） | `dsh-toolbox-ui`、`dshmarket`；Harness Enhanced `0.1.13`、Toolbox Enhanced `0.1.8`、Windows MCP 增强版 `0.2.21`、Subscriptions Enhanced `0.4.32`。不安装手机远程。 |
-| **个人全量** | `-Profile full` | 办公 6 件套，再加 `ds-harness-remote` 和 Remote Enhanced `0.1.15`。 |
+| **办公/领导推荐** | `-Profile office`（默认） | `dsh-toolbox-ui`、`dshmarket`；Harness Enhanced `0.1.14`、Toolbox Enhanced `0.1.8`、Windows MCP 增强版 `0.2.22`、Subscriptions Enhanced `0.4.34`。不安装手机远程。 |
+| **个人全量** | `-Profile full` | 办公 6 件套，再加 `ds-harness-remote` 和 Remote Enhanced `0.1.16`。 |
 
 **先打开 Desktop 一次，等主界面加载完，再从右下角托盘彻底退出。** 可先查看[安装脚本](docs/install-plugins.ps1)和[共用脚本](docs/desktop-deploy-common.ps1)。不克隆仓库，直接在 Windows 自带的 **Windows PowerShell 5.1** 粘贴运行：
 
@@ -20,7 +20,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 `-ExecutionPolicy Bypass` 只作用于这次子进程，便于运行刚下载的脚本，不改系统策略。去掉 `-Install` 只下载并校验 `.tgz`；包存放在 `%USERPROFILE%\.dsh\plugin-packages`，安装后请保留。浏览器配置、桌控初始化和验收见[办公部署手册](docs/office-setup.md)；已有办公环境请用[增量更新指南](docs/office-update.md)，避免降级。
 
-只装本仓库的 Harness Enhanced 时，从 [v0.1.13 Release](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/v0.1.13) 下载 `local-dsh-harness-enhanced-0.1.13.tgz`（不要选 Source code），在「插件 → 添加插件」粘贴该 `.tgz` 的绝对路径。适配基准为 DSH `0.2.2-rc.5`。
+只装本仓库的 Harness Enhanced 时，从 [v0.1.14 Release](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/v0.1.14) 下载 `local-dsh-harness-enhanced-0.1.14.tgz`（不要选 Source code），在「插件 → 添加插件」粘贴该 `.tgz` 的绝对路径。适配基准为 DSH `0.2.2-rc.5`。
 
 ## 代码块复制提示
 
@@ -79,6 +79,18 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 发起会话及其根会话可用 `status`；`includeActive: true` 仅在本会话树内显示阻塞者身份。首包交给原生安装器前，只能由根会话用 `cancel` 取消。工具不卸载旧包、不重启；`enabled: false` 保留原有启用状态。`restart-required` 表示须重启；`needs_review` 表示须核对，若同时显示 `inFlight`，请等原生安装收尾，不要重试。
 
 批次收尾后，只向原根会话发一次纯文本回执。`reported` 表示回执已入队并通过保存检查；`enqueued` 表示已入队但未确认保存；这两种情况都不会补发。回执触发的回合不能再排升级。安装器只读取私有副本；仍被 profile 依赖引用的副本保留，其余自有暂存文件在原生操作结束后回收。
+
+## 同机跨会话协作
+
+内置独立开关模块 `local-sessions`（默认启用），注册 7 个对标远程协作语义的本机跨会话工具：`local_list_sessions`、`local_read_session`、`local_create_session`、`local_send_message`、`local_wait_sessions`、`local_interrupt_session`、`local_get_operation`。所有工具均采用严格 JSON Schema 校验，并返回完整 JSON 文本以便全路由无损读取。
+
+变更类操作默认仅限根会话调用，禁止在插件升级回执回合执行，且严格校验工作区归属、拒绝自发自等、拒绝直接触达子智能体（引导改走原生 `send_message`）及已归档会话。审批策略对齐 DSH 原生沙箱语义：`danger-full-access` 直接放行，`workspace-write` / `read-only` 须经 `approval.request` 逐次放行，缺失策略或审批拒绝一律阻断。每次变更按 profile 级 HMR 存活账本维护 `operationId` 指纹幂等（账本不保存消息正文，绝不淘汰 `pending` / `unknown` 条目），发送消息时透传确定性 `requestId = "local-op:" + operationId` 复用原生日志幂等并自动唤醒冷会话。
+
+## 子智能体失败诊断
+
+内置独立开关模块 `subagent-diagnostics`（默认启用）。监听运行期 `agent/error`、`agent/request-error`、`session/event`，按会话缓存脱敏且限长的失败摘要（必要时经 `sessionQuery` 只读兜底）；当子智能体因错误结束向父会话发送 `subagent-settled` 通知时，在原生 `agent/pre-step` 瀑布流中不可变追加路由、阶段、错误码、状态码及脱敏原因，不泄露令牌、密钥或长堆栈。
+
+同时维护按 Provider 维度的全局路由健康遥测，提供只读工具 `list_model_route_health` 巡检全部已注册 Provider 的实时模型清单及健康态（`healthy` / `no_models` / `failing` / `degraded` / `unknown`）。`subagent-models` 在新建会话写入可选模型清单时，既不再用旧缓存覆盖实时空列表，也会自动过滤近期认证或额度硬失败且未恢复的 Provider（仍保留父会话当前正在使用的路由）。
 
 ## 开发
 

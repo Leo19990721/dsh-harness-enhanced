@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Subagent failure diagnostics and route health",
+    "description": "Appends sanitized failure diagnostics to parent notices when a subagent fails, exposes list_model_route_health for all registered providers, and filters recently hard-failing routes from new session subagent policies."
+  }
+}

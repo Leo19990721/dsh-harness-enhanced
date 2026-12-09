@@ -697,3 +697,448 @@ test('cold queued ledger mounted inside real HMR starts its install in a separat
   assert.equal(transactionEntered, 1);
   assert.equal(h.installs.length, 1);
 });
+
+async function collabFixture(t) {
+  const dir = await mkdtemp(join(await realpath(tmpdir()), 'dsh-installed-collab-'));
+  const wsDir = join(dir, 'workspace-a');
+  await mkdir(wsDir, { recursive: true });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const { ctx, adapter } = await harness(t);
+  const [storage, storageJson, storageDomain, persistenceJsonl, sessionQuery, workspace,
+    typert, remoteAccess, apiGateway, defaultModel, attachmentLocal, fsLocal,
+    approvalMod, sandboxPolicyMod, sessionControllerMod] = await Promise.all([
+    'dsh-storage', 'dsh-storage-json', 'dsh-storage-domain', 'dsh-session-persistence-jsonl',
+    'dsh-session-query', 'dsh-workspace', 'dsh-typert-registry', 'dsh-api-remote-access',
+    'dsh-api-gateway', 'dsh-agent-default-model', 'dsh-attachment-local', 'dsh-fs-local',
+    'dsh-user-approval', 'dsh-sandbox-policy', 'dsh-api-session-controller',
+  ].map(fromDsh));
+
+  ctx.provide('profileContext', { dir });
+  const plug = mod => mod.default ?? mod;
+  await ctx.plugin(plug(storage));
+  await ctx.plugin(plug(storageJson), { root: join(dir, 'storage') });
+  await ctx.plugin(plug(storageDomain), { backend: 'json' });
+  await ctx.plugin(plug(persistenceJsonl), { root: join(dir, 'sessions') });
+  await ctx.plugin(plug(sessionQuery));
+  await ctx.plugin(plug(workspace));
+  await ctx.plugin(plug(typert));
+  await ctx.plugin(plug(remoteAccess));
+  await ctx.plugin(plug(apiGateway));
+  await ctx.plugin(plug(defaultModel), { provider: 'codex', model: ASTRA });
+  await ctx.plugin(plug(attachmentLocal), { dshHome: dir });
+  await ctx.plugin(plug(fsLocal), { cwd: wsDir });
+  await ctx.plugin(plug(approvalMod), { policy: 'ask' });
+  await ctx.plugin(plug(sandboxPolicyMod), { mode: 'workspace-write', workspaceRoot: wsDir });
+  // Minimal fileUploads stub required by SessionController.inject
+  ctx.provide('fileUploads', {
+    registerAgentResolver: () => () => {},
+    resolve: () => undefined,
+    bindPrompt: () => ({ commit() {}, [Symbol.dispose]() {} }),
+  });
+  await ctx.plugin(plug(sessionControllerMod), { nativeOpen: false });
+
+  const ws = await ctx.workspaceRegistry.create(wsDir, 'Collab Workspace');
+  const { registerLocalSessionsHost } = await import('../../local-sessions-host.js');
+  const { registerSubagentDiagnosticsHost } = await import('../../subagent-diagnostics-host.js');
+  await registerLocalSessionsHost(ctx);
+  registerSubagentDiagnosticsHost(ctx);
+
+  let approvalAnswer = 'allowed-once';
+  const approvalAsks = [];
+  ctx.on('approval/request', async req => {
+    approvalAsks.push(req);
+    return approvalAnswer;
+  }, { global: true });
+
+  return {
+    ctx,
+    adapter,
+    ws,
+    wsDir,
+    approvalAsks,
+    setApproval: value => { approvalAnswer = value; },
+  };
+}
+
+test('native DSH 0.2.2-rc.5: local_* tools pass schema validation, guardrails, approval, real SessionController prompt & idempotency', async t => {
+  const h = await collabFixture(t);
+  const allNewTools = [
+    'local_list_sessions',
+    'local_read_session',
+    'local_create_session',
+    'local_send_message',
+    'local_wait_sessions',
+    'local_interrupt_session',
+    'local_get_operation',
+    'list_model_route_health',
+  ];
+  for (const toolName of allNewTools) {
+    const def = h.ctx.tools.get(toolName);
+    assert.ok(def, `tool "${toolName}" must be registered`);
+    // Native PTC & Tool runtime schema validation must accept every schema cleanly.
+    tools.assertSupportedJsonSchema(def.parameters);
+    tools.assertSupportedJsonSchema(def.output.schema);
+    assert.equal(def.parameters.additionalProperties, false);
+  }
+
+  // Create two real root sessions via native SessionController
+  const s1 = await h.ctx.sessionController.create({ workspaceId: h.ws.id, agentPreset: 'fixture' });
+  const s2 = await h.ctx.sessionController.create({ workspaceId: h.ws.id, agentPreset: 'fixture' });
+  const caller = h.ctx.agents.get(s1.sessionId);
+  const peer = h.ctx.agents.get(s2.sessionId);
+  assert.ok(caller && peer);
+
+  // Also create a real subagent session under caller
+  const childId = `subagent-${randomUUID()}`;
+  await h.ctx.agents.create({
+    sessionId: childId,
+    meta: { cwd: h.wsDir, origin: 'subagent', parentSession: caller.id },
+    agentOptions: { provider: 'codex', model: ASTRA },
+    async setup(agentCtx) { await h.ctx.agentPresets.mount(agentCtx, 'fixture'); },
+  });
+
+  const callTool = (toolName, args, agent = caller) => {
+    const def = h.ctx.tools.get(toolName);
+    return def.execute(args, { agent, callId: llm.ToolCallId(`call-${toolName}`), signal: new AbortController().signal });
+  };
+
+  // local_list_sessions lists workspace & excludes subagent
+  const wsList = await callTool('local_list_sessions', {});
+  assert.equal(wsList.workspaces.length, 1);
+  assert.equal(wsList.workspaces[0].workspaceId, h.ws.id);
+  assert.equal(wsList.workspaces[0].sessionCount, 2);
+  assert.equal(wsList.workspaces[0].isCurrentWorkspace, true);
+
+  const sessList = await callTool('local_list_sessions', { workspaceId: h.ws.id, includeBlank: true });
+  assert.deepEqual(new Set(sessList.sessions.map(s => s.sessionId)), new Set([caller.id, peer.id]));
+
+  // Self-send rejected
+  const opSelf = 'native_op_self_0000001';
+  await assert.rejects(
+    callTool('local_send_message', { workspaceId: h.ws.id, sessionId: caller.id, operationId: opSelf, message: 'loop' }),
+    err => err.code === 'SELF_SESSION_FORBIDDEN',
+  );
+
+  // Subagent target rejected
+  const opSub = 'native_op_sub_00000001';
+  await assert.rejects(
+    callTool('local_send_message', { workspaceId: h.ws.id, sessionId: childId, operationId: opSub, message: 'direct' }),
+    err => err.code === 'SUBAGENT_USE_SEND_MESSAGE',
+  );
+
+  // Approval tests run inside a real open turn on caller (DSH native ApprovalService requires turn-enclosed audit pairs)
+  const opSend = 'native_op_send_0000001';
+  let sent, replayed;
+  const turnOutcome = Promise.withResolvers();
+  h.adapter.onOrdinary = async req => {
+    if (req.sessionId !== caller.id) return;
+    h.adapter.onOrdinary = undefined;
+    try {
+      h.setApproval('rejected');
+      await assert.rejects(
+        callTool('local_send_message', { workspaceId: h.ws.id, sessionId: peer.id, operationId: opSend, message: 'Hello peer!' }),
+        err => err.code === 'APPROVAL_DENIED',
+      );
+      assert.equal(h.approvalAsks.length, 1);
+
+      // Approval allowed -> queues prompt via real SessionController.prompt
+      h.setApproval('allowed-once');
+      sent = await callTool('local_send_message', { workspaceId: h.ws.id, sessionId: peer.id, operationId: opSend, message: 'Hello peer!' });
+      // Replaying same operationId is idempotent (no duplicate turn or approval prompt)
+      replayed = await callTool('local_send_message', { workspaceId: h.ws.id, sessionId: peer.id, operationId: opSend, message: 'Hello peer!' });
+      turnOutcome.resolve();
+    } catch (error) {
+      turnOutcome.reject(error);
+    }
+  };
+  await send(h.ctx, caller, 'delegate task to peer');
+  await within(turnOutcome.promise, 5_000);
+  assert.equal(sent.status, 'accepted');
+  assert.equal(sent.requestId, `local-op:${opSend}`);
+  assert.deepEqual(replayed, sent);
+  assert.equal(h.approvalAsks.length, 2, 'replay must not trigger a third approval request');
+
+  // Wait for peer to finish via local_wait_sessions
+  const waited = await callTool('local_wait_sessions', {
+    targets: [{ workspaceId: h.ws.id, sessionId: peer.id }],
+    timeoutMs: 8_000,
+  });
+  assert.equal(waited.timedOut, false);
+  assert.equal(waited.targets[0].status, 'idle');
+
+  // Verify peer actually received the message with deterministic rpcId and completed 1 turn
+  const peerUserMsgs = events(peer.session, 'user/message').filter(e => e.data.source.kind === 'user');
+  assert.equal(peerUserMsgs.length, 1);
+  assert.equal(peerUserMsgs[0].data.source.rpcId, `local-op:${opSend}`);
+
+  // local_read_session reads real records from peer
+  const readRes = await callTool('local_read_session', { workspaceId: h.ws.id, sessionId: peer.id, maxMessages: 10 });
+  assert.equal(readRes.status, 'idle');
+  assert.ok(readRes.records.length > 0);
+  assert.ok(JSON.stringify(readRes.records).includes('Hello peer!'));
+
+  // local_interrupt_session on idle peer returns already_idle (inside an open turn for approval audit)
+  const opInt = 'native_op_int_00000001';
+  const intOutcome = Promise.withResolvers();
+  h.adapter.onOrdinary = async req => {
+    if (req.sessionId !== caller.id) return;
+    h.adapter.onOrdinary = undefined;
+    try {
+      intOutcome.resolve(await callTool('local_interrupt_session', { workspaceId: h.ws.id, sessionId: peer.id, operationId: opInt }));
+    } catch (error) { intOutcome.reject(error); }
+  };
+  await send(h.ctx, caller, 'check interrupt on idle peer');
+  const intRes = await within(intOutcome.promise, 5_000);
+  assert.equal(intRes.status, 'already_idle');
+
+  // local_get_operation returns stored receipt
+  const receipt = await callTool('local_get_operation', { operationId: opSend });
+  assert.equal(receipt.status, 'completed');
+  assert.equal(receipt.result.requestId, `local-op:${opSend}`);
+});
+
+test('native DSH 0.2.2-rc.5: subagent failure diagnostic enriches non-antigravity parent via agent/pre-step and updates route health + subagent-models filtering', async t => {
+  const { ctx, adapter } = await harness(t);
+  const { DIAGNOSTIC_MARKER, registerSubagentDiagnosticsHost } = await import('../../subagent-diagnostics-host.js');
+  const { apply: applySubagentModels } = await import('../../subagent-models-host.js');
+
+  // Add real providers: antigravity (healthy), empty-free (returns []), and auth-transient (ordinary AUTH)
+  class HealthyAdapter extends llm.LlmAdapter {
+    async listModels() { return [{ provider: 'antigravity', id: 'gemini-4-neon', name: 'Gemini 4 Neon' }]; }
+    async resolveModel(provider, id) { return { provider, id, name: id, context: { contextWindow: 200_000 }, defaultMaxTokens: 8192, inputModalities: ['text'] }; }
+    async *stream() {
+      yield { type: 'block-start', index: 0, blockType: 'text' };
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'healthy-ok' } };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    }
+  }
+  class EmptyAdapter extends llm.LlmAdapter {
+    async listModels() { return []; }
+    async resolveModel(provider, id) { return { provider, id, name: id, context: { contextWindow: 100_000 }, defaultMaxTokens: 4096, inputModalities: ['text'] }; }
+    async *stream() { yield { type: 'finish', reason: { kind: 'stop' } }; }
+  }
+  adapter.listModels = async () => [{ provider: 'codex', id: ASTRA, name: ASTRA }];
+  ctx.llm.registerAdapter(['antigravity'], new HealthyAdapter());
+  ctx.llm.registerAdapter(['empty-free'], new EmptyAdapter());
+
+  registerSubagentDiagnosticsHost(ctx);
+  applySubagentModels(ctx);
+
+  // Run one healthy turn on antigravity so route health records it as healthy
+  const healthyAgent = (await ctx.agents.create({
+    sessionId: `agy-warmup-${randomUUID()}`,
+    agentOptions: { provider: 'antigravity', model: 'gemini-4-neon' },
+    async setup(agentCtx) { await ctx.agentPresets.mount(agentCtx, 'fixture'); },
+  })).agent;
+  await send(ctx, healthyAgent, 'warmup');
+
+  // Non-antigravity parent on codex (receives agent/pre-step enrichment)
+  const codexParent = (await ctx.agents.create({
+    sessionId: `parent-codex-${randomUUID()}`,
+    agentOptions: { provider: 'codex', model: ASTRA },
+    async setup(agentCtx) { await ctx.agentPresets.mount(agentCtx, 'fixture'); },
+  })).agent;
+
+  // Create a child subagent on failing-codex whose LLM call fails with ACCOUNT_QUOTA_EXCEEDED + secret token in error
+  const failingAdapter = new Adapter();
+  failingAdapter.providerRetryPolicy = () => llm.resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'fixture');
+  failingAdapter.listModels = async () => [{ provider: 'failing-codex', id: ASTRA, name: ASTRA }];
+  failingAdapter.onOrdinary = async () => {
+    throw new llm.LlmError('Account quota exceeded Authorization: Bearer top_secret_leak_999999', 'ACCOUNT_QUOTA_EXCEEDED', {
+      status: 429,
+      providerRetryAfterMs: 45_000,
+    });
+  };
+  ctx.llm.registerAdapter(['failing-codex'], failingAdapter);
+
+  const child = (await ctx.agents.create({
+    sessionId: `child-${randomUUID()}`,
+    agentOptions: { provider: 'failing-codex', model: ASTRA },
+    async setup(agentCtx) { await ctx.agentPresets.mount(agentCtx, 'fixture'); },
+  })).agent;
+  await send(ctx, child, 'run failing child task');
+  assert.equal(codeOf(child.session), 'ACCOUNT_QUOTA_EXCEEDED');
+
+  // Deliver a native subagent-settled error notice to codex parent; agent/pre-step must append [Subagent error details]
+  const notice = llm.createUserMessage({
+    source: {
+      kind: 'subagent-settled',
+      form: 'notice',
+      summary: 'Background subagent worker failed before it finished.',
+      stopReason: 'error',
+      senderSessionId: child.id,
+    },
+    content: text('Background subagent worker failed before it finished.'),
+  });
+  codexParent.followup(notice);
+  await codexParent.whenIdle();
+
+  const persistedNotice = events(codexParent.session, 'user/message').find(e => e.data.id === notice.id)?.data;
+  assert.ok(persistedNotice, 'codex parent must persist the settled notice');
+  const fullText = visible(persistedNotice);
+  assert.ok(fullText.includes(DIAGNOSTIC_MARKER));
+  assert.match(fullText, /provider=failing-codex/);
+  assert.match(fullText, new RegExp(`model=${ASTRA}`));
+  assert.match(fullText, /code=ACCOUNT_QUOTA_EXCEEDED/);
+  assert.match(fullText, /status=429/);
+  assert.match(fullText, /retryAfterMs=45000/);
+  assert.equal(fullText.includes('top_secret_leak_999999'), false, 'secret token must be redacted');
+
+  // list_model_route_health accurately reflects healthy, failing, and no_models
+  const healthTool = ctx.tools.get('list_model_route_health');
+  const report = await healthTool.execute({}, { agent: codexParent, callId: llm.ToolCallId('health-1'), signal: new AbortController().signal });
+  const byId = new Map(report.providers.map(p => [p.providerId, p]));
+  assert.equal(byId.get('antigravity').health, 'healthy');
+  assert.equal(byId.get('failing-codex').health, 'failing');
+  assert.equal(byId.get('empty-free').health, 'no_models');
+
+  // New top-level session on antigravity must exclude hard-failing failing-codex and empty-free from subagent policy
+  const freshHandle = await ctx.agents.create({
+    sessionId: `fresh-${randomUUID()}`,
+    agentOptions: { provider: 'antigravity', model: 'gemini-4-neon' },
+    async setup(agentCtx) { await ctx.agentPresets.mount(agentCtx, 'fixture'); },
+  });
+  const policyEv = events(freshHandle.agent.session, 'subagent/model-selection-policy').at(-1);
+  assert.ok(policyEv, 'subagent-models must write model-selection-policy');
+  assert.deepEqual(policyEv.data.allowedModels, [
+    { provider: 'codex', model: ASTRA },
+    { provider: 'antigravity', model: 'gemini-4-neon' },
+  ]);
+});
+
+test('native DSH 0.2.2-rc.5: real Session.append two-arg session/event + Antigravity zero-mutation M0 + shared Symbol resolveDiagnostic end-to-end', async t => {
+  const { ctx } = await harness(t);
+  const [sessionQueryMod] = await Promise.all(['dsh-session-query'].map(fromDsh));
+  await ctx.plugin(sessionQueryMod.default ?? sessionQueryMod);
+
+  const {
+    DIAGNOSTIC_MARKER,
+    SUBAGENT_DIAGNOSTICS_KEY,
+    getProviderHealthRecord,
+    registerSubagentDiagnosticsHost,
+  } = await import('../../subagent-diagnostics-host.js');
+
+  class AgyAdapter extends llm.LlmAdapter {
+    async listModels() { return [{ provider: 'antigravity', id: 'gemini-4-neon', name: 'Gemini 4 Neon' }]; }
+    async resolveModel(provider, id) { return { provider, id, name: id, context: { contextWindow: 200_000 }, defaultMaxTokens: 8192, inputModalities: ['text'] }; }
+    async *stream() {
+      yield { type: 'block-start', index: 0, blockType: 'text' };
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: 'agy-ok' } };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    }
+  }
+  ctx.llm.registerAdapter(['antigravity'], new AgyAdapter());
+
+  const diagPlugin = {
+    name: 'test-subagent-diagnostics-scope',
+    apply(scope) {
+      registerSubagentDiagnosticsHost(scope);
+    },
+  };
+  const fork = ctx.plugin(diagPlugin);
+  await fork;
+
+  // Verify real Session.append() triggers two-argument session/event (session, event)
+  const childHandle = await ctx.agents.create({
+    sessionId: `child-append-${randomUUID()}`,
+    agentOptions: { provider: 'codex', model: ASTRA },
+    async setup(agentCtx) { await ctx.agentPresets.mount(agentCtx, 'fixture'); },
+  });
+  const childSession = childHandle.agent.session;
+  childSession.append('request/context', { provider: 'codex', model: ASTRA, contextWindow: W });
+  childSession.append('turn/start', { turn: 1 });
+  childSession.append('turn/end', {
+    turn: 1,
+    reason: {
+      kind: 'error',
+      error: {
+        code: 'ACCOUNT_TOKEN_INVALID',
+        status: 401,
+        message: 'Token expired https://u:pass123@api.example.com/v1',
+      },
+    },
+  });
+
+  // Two-arg session/event must have updated both provider health and failure cache
+  const healthRec = getProviderHealthRecord(ctx, 'codex');
+  assert.equal(healthRec?.lastFailure?.code, 'ACCOUNT_TOKEN_INVALID');
+  assert.equal(healthRec?.lastFailure?.isHardFailure, true);
+  assert.equal(healthRec?.consecutiveFailures, 1);
+
+  // Antigravity parent receives subagent-settled error notice M0:
+  // pre-step MUST NOT mutate or clone M0 (exact object identity preserved for AGY_CHAT_ONLY / WeakMap lineage!)
+  const agyParent = (await ctx.agents.create({
+    sessionId: `parent-agy-${randomUUID()}`,
+    agentOptions: { provider: 'antigravity', model: 'gemini-4-neon' },
+    async setup(agentCtx) { await ctx.agentPresets.mount(agentCtx, 'fixture'); },
+  })).agent;
+
+  const preStepIdentityChecks = [];
+  ctx.on('agent/pre-step', async (payload, next) => {
+    const decision = await next();
+    if (payload.agent === agyParent && decision?.kind === 'enter') {
+      const incomingM0 = payload.messages?.find(m => m?.source?.kind === 'subagent-settled');
+      const outgoingM0 = decision.messages?.find(m => m?.source?.kind === 'subagent-settled');
+      if (incomingM0) {
+        preStepIdentityChecks.push({
+          sameRef: incomingM0 === outgoingM0,
+          sameId: incomingM0.id === noticeM0.id,
+          contentLen: outgoingM0?.content?.length,
+        });
+      }
+    }
+    return decision;
+  }, { prepend: true, global: true });
+
+  const noticeM0 = llm.createUserMessage({
+    source: {
+      kind: 'subagent-settled',
+      form: 'notice',
+      summary: 'Background subagent worker failed before it finished.',
+      stopReason: 'error',
+      senderSessionId: childSession.id,
+    },
+    content: text('Background subagent worker failed before it finished.'),
+  });
+  agyParent.followup(noticeM0);
+  await agyParent.whenIdle();
+
+  assert.equal(preStepIdentityChecks.length, 1, 'Antigravity parent must have entered agent/pre-step with subagent-settled notice');
+  assert.equal(preStepIdentityChecks[0].sameId, true);
+  assert.equal(preStepIdentityChecks[0].sameRef, true, 'Antigravity agent/pre-step must preserve exact M0 object identity');
+  assert.equal(preStepIdentityChecks[0].contentLen, 1, 'Antigravity agent/pre-step must not append blocks to M0');
+  const persistedAgyNotice = events(agyParent.session, 'user/message').find(e => e.data.id === noticeM0.id)?.data;
+  assert.ok(persistedAgyNotice);
+  assert.equal(visible(persistedAgyNotice), 'Background subagent worker failed before it finished.', 'Antigravity parent message content must remain untouched');
+  assert.equal(visible(persistedAgyNotice).includes(DIAGNOSTIC_MARKER), false);
+
+  // Shared Symbol handle on ctx.root works when destructured (exactly like agy-local-host.js:40)
+  const handle = ctx.root[SUBAGENT_DIAGNOSTICS_KEY];
+  assert.equal(handle?.version, 1);
+  const resolver = ctx.root?.[SUBAGENT_DIAGNOSTICS_KEY]?.resolveDiagnostic;
+  assert.equal(typeof resolver, 'function');
+
+  // 1. Memory cache hit
+  const diagFromCache = await resolver(childSession.id);
+  assert.equal(typeof diagFromCache, 'string');
+  assert.ok(diagFromCache.startsWith(DIAGNOSTIC_MARKER));
+  assert.match(diagFromCache, /provider=codex/);
+  assert.match(diagFromCache, new RegExp(`model=${ASTRA}`));
+  assert.match(diagFromCache, /code=ACCOUNT_TOKEN_INVALID/);
+  assert.equal(diagFromCache.includes('pass123'), false, 'URL credentials must be redacted');
+
+  // 2. Cold fallback via real native SessionQuery.observeSession after clearing memory store
+  const { getSubagentFailureStore } = await import('../../subagent-diagnostics-host.js');
+  getSubagentFailureStore(ctx).clear();
+  const diagFromObserve = await resolver(childSession.id);
+  assert.equal(typeof diagFromObserve, 'string');
+  assert.ok(diagFromObserve.startsWith(DIAGNOSTIC_MARKER));
+  assert.match(diagFromObserve, /provider=codex/);
+  assert.match(diagFromObserve, /code=ACCOUNT_TOKEN_INVALID/);
+  assert.equal(diagFromObserve.includes('pass123'), false);
+
+  // 3. Disposing the plugin cleanly deletes ctx.root[SUBAGENT_DIAGNOSTICS_KEY]
+  await fork.dispose();
+  assert.equal(ctx.root[SUBAGENT_DIAGNOSTICS_KEY], undefined, 'disposing diagnostics plugin must remove root Symbol handle');
+});

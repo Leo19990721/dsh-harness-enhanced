@@ -22,6 +22,8 @@ const output = [{
     { id: 'harness-enhanced', name: '@local/dsh-harness-enhanced' },
     { id: 'subagent-all-models', name: '@local/dsh-harness-enhanced/subagent-models' },
     { id: 'goal-awareness', name: '@local/dsh-harness-enhanced/goal-awareness' },
+    { id: 'local-sessions', name: '@local/dsh-harness-enhanced/local-sessions' },
+    { id: 'subagent-diagnostics', name: '@local/dsh-harness-enhanced/subagent-diagnostics' },
   ],
 }];
 for (const [id, path] of inputs) {

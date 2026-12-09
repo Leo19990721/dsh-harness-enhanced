@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { apply, discoverAllowedModelRoutes } from '../subagent-models-host.js';
+import { recordProviderFailure, recordProviderSuccess } from '../subagent-diagnostics-host.js';
 
 function createFakeContext({ providers = [], modelsByProvider = {}, fallbackAllowed = null } = {}) {
   const listeners = new Map();
@@ -211,6 +212,122 @@ test('merges configured fallback routes for registered providers and active pare
   assert.deepEqual(routes, [
     { provider: 'codex', model: 'gpt-6.2-sol' },
     { provider: 'custom', model: 'my-private-model' },
+  ]);
+  ctx.dispose();
+});
+
+test('H2: filters only 4 explicit hard-failure codes, never drops parent provider or last available provider, and never mixes provider/model across sources', async () => {
+  const now = 1_700_000_000_000;
+  const ctx = createFakeContext({
+    providers: [{ id: 'codex' }, { id: 'antigravity' }, { id: 'claude' }, { id: 'epai' }],
+    modelsByProvider: {
+      codex: [{ id: 'gpt-6.2-sol' }, { id: 'gpt-6.2-astra' }],
+      antigravity: [{ id: 'gemini-4-neon' }],
+      claude: [{ id: 'claude-4-sonnet' }],
+      epai: [{ id: 'epai-pro' }],
+    },
+    fallbackAllowed: [
+      { provider: 'claude', model: 'claude-fallback' },
+    ],
+  });
+
+  // Hard failures on claude and codex; ordinary AUTH on epai (must NOT be filtered!)
+  recordProviderFailure(ctx, 'claude', { code: 'ACCOUNT_TOKEN_INVALID', status: 401, message: 'expired' }, now - 1_000);
+  recordProviderFailure(ctx, 'codex', { code: 'ACCOUNT_QUOTA_EXCEEDED', status: 429, message: 'quota depleted' }, now - 1_000);
+  recordProviderFailure(ctx, 'epai', { code: 'AUTH', status: 401, message: 'transient auth' }, now - 1_000);
+
+  // Parent is on codex/gpt-6.2-sol: claude is filtered out, epai (ordinary AUTH) stays,
+  // and parent provider codex is NEVER filtered out (both codex models remain).
+  const routes = await discoverAllowedModelRoutes(
+    ctx,
+    { model: { current: () => ({ provider: 'codex', model: 'gpt-6.2-sol' }) } },
+    new Map(),
+    { now, healthCooldownMs: 60_000 },
+  );
+  assert.deepEqual(routes, [
+    { provider: 'codex', model: 'gpt-6.2-sol' },
+    { provider: 'codex', model: 'gpt-6.2-astra' },
+    { provider: 'antigravity', model: 'gemini-4-neon' },
+    { provider: 'epai', model: 'epai-pro' },
+  ]);
+
+  // After claude succeeds, it is immediately re-admitted
+  recordProviderSuccess(ctx, 'claude', 'claude-4-sonnet', now + 100);
+  const afterRecovery = await discoverAllowedModelRoutes(
+    ctx,
+    undefined,
+    new Map(),
+    { now: now + 200, healthCooldownMs: 60_000 },
+  );
+  assert.deepEqual(afterRecovery, [
+    { provider: 'antigravity', model: 'gemini-4-neon' },
+    { provider: 'claude', model: 'claude-4-sonnet' },
+    { provider: 'claude', model: 'claude-fallback' },
+    { provider: 'epai', model: 'epai-pro' },
+  ]);
+
+  // Never filter out the last available provider even when all available providers are hard-failing
+  const singleCtx = createFakeContext({
+    providers: [{ id: 'codex' }],
+    modelsByProvider: { codex: [{ id: 'gpt-6.2-sol' }] },
+  });
+  recordProviderFailure(singleCtx, 'codex', { code: 'ACCOUNT_SIGN_IN_REQUIRED', status: 401, message: 'login' }, now - 100);
+  const lastKept = await discoverAllowedModelRoutes(singleCtx, undefined, new Map(), { now, healthCooldownMs: 60_000 });
+  assert.deepEqual(lastKept, [{ provider: 'codex', model: 'gpt-6.2-sol' }]);
+
+  // Atomic { provider, model } selection: partial model.current() with only provider MUST NOT pair with options.model of another provider!
+  const atomicCtx = createFakeContext({
+    providers: [{ id: 'antigravity' }],
+    modelsByProvider: { antigravity: [{ id: 'gemini-4-neon' }] },
+  });
+  const atomicRoutes = await discoverAllowedModelRoutes(
+    atomicCtx,
+    {
+      model: { current: () => ({ provider: 'antigravity' }) },
+      options: { provider: 'codex', model: 'gpt-6.2-sol' },
+    },
+  );
+  assert.deepEqual(atomicRoutes, [{ provider: 'antigravity', model: 'gemini-4-neon' }]);
+  assert.equal(
+    atomicRoutes.some(r => r.provider === 'antigravity' && r.model === 'gpt-6.2-sol'),
+    false,
+    'must never synthesize cross-provider pair',
+  );
+
+  ctx.dispose();
+  singleCtx.dispose();
+  atomicCtx.dispose();
+});
+
+test('live empty model list clears cache and never resurrects stale models even on subsequent discovery failure', async () => {
+  let state = 'populated';
+  const ctx = createFakeContext({
+    providers: [{ id: 'codex' }, { id: 'antigravity' }],
+    modelsByProvider: {
+      codex: () => {
+        if (state === 'populated') return [{ id: 'gpt-6.2-sol' }];
+        if (state === 'empty') return [];
+        throw new Error('temporary failure');
+      },
+      antigravity: [{ id: 'gemini-4-neon' }],
+    },
+  });
+  const cache = new Map();
+
+  assert.deepEqual(await discoverAllowedModelRoutes(ctx, undefined, cache), [
+    { provider: 'codex', model: 'gpt-6.2-sol' },
+    { provider: 'antigravity', model: 'gemini-4-neon' },
+  ]);
+
+  state = 'empty';
+  assert.deepEqual(await discoverAllowedModelRoutes(ctx, undefined, cache), [
+    { provider: 'antigravity', model: 'gemini-4-neon' },
+  ]);
+  assert.equal(cache.has('codex'), false);
+
+  state = 'error';
+  assert.deepEqual(await discoverAllowedModelRoutes(ctx, undefined, cache), [
+    { provider: 'antigravity', model: 'gemini-4-neon' },
   ]);
   ctx.dispose();
 });

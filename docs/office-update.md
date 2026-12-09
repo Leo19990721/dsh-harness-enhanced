@@ -16,19 +16,19 @@
 
 ---
 
-## 第 2 步：核对版本、旧包名与路径，将需更新/需迁移的包下载并校验到固定目录
+## 第 2 步：核对版本并下载校验待更新包
 
 1. 确定持久化存放目录：`%USERPROFILE%\.dsh\plugin-packages\`（**严禁放到 `%TEMP%`**——`dsh plugin add` 会在 `profiles\desktop\package.json` 中记录 `.tgz` 的 `file:` 路径，放临时目录日后被系统清理会导致下次升级失败）。如目录不存在则创建。
 2. 核对 `%USERPROFILE%\.dsh\profiles\desktop\package.json` 中的 `dependencies`、`dsh.profile.bundles` 和 `node_modules\<包名>\package.json` 的 `version`，检查以下 4 个自研增强插件：
 
 | 插件名 | 目标版本 | 文件名 | 下载地址 |
 | --- | --- | --- | --- |
-| `dsh-subscriptions-enhanced` | `0.4.33` | `dsh-subscriptions-enhanced-0.4.33.tgz` | [下载](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/download/v0.4.33/dsh-subscriptions-enhanced-0.4.33.tgz) |
-| `dsh-windows-mcp` | `0.2.21` | `dsh-windows-mcp-0.2.21.tgz` | [下载](https://github.com/Leo19990721/dsh-windows-mcp-enhanced/releases/download/v0.2.21/dsh-windows-mcp-0.2.21.tgz) |
+| `dsh-subscriptions-enhanced` | `0.4.34` | `dsh-subscriptions-enhanced-0.4.34.tgz` | [下载](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/download/v0.4.34/dsh-subscriptions-enhanced-0.4.34.tgz) |
+| `dsh-windows-mcp` | `0.2.22` | `dsh-windows-mcp-0.2.22.tgz` | [下载](https://github.com/Leo19990721/dsh-windows-mcp-enhanced/releases/download/v0.2.22/dsh-windows-mcp-0.2.22.tgz) |
 | `@local/dsh-toolbox-enhanced` | `0.1.8` | `dsh-toolbox-enhanced-0.1.8.tgz` | [下载](https://github.com/Leo19990721/dsh-toolbox-enhanced/releases/download/v0.1.8/dsh-toolbox-enhanced-0.1.8.tgz) |
-| `@local/dsh-harness-enhanced` | `0.1.13` | `local-dsh-harness-enhanced-0.1.13.tgz` | [下载](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/v0.1.13/local-dsh-harness-enhanced-0.1.13.tgz) |
+| `@local/dsh-harness-enhanced` | `0.1.14` | `local-dsh-harness-enhanced-0.1.14.tgz` | [下载](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/v0.1.14/local-dsh-harness-enhanced-0.1.14.tgz) |
 
-   订阅增强 [v0.4.33](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/tag/v0.4.33) 的安装包为 `356,165` 字节，SHA-256 为 `703f7d2cb16080fde95c40c4e564c631cfdee0f4cc2996fa285177f3a14d7f85`（修复 Antigravity 预发帧连发消息/截图被 steer 静默丢弃、重开 ACP 同轮无正文前序消息丢失，并含热重载优雅排空及固定私有 MCP 工具前缀）。Windows MCP 增强版 [v0.2.21](https://github.com/Leo19990721/dsh-windows-mcp-enhanced/releases/tag/v0.2.21) 的安装包为 `116,722` 字节，SHA-256 为 `2402b5323036c44d216936b6e268bf663d7c20e472207d446f83a38eb0ed6c32`（会话级「AI 控制电脑」开关按 `sessionId` 持久化落盘，重启不重置）。
+   固定校验值说明：订阅增强 [v0.4.34](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/tag/v0.4.34) 为 `364,064` 字节，SHA-256 `bd5823992a546ce35a02e8f5f97aa9b28e2222bd516a04bae94fb14d98c64c63`（完成规则防截断分片加载、原生工具全模式桥接、不可见内置工具改导、图片预算缩放及额度健康诊断，并接入 AGY 子代理错误诊断协同）；Windows MCP 增强版 [v0.2.22](https://github.com/Leo19990721/dsh-windows-mcp-enhanced/releases/tag/v0.2.22) 为 `118,577` 字节，SHA-256 `74dc02cb20896a9390ab52233e390577319a71dde2ac297c6b5e058395f0046c`（恢复跨重启子代理桌控授权继承、收敛桥接配置读取范围并细化 doctor 诊断）；Harness Enhanced [v0.1.14](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/v0.1.14) 为 `112,374` 字节，SHA-256 `58aee38a874872b365279d015a9ba844d850f4b33769e3876cd135be1daf3465`（新增 `local-sessions` 同机跨会话协作工具及 `subagent-diagnostics` 子智能体失败诊断、路由健康遥测）；个人全量模式另含 Remote Enhanced [v0.1.16](https://github.com/Leo19990721/dsh-remote-enhanced/releases/tag/v0.1.16)，`85,046` 字节，SHA-256 `143a74adc49e3a480510d0692515dfc8c99fdcab3c40754b1c10b982c70e38cf`（办公电脑不安装）。
 
 3. **检查历史旧包名冲突**：同时核查 `profiles\desktop\package.json` 中是否还装着旧包名 `dsh-plugin-subscriptions-enhanced`（`0.2.9` 之前的早期包名）。若存在，标记为**待卸载旧包**，并按表中规则准备新版 `dsh-subscriptions-enhanced`；新旧两个包名不要同时保留。
 4. **只升级，不降级**。按语义版本（SemVer）比较，不按字符串排序（如 `0.4.9` 低于 `0.4.15`）：
@@ -36,7 +36,7 @@
    - 实装版本等于或高于表中版本，且原引用正常：跳过。若该插件的 `file:` 仍指向 `Temp`，或引用的 `.tgz` 已丢失，只迁移或补回**当前实装的同版本包**：优先复制仍可读取的原包，否则从原发布仓库下载同版本包。不要用表中较旧的包代替。
    - 有依赖记录但查不到实装版本时，不要当作未安装；先用原包清单或锁文件确认版本。若仍无法确认版本，或需要修复的 `file:` 引用找不到同版本包，说明具体问题，不生成可能降级或因缺包而失败的脚本。
 5. 表中固定版本可用 [README 的免克隆命令](../README.md#windows-批量部署)去掉 `-Install` 后暂存；该命令不修改 profile。若手工下载同版本迁移包，先保存为 `%USERPROFILE%\.dsh\plugin-packages\<文件名>.part`，用 `Invoke-WebRequest -UseBasicParsing -MaximumRedirection 5 -TimeoutSec 120`：
-   - 以 GitHub Release API 的 SHA-256 和大小核对归档；如果同时发布 `.sha256`，还要和该文件的摘要一致。订阅增强 `0.4.33` 必须与上列固定值一致。
+   - 以 GitHub Release API 的 SHA-256 和大小核对归档；如果同时发布 `.sha256`，还要和该文件的摘要一致。表中固定发布包必须对齐上列字节数和 SHA-256。
    - 用系统自带 `tar.exe -xOzf "<.part路径>" package/package.json` 解析 JSON，核对 `name`、`version` 和非空的 `dsh.bundle.patch`；迁移必须核对当前实装版本。通过后再改名为 `.tgz`；失败则删除该 `.part`，先解决失败原因再更新插件。
 
 ---

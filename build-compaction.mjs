@@ -24,6 +24,7 @@ const output = [{
     { id: 'goal-awareness', name: '@local/dsh-harness-enhanced/goal-awareness' },
     { id: 'local-sessions', name: '@local/dsh-harness-enhanced/local-sessions' },
     { id: 'subagent-diagnostics', name: '@local/dsh-harness-enhanced/subagent-diagnostics' },
+    { id: 'harness-enhanced-model-visibility', name: '@local/dsh-harness-enhanced/model-visibility', config: { hiddenModels: {} } },
   ],
 }];
 for (const [id, path] of inputs) {

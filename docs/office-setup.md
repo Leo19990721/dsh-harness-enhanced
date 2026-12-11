@@ -1,6 +1,6 @@
 # DSH 办公电脑安装手册
 
-默认安装办公 6 件套：`dsh-toolbox-ui`、`dshmarket`，加上 Harness Enhanced `0.1.14`、Toolbox Enhanced `0.1.8`、Windows MCP 增强版 `0.2.22`（支持重启保留各会话「AI 控制电脑」开关及子代理继承授权）、Subscriptions Enhanced `0.4.35`。办公版不装手机远程。已有办公环境请走[增量更新](office-update.md)，别用首次安装覆盖较新的版本。
+默认安装办公 6 件套：`dsh-toolbox-ui`、`dshmarket`，加上 Harness Enhanced `0.1.15`、Toolbox Enhanced `0.1.8`、Windows MCP 增强版 `0.2.22`（支持重启保留各会话「AI 控制电脑」开关及子代理继承授权）、Subscriptions Enhanced `0.4.36`。办公版不装手机远程。已有办公环境请走[增量更新](office-update.md)，别用首次安装覆盖较新的版本。
 
 ## 1. 先启动一次 Desktop
 
@@ -31,7 +31,7 @@ if ($pluginExit -ne 0 -or $playwrightExit -ne 0) {
 
 `-ExecutionPolicy Bypass` 仅对本次子进程生效，不改系统执行策略。如需指定自定义 Desktop 安装目录，可分别给两条命令加 `-DesktopInstallDir`，传软件目录（含 `DeepSeek Harness.exe`），不要填 profile 目录。
 
-安装脚本先核对 GitHub Release SHA-256、已发布的 `.sha256` 和包清单；固定校验值如下：Harness Enhanced `v0.1.14` 为 `58aee38a874872b365279d015a9ba844d850f4b33769e3876cd135be1daf3465`（`112,374` 字节），Subscriptions Enhanced `v0.4.35` 为 `08f8f165ea772c9984b5121e95835518f7f5e827720a4296e46d56c2df4f9d4b`（`366,272` 字节），Windows MCP 增强版 `v0.2.22` 为 `74dc02cb20896a9390ab52233e390577319a71dde2ac297c6b5e058395f0046c`（`118,577` 字节）；全量模式附带的 Remote Enhanced `v0.1.16` 为 `143a74adc49e3a480510d0692515dfc8c99fdcab3c40754b1c10b982c70e38cf`（`85,046` 字节）。请保留 `%USERPROFILE%\.dsh\plugin-packages` 里的 `.tgz`，后续更新会用到。Playwright 优先使用电脑上已有的 Chrome，找不到时用 Microsoft Edge，不下载额外浏览器；它单独使用 `%USERPROFILE%\.dsh\browser-profiles\playwright`，不会共用日常浏览器登录态。脚本保留已有的 `playwright` 配置。
+安装脚本先核对 GitHub Release SHA-256、已发布的 `.sha256` 和包清单；固定校验值如下：Harness Enhanced `v0.1.15` 为 `782776dc672dd257c63aa47b69a62e605bb59ab7c9205775e9f60535de8b9c57`（`114,619` 字节），Windows MCP 增强版 `v0.2.22` 为 `74dc02cb20896a9390ab52233e390577319a71dde2ac297c6b5e058395f0046c`（`118,577` 字节），Subscriptions Enhanced `v0.4.36` 按 GitHub Release API 摘要及 `.sha256` 校验；全量模式附带的 Remote Enhanced `v0.1.16` 为 `143a74adc49e3a480510d0692515dfc8c99fdcab3c40754b1c10b982c70e38cf`（`85,046` 字节）。请保留 `%USERPROFILE%\.dsh\plugin-packages` 里的 `.tgz`，后续更新会用到。Playwright 优先使用电脑上已有的 Chrome，找不到时用 Microsoft Edge，不下载额外浏览器；它单独使用 `%USERPROFILE%\.dsh\browser-profiles\playwright`，不会共用日常浏览器登录态。脚本保留已有的 `playwright` 配置。
 
 <details>
 <summary>手工分步安装</summary>
@@ -51,10 +51,10 @@ if ($pluginExit -ne 0 -or $playwrightExit -ne 0) {
    & $cli plugin --profile desktop add --ignore-scripts dsh-toolbox-ui dshmarket
    if ($LASTEXITCODE -ne 0) { throw '社区插件安装失败。' }
    $archives = @(
-       (Join-Path $pkgs 'local-dsh-harness-enhanced-0.1.14.tgz'),
+       (Join-Path $pkgs 'local-dsh-harness-enhanced-0.1.15.tgz'),
        (Join-Path $pkgs 'dsh-toolbox-enhanced-0.1.8.tgz'),
        (Join-Path $pkgs 'dsh-windows-mcp-0.2.22.tgz'),
-       (Join-Path $pkgs 'dsh-subscriptions-enhanced-0.4.35.tgz')
+       (Join-Path $pkgs 'dsh-subscriptions-enhanced-0.4.36.tgz')
    )
    & $cli plugin --profile desktop add --ignore-scripts @archives
    if ($LASTEXITCODE -ne 0) { throw '增强插件安装失败。' }

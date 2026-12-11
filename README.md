@@ -4,7 +4,7 @@
 
 | 用途 | 参数 | 安装内容 |
 | --- | --- | --- |
-| **办公/领导推荐** | `-Profile office`（默认） | `dsh-toolbox-ui`、`dshmarket`；Harness Enhanced `0.1.14`、Toolbox Enhanced `0.1.8`、Windows MCP 增强版 `0.2.22`、Subscriptions Enhanced `0.4.34`。不安装手机远程。 |
+| **办公/领导推荐** | `-Profile office`（默认） | `dsh-toolbox-ui`、`dshmarket`；Harness Enhanced `0.1.15`、Toolbox Enhanced `0.1.8`、Windows MCP 增强版 `0.2.22`、Subscriptions Enhanced `0.4.36`。不安装手机远程。 |
 | **个人全量** | `-Profile full` | 办公 6 件套，再加 `ds-harness-remote` 和 Remote Enhanced `0.1.16`。 |
 
 **先打开 Desktop 一次，等主界面加载完，再从右下角托盘彻底退出。** 可先查看[安装脚本](docs/install-plugins.ps1)和[共用脚本](docs/desktop-deploy-common.ps1)。不克隆仓库，直接在 Windows 自带的 **Windows PowerShell 5.1** 粘贴运行：
@@ -20,7 +20,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 `-ExecutionPolicy Bypass` 只作用于这次子进程，便于运行刚下载的脚本，不改系统策略。去掉 `-Install` 只下载并校验 `.tgz`；包存放在 `%USERPROFILE%\.dsh\plugin-packages`，安装后请保留。浏览器配置、桌控初始化和验收见[办公部署手册](docs/office-setup.md)；已有办公环境请用[增量更新指南](docs/office-update.md)，避免降级。
 
-只装本仓库的 Harness Enhanced 时，从 [v0.1.14 Release](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/v0.1.14) 下载 `local-dsh-harness-enhanced-0.1.14.tgz`（不要选 Source code），在「插件 → 添加插件」粘贴该 `.tgz` 的绝对路径。适配基准为 DSH `0.2.2-rc.5`。
+只装本仓库的 Harness Enhanced 时，从 [v0.1.15 Release](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/v0.1.15) 下载 `local-dsh-harness-enhanced-0.1.15.tgz`（不要选 Source code），在「插件 → 添加插件」粘贴该 `.tgz` 的绝对路径。适配基准为 DSH `0.2.2-rc.5`。
 
 ## 代码块复制提示
 
@@ -91,6 +91,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 内置独立开关模块 `subagent-diagnostics`（默认启用）。监听运行期 `agent/error`、`agent/request-error`、`session/event`，按会话缓存脱敏且限长的失败摘要（必要时经 `sessionQuery` 只读兜底）；当子智能体因错误结束向父会话发送 `subagent-settled` 通知时，在原生 `agent/pre-step` 瀑布流中不可变追加路由、阶段、错误码、状态码及脱敏原因，不泄露令牌、密钥或长堆栈。
 
 同时维护按 Provider 维度的全局路由健康遥测，提供只读工具 `list_model_route_health` 巡检全部已注册 Provider 的实时模型清单及健康态（`healthy` / `no_models` / `failing` / `degraded` / `unknown`）。`subagent-models` 在新建会话写入可选模型清单时，既不再用旧缓存覆盖实时空列表，也会自动过滤近期认证或额度硬失败且未恢复的 Provider（仍保留父会话当前正在使用的路由）。
+
+## 模型列表可见性过滤
+
+内置独立开关模块 `harness-enhanced-model-visibility`（`@local/dsh-harness-enhanced/model-visibility`，默认 `hiddenModels: {}`）。按服务商黑名单过滤 `ctx.llm.listModels(provider)` 的返回清单，覆盖原生 `deepseek-account`、`antigravity`、`codex` 等所有已注册服务商，隐藏不常用的旧模型并同步从子智能体自动发现中排除；所有未来新发布模型默认自动出现，不会被旧配置误藏。
+
+过滤只作用于模型列表展示和自动发现，不拦截 `resolveModelInfo` 和 `stream`，已有会话或显式指定模型继续正常运行。可在 profile 的 `cordis.patch.yml` 中按服务商配置 `hiddenModels`（例如 `{ 'deepseek-account': ['deepseek-v4-pro'] }`），挂载和卸载恢复后自动触发 `llm/models-updated` 刷新界面模型选择器。
 
 ## 开发
 

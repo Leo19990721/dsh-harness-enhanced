@@ -10,6 +10,10 @@
       name: '@local/dsh-harness-enhanced/local-sessions'
     - id: subagent-diagnostics
       name: '@local/dsh-harness-enhanced/subagent-diagnostics'
+    - id: harness-enhanced-model-visibility
+      name: '@local/dsh-harness-enhanced/model-visibility'
+      config:
+        hiddenModels: {}
 - id: preset-standard
   name: '@deepseek-ai/dsh-agent-preset'
   config:

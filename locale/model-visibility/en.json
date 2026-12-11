@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Model visibility filter",
+    "description": "Hide specified models per provider from model pickers and subagent discovery using a denylist (hiddenModels), while allowing all future newly released models to appear automatically."
+  }
+}

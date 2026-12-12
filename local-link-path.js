@@ -1,3 +1,5 @@
+export const RESTART_PATH = '/api/harness-enhanced/desktop-readiness';
+export const RESTART_HEADER = 'x-dsh-harness-readiness';
 export const DIRECTORY_LINK_PATH = '/api/harness-enhanced/open-directory';
 export const DIRECTORY_LINK_HEADER = 'x-dsh-harness-directory';
 const unsafeWindowsName = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[0-9¹²³]|LPT[0-9¹²³]) *(?:\.|$)/iu;

@@ -18,17 +18,19 @@
 
 ## 第 2 步：核对版本并下载校验待更新包
 
+本指南采用离线更新，由用户退出并重开 Desktop。另有在线升级方式：已安装 Harness Enhanced 的用户如需自动重启，可单独选择 `safe_idle_plugin_upgrade`，不要同时运行离线脚本。0.1.19 起，整批保存成功且原生回执要求重启时，插件会先提醒，等任务结束、草稿清空再请求退出并重开一次。原生确认框由用户决定；旧版首次升级可能仍需手动重开。重开后查 `status` 核对运行状态。
+
 1. 确定持久化存放目录：`%USERPROFILE%\.dsh\plugin-packages\`（**严禁放到 `%TEMP%`**——`dsh plugin add` 会在 `profiles\desktop\package.json` 中记录 `.tgz` 的 `file:` 路径，放临时目录日后被系统清理会导致下次升级失败）。如目录不存在则创建。
 2. 核对 `%USERPROFILE%\.dsh\profiles\desktop\package.json` 中的 `dependencies`、`dsh.profile.bundles` 和 `node_modules\<包名>\package.json` 的 `version`，检查以下 4 个自研增强插件：
 
 | 插件名 | 目标版本 | 文件名 | 下载地址 |
 | --- | --- | --- | --- |
-| `dsh-subscriptions-enhanced` | `0.4.37` | `dsh-subscriptions-enhanced-0.4.37.tgz` | [下载](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/download/v0.4.37/dsh-subscriptions-enhanced-0.4.37.tgz) |
+| `dsh-subscriptions-enhanced` | `0.4.38` | `dsh-subscriptions-enhanced-0.4.38.tgz` | [下载](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/download/v0.4.38/dsh-subscriptions-enhanced-0.4.38.tgz) |
 | `dsh-windows-mcp` | `0.2.22` | `dsh-windows-mcp-0.2.22.tgz` | [下载](https://github.com/Leo19990721/dsh-windows-mcp-enhanced/releases/download/v0.2.22/dsh-windows-mcp-0.2.22.tgz) |
-| `@local/dsh-toolbox-enhanced` | `0.1.8` | `dsh-toolbox-enhanced-0.1.8.tgz` | [下载](https://github.com/Leo19990721/dsh-toolbox-enhanced/releases/download/v0.1.8/dsh-toolbox-enhanced-0.1.8.tgz) |
-| `@local/dsh-harness-enhanced` | `0.1.18` | `local-dsh-harness-enhanced-0.1.18.tgz` | [下载](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/v0.1.18/local-dsh-harness-enhanced-0.1.18.tgz) |
+| `@local/dsh-toolbox-enhanced` | `0.1.9` | `dsh-toolbox-enhanced-0.1.9.tgz` | [下载](https://github.com/Leo19990721/dsh-toolbox-enhanced/releases/download/v0.1.9/dsh-toolbox-enhanced-0.1.9.tgz) |
+| `@local/dsh-harness-enhanced` | `0.1.19` | `local-dsh-harness-enhanced-0.1.19.tgz` | [下载](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/v0.1.19/local-dsh-harness-enhanced-0.1.19.tgz) |
 
-   固定校验值说明：订阅增强 [v0.4.37](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/tag/v0.4.37) 按 GitHub Release API 摘要及 `.sha256` 校验；Windows MCP 增强版 [v0.2.22](https://github.com/Leo19990721/dsh-windows-mcp-enhanced/releases/tag/v0.2.22) 为 `118,577` 字节，SHA-256 `74dc02cb20896a9390ab52233e390577319a71dde2ac297c6b5e058395f0046c`（恢复跨重启子代理桌控授权继承、收敛桥接配置读取范围并细化 doctor 诊断）；Harness Enhanced [v0.1.18](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/v0.1.18) 为 `120,160` 字节，SHA-256 `e1c449fc5168e84cb4b233a1a6a80648b956fc878d52047a4b7d8601b8013c1d`（升级时可暂停其他主会话并自动继续，包含长会话压缩、断线续压和切换会话保留待发截图的修复）；个人全量模式另含 Remote Enhanced [v0.1.16](https://github.com/Leo19990721/dsh-remote-enhanced/releases/tag/v0.1.16)，`85,046` 字节，SHA-256 `143a74adc49e3a480510d0692515dfc8c99fdcab3c40754b1c10b982c70e38cf`（办公电脑不安装）。
+   固定校验值说明：订阅增强 [v0.4.38](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases/tag/v0.4.38) 按 GitHub Release API 摘要及 `.sha256` 校验；Windows MCP 增强版 [v0.2.22](https://github.com/Leo19990721/dsh-windows-mcp-enhanced/releases/tag/v0.2.22) 为 `118,577` 字节，SHA-256 `74dc02cb20896a9390ab52233e390577319a71dde2ac297c6b5e058395f0046c`（恢复跨重启子代理桌控授权继承、收敛桥接配置读取范围并细化 doctor 诊断）；Harness Enhanced [v0.1.19](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/v0.1.19) 为 `130,738` 字节，SHA-256 `55445c6a519e3db79b408f1570cda43c4f7a194d89853639ac9e09d44ea30abb`（恢复旧会话时校准输入估算、在线升级后按需重开、核对新版是否已运行）；个人全量模式另含 Remote Enhanced [v0.1.17](https://github.com/Leo19990721/dsh-remote-enhanced/releases/tag/v0.1.17)，`87,011` 字节，SHA-256 `8b803320e2d27b845ddb2181d94c1c1b382ec2791d443fe39850c54c769d437d`（办公电脑不安装）。
 
 3. **检查历史旧包名冲突**：同时核查 `profiles\desktop\package.json` 中是否还装着旧包名 `dsh-plugin-subscriptions-enhanced`（`0.2.9` 之前的早期包名）。若存在，标记为**待卸载旧包**，并按表中规则准备新版 `dsh-subscriptions-enhanced`；新旧两个包名不要同时保留。
 4. **只升级，不降级**。按语义版本（SemVer）比较，不按字符串排序（如 `0.4.9` 低于 `0.4.15`）：

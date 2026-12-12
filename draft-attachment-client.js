@@ -1,10 +1,13 @@
+import { canRestoreDraft } from './restore-draft.js';
+import { attachRestartReader } from './restart-client.js';
+
 const DRAFT_ATTACHMENT_RETAIN_SOURCE = 'harnessEnhancedDraftAttachment';
 
 function retainTargetFor(binding, snapshot) {
   return snapshot.subagent?.address ?? binding.sessionId;
 }
 
-export function attachDraftAttachmentRetention(ctx) {
+export function attachDraftAttachmentRetention(ctx, watchRestart) {
   const { sessions, uiSession, conversation } = ctx;
   const tracked = new Map();
   let disposed = false;
@@ -163,6 +166,23 @@ export function attachDraftAttachmentRetention(ctx) {
         lastHostHome = undefined;
       };
     }, 'harness-enhanced: draft attachment host watcher');
+  });
+
+  function draftsClear() {
+    const list = sessions.list.getSnapshot();
+    if (disposed || inResolve || suppressRetain || list.phase !== 'ready') return false;
+    for (const row of Object.values(list.byId)) {
+      if (row.running || (row.retainedBy.mainView && !tracked.has(sessions.binding(row.id)))) return false;
+    }
+    for (const { binding, input } of tracked.values()) {
+      const state = input.state.getSnapshot();
+      if (sessions.binding(binding.sessionId) !== binding || !canRestoreDraft(state) || state.queue?.length !== 0) return false;
+    }
+    return true;
+  }
+  if (watchRestart) watchRestart(draftsClear);
+  else ctx.inject(['connection', 'contextMenus'], scope => {
+    scope.effect(() => attachRestartReader(scope, draftsClear), 'harness-enhanced: Desktop draft probe');
   });
 
   return ctx.effect(() => {

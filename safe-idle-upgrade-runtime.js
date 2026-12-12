@@ -21,6 +21,21 @@ export function isReportTurn(session) {
   return false;
 }
 
+// A flushed enqueue can still be removed or stopped before a model replies.
+// Match the exact admitted message to its own terminal event, even after HMR.
+export function completedReport(session, id) {
+  let end;
+  for (const event of ownEventsBackwards(session)) {
+    if (event.type === 'turn/end') end = event.data;
+    if (event.type === 'turn/start') end = undefined;
+    if (event.type === 'user/message' && event.data.id === id && event.data.source.kind === REPORT_SOURCE) {
+      return end?.reason.kind === 'completed';
+    }
+    if (event.type === 'agent/inbox/spliced' && event.data.inserted.some(message => message.id === id)) return false;
+  }
+  return false;
+}
+
 export function hasReport(session, id) {
   for (const event of ownEventsBackwards(session)) {
     if (event.type === 'user/message' && event.data.id === id) return true;
@@ -153,6 +168,13 @@ export function upgradeActivity(get, on, warn) {
   }
 
   on('agent/status', ({ status }) => { if (status === 'running') pulse(); }, { global: true });
+  on('schedule/changed', pulse, { global: true });
+  const management = new Set();
+  on('plugin-manager/operation', ({ id, phase }) => {
+    if (phase === 'settled') management.delete(id);
+    else management.add(id);
+    pulse();
+  }, { global: true });
   get('sessionProjections')?.onChanged?.((_session, key, value) => {
     if (key === 'userQuestions' && value.active.some(question => question.state === 'continued')) pulse();
   });
@@ -312,7 +334,22 @@ export function upgradeActivity(get, on, warn) {
     }
   }
 
-  return { sample, claim, coordinate, releaseSteps, active: () => scan(agents(), activeHolds) };
+  // A parked step, archived inbox or a manually stopped child with pending
+  // input is safe for an install, but not for closing the Desktop process.
+  function restartIdle(ticket) {
+    const roster = agents();
+    const terminals = get('terminalController');
+    return ticket !== undefined && ticket === revision && !gate && !activeHolds && !paused.size && !management.size
+      && typeof get('jobs')?.list === 'function' && typeof terminals?.list === 'function'
+      && typeof get('typertGateway')?.getPendingRemoteEvents === 'function'
+      && typeof get('subagents')?.waitForTreeWork === 'function'
+      && typeof get('sessionProjections')?.snapshot === 'function' && !scan(roster).length
+      && roster.every(agent => agent.status === 'idle' && confirmations.get(agent)?.state === 'idle'
+        && !agent.inbox.nextTurn.length && !agent.inbox.nextStep.length
+        && !terminals.list(agent.id).some(terminal => terminal.state === 'running')
+        && !get('sessionProjections')?.snapshot(agent.session, ['userQuestions']).values.userQuestions?.active.some(q => q.state === 'continued'));
+  }
+  return { sample, claim, coordinate, releaseSteps, restartIdle, active: () => scan(agents(), activeHolds) };
 }
 
 export async function deliverUpgradeReport(batch, { get, freezeMessage, signal, waitMs, flushWaitMs, pollMs, mark }) {
@@ -372,6 +409,7 @@ export async function deliverUpgradeReport(batch, { get, freezeMessage, signal, 
             const detail = safeCode(item.error?.code ?? item.result?.error?.code ?? item.result?.restartReason);
             return `- ${item.name}@${item.version}：${item.status}${detail ? ` (${detail})` : ''}`;
           }),
+          ...(batch.restart?.status === 'waiting' ? ['安装已保存。等任务和草稿处理完，Desktop 将请求重启一次。如有原生退出提示，请在 30 秒内确认；重开后用 status 核实生效情况。'] : []),
           ...(batch.blockers?.length ? [`等待原因：${[...new Set(batch.blockers.map(row => row.reason))].join(', ')}`] : [])];
         const message = freezeMessage({ id: reportMessageId, role: 'user', source: { kind: REPORT_SOURCE }, content: [{ type: 'text', text: lines.join('\n') }] });
         try { agent.followup(message); }

@@ -110,6 +110,29 @@ function summaryFailure(error) {
   return { code, message: `${reason}。已完成的压缩会保留，恢复后可继续本轮任务。` };
 }
 
+// A restart can change the available tools before the first request. Recover the
+// previous prompt, not its output counters or the new declaration set. Never carry
+// the adjustment across a replacement or reuse a shadowed assistant as an anchor.
+function replaySample(session, view, header, sessionApi) {
+  let anchor;
+  for (let seq = session.seq - 1; seq >= 0; seq--) {
+    const event = session.eventAt(seq);
+    if (!anchor) {
+      if (event.surfaceOp?.op === 'replace' || event.type === 'compaction/prune' || event.type === 'image/offload') return;
+      if (event.type !== 'assistant/message') continue;
+      if (!event.data.usage || event.surfaceOp !== 'append') return;
+      anchor = event;
+    } else if (event.type === 'request/header') {
+      const previous = event.data.header;
+      if (!sessionApi.headerEquals({ ...previous, tools: header.tools }, header)) return;
+      const index = view.rows.findIndex(row => row.seq === anchor.seq);
+      if (index < 0) return;
+      const heuristic = view.rows.slice(0, index).reduce((sum, row) => sum + row.tokens, toolTokens(previous.tools));
+      return { usage: anchor.data.usage, heuristic };
+    }
+  }
+}
+
 /** One policy per preset scope. This only acts on this scope's own loop-built requests. */
 export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionApi }) {
   if (typeof llmApi.isAgentLoopRequest !== 'function' || typeof llmApi.projectToolUpdates !== 'function'
@@ -135,8 +158,12 @@ export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionA
     const view = price(ctx, llmApi, request, info, session);
     const header = session.requestHeader();
     const sample = samples.get(session);
-    const previous = calibrate && sample && sample.window === window && sample.generation === session.surface.contentGeneration
-      && header && sessionApi.headerEquals(sample.header, header) ? sample : undefined;
+    let previous;
+    if (calibrate && header && sameRoute(header.config, request)) {
+      if (!sample) previous = replaySample(session, view, header, sessionApi);
+      else if (sample.window === window && sample.generation === session.surface.contentGeneration
+        && sessionApi.headerEquals(sample.header, header)) previous = sample;
+    }
     return { ...view, ...budget, info, window, header, total: estimatedInput(view.heuristic, previous) };
   }
 

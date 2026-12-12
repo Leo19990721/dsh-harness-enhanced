@@ -95,7 +95,7 @@ function createHostHarness({ initialSessions = ['sess-a', 'sess-b'], hostHome = 
   function createShell(binding) {
     const existing = shells.get(binding);
     if (existing) return existing;
-    const state = createObservable({ draft: '', attachmentIds: [], phase: 'plain' });
+    const state = createObservable({ draft: '', attachmentIds: [], phase: 'plain', draftRev: 1, queue: [], occurrences: [] });
     let disposed = false;
     const shell = {
       state,
@@ -403,6 +403,29 @@ function createHostHarness({ initialSessions = ['sess-a', 'sess-b'], hostHome = 
     getSourceForReentries() { return sourceForReentries; },
   };
 }
+
+test('Desktop restart checks materialized composers, retained screenshots, outgoing queues and attachment uploads', () => {
+  const h = createHostHarness();
+  const scope = h.createPluginScope();
+  let clear;
+  attachDraftAttachmentRetention(scope, check => { clear = check; });
+  assert.equal(clear(), true); // Ready catalog, no open composers.
+  h.openSession('sess-a');
+  const shell = h.shellOf('sess-a');
+  assert.equal(clear(), true);
+  shell.setDraft(' '); assert.equal(clear(), false);
+  shell.setDraft('');
+  const image = shell.addAttachment({ uploading: true });
+  h.openSession('sess-b');
+  assert.equal(clear(), false);
+  shell.removeAttachment(image);
+  const state = h.shellOf('sess-b').state, empty = state.getSnapshot();
+  for (const patch of [{ phase: 'sending' }, { queue: [{}] }, { occurrences: [{}] }, { claim: {} }, { queue: undefined }]) {
+    state.set({ ...empty, ...patch }); assert.equal(clear(), false);
+  }
+  state.set(empty); assert.equal(clear(), true);
+  scope.dispose(); assert.equal(clear(), false);
+});
 
 test('retains binding only while unsent attachments exist; switching away and back preserves screenshot and draft', () => {
   const h = createHostHarness();

@@ -425,6 +425,34 @@ test('prior output does not trigger compaction; cached input still contributes',
   assert.equal(adapter.ordinary.length, 3);
 });
 
+test('cold resume reprices changed tools against the saved input without charging old output or summaries twice', async t => {
+  const hot = await harness(t);
+  hot.ctx.tools.register(fixtureTool('previous', 'previous tool'));
+  const agent = await hot.create([{ userTokens: 93_000 }, { userTokens: 115_000 }]);
+  hot.adapter.usage = { inputTokens: 10_000, cacheReadTokens: 240_000, outputTokens: 900 };
+  await send(hot.ctx, agent, 'last warm request');
+  const restore = async (events, model = ASTRA) => {
+    const { ctx, adapter } = await harness(t);
+    const { agent: restored } = await ctx.agents.create({ sessionId: agent.id, seed: events, agentOptions: { provider: 'codex', model },
+      async setup(scope) { await ctx.agentPresets.mount(scope, 'fixture'); } });
+    if (model !== ASTRA) restored.model.select({ provider: 'codex', model });
+    const id = await send(ctx, restored, 'continue');
+    assert.equal(adapter.ordinary[0].model, model);
+    assert.equal(codeOf(restored.session), undefined);
+    assertAdmittedOnce(restored, id);
+    assert.equal(adapter.ordinary.length, 1);
+    return { restored, adapter };
+  };
+  const seed = agent.session.snapshotEvents();
+  const cold = await restore(seed);
+  assert.equal(cold.adapter.summaries.length, 1);
+  assert.equal((await restore(cold.restored.session.snapshotEvents())).adapter.summaries.length, 0);
+  const outputOnly = seed.map(e => e.type === 'assistant/message' && e.data.usage
+    ? { ...e, data: { ...e.data, usage: { inputTokens: 209_000, outputTokens: 100_000 } } } : e);
+  assert.equal((await restore(outputOnly)).adapter.summaries.length, 0);
+  assert.equal((await restore(seed, SOL)).adapter.summaries.length, 0);
+});
+
 test('overflow with no history to reduce reports what to change without resending', async t => {
   const { ctx, adapter, create } = await harness(t);
   const agent = await create();
@@ -449,7 +477,7 @@ test('replacing the enhanced preset with stock affects new agents, not retained 
   assert.ok(ctx.commands.find(fresh, 'compact'));
 });
 
-async function upgradeFixture(t, { install, hmr = false, quiet = 20, installWaitMs = 3_000 } = {}) {
+async function upgradeFixture(t, { install, hmr = false, quiet = 20, installWaitMs = 3_000, desktop } = {}) {
   const { ctx, adapter, create, createHandle } = await harness(t);
   const dir = await mkdtemp(join(await realpath(tmpdir()), 'dsh-installed-upgrade-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -480,13 +508,13 @@ async function upgradeFixture(t, { install, hmr = false, quiet = 20, installWait
       installs.push(options);
       assert.deepEqual(await readFile(spec), await readFile(tarball));
       await install?.(ctx, options);
-      return { changed: true, application: 'applied', stage: 'enable', target: options.expected.name };
+      return { changed: true, application: desktop ? 'restart-required' : 'applied', stage: 'enable', target: options.expected.name };
     },
   });
   ctx.on('session/flush', session => { flushed.push(session.id); }, { global: true });
   const { registerSafeIdleUpgradeHost } = await import('../../safe-idle-upgrade-host.js');
   const mount = async () => {
-    const binding = registerSafeIdleUpgradeHost(ctx, { idleQuietMs: quiet, pollMs: 10, installWaitMs });
+    const binding = registerSafeIdleUpgradeHost(ctx, { desktop, idleQuietMs: quiet, pollMs: 10, installWaitMs });
     await binding;
     return binding.dispose;
   };
@@ -576,6 +604,38 @@ test('native Session receipt deduplicates across remount and blocks only its own
   const second = await within(ordinary.promise);
   assert.equal(second.status, 'queued');
   assert.equal((await h.call(agent, { action: 'cancel', id: second.id })).status, 'cancelled');
+  assert.equal(h.installs.length, 1);
+});
+
+test('Desktop handoff waits for the native receipt turn to finish and native durability to settle', async t => {
+  const handoff = Promise.withResolvers(), received = Promise.withResolvers(), hold = Promise.withResolvers();
+  let attempts = 0;
+  const h = await upgradeFixture(t, { hmr: true, desktop: {
+    async ready() { return true; },
+    async restart(check) { attempts++; handoff.resolve(await check()); return 'requested'; },
+  } });
+  await h.ctx.plugin((await fromDsh('dsh-jobs-local')).default);
+  h.ctx.provide('schedule', { list: async () => ({ total: 0, items: [] }) });
+  h.ctx.provide('terminalController', { list: () => [] });
+  h.ctx.provide('typertGateway', { getPendingRemoteEvents: () => [] });
+  h.ctx.provide('subagents', { waitForTreeWork: async () => false });
+  const agent = await h.create();
+  h.adapter.onOrdinary = async () => { received.resolve(); await hold.promise; };
+  const dispose = await h.mount();
+  const batch = await h.queue(agent);
+  try {
+    await within(received.promise, 4000);
+    await delay(80);
+    assert.equal(agent.status, 'running');
+    assert.equal(attempts, 0);
+  } finally { hold.resolve(); }
+  await agent.whenIdle();
+  assert.equal(await within(handoff.promise, 4000), true);
+  assert.equal((await h.status(agent, batch.id)).restart.status, 'requested');
+  assert.ok(h.flushed.includes(agent.id));
+  await dispose();
+  await h.mount();
+  assert.equal(attempts, 1);
   assert.equal(h.installs.length, 1);
 });
 

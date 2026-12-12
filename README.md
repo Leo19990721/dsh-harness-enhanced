@@ -4,8 +4,8 @@
 
 | 用途 | 参数 | 安装内容 |
 | --- | --- | --- |
-| **办公/领导推荐** | `-Profile office`（默认） | `dsh-toolbox-ui`、`dshmarket`；Harness Enhanced `0.1.18`、Toolbox Enhanced `0.1.8`、Windows MCP 增强版 `0.2.22`、Subscriptions Enhanced `0.4.37`。不安装手机远程。 |
-| **个人全量** | `-Profile full` | 办公 6 件套，再加 `ds-harness-remote` 和 Remote Enhanced `0.1.16`。 |
+| **办公/领导推荐** | `-Profile office`（默认） | `dsh-toolbox-ui`、`dshmarket`；Harness Enhanced `0.1.19`、Toolbox Enhanced `0.1.9`、Windows MCP 增强版 `0.2.22`、Subscriptions Enhanced `0.4.38`。不安装手机远程。 |
+| **个人全量** | `-Profile full` | 办公 6 件套，再加 `ds-harness-remote` 和 Remote Enhanced `0.1.17`。 |
 
 **先打开 Desktop 一次，等主界面加载完，再从右下角托盘彻底退出。** 可先查看[安装脚本](docs/install-plugins.ps1)和[共用脚本](docs/desktop-deploy-common.ps1)。不克隆仓库，直接在 Windows 自带的 **Windows PowerShell 5.1** 粘贴运行：
 
@@ -20,7 +20,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 `-ExecutionPolicy Bypass` 只作用于这次子进程，便于运行刚下载的脚本，不改系统策略。去掉 `-Install` 只下载并校验 `.tgz`；包存放在 `%USERPROFILE%\.dsh\plugin-packages`，安装后请保留。浏览器配置、桌控初始化和验收见[办公部署手册](docs/office-setup.md)；已有办公环境请用[增量更新指南](docs/office-update.md)，避免降级。
 
-只装本仓库的 Harness Enhanced 时，从 [v0.1.18 Release](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/v0.1.18) 下载 `local-dsh-harness-enhanced-0.1.18.tgz`（不要选 Source code），在「插件 → 添加插件」粘贴该 `.tgz` 的绝对路径。适配基准为 DSH `0.2.2-rc.5`。
+只装本仓库的 Harness Enhanced 时，从 [v0.1.19 Release](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/v0.1.19) 下载 `local-dsh-harness-enhanced-0.1.19.tgz`（不要选 Source code），在「插件 → 添加插件」粘贴该 `.tgz` 的绝对路径。适配基准为 DSH `0.2.2-rc.5`。
 
 ## 代码块复制提示
 
@@ -60,9 +60,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 到线后先试算一批旧工具结果能省多少。只有裁剪后不超过可用输入的 75%，才提交这些修改：保留头尾和可识别的文件路径，完整结果仍在原日志里。裁剪不够就一条也不改，优先用同会话、同路由的原历史前缀做摘要，尽量保留缓存，目标是让剩余输入回到预算的 60%。压缩只在记录确实缩短后重建普通请求，不重复提交新消息。服务端真报上下文溢出时，另外允许一轮缩减重试；没有可压内容会提示如何减负。
 
+重开后继续旧会话时，用上一次同模型请求的实测输入校准估算，按当前工具列表重新计价。切换模型或历史已被压缩、裁剪时不沿用旧偏差。
+
 长任务执行中，保留本轮用户消息（含插话和附件）、当前步骤注入的上下文、最近一批尚未读过的工具结果。可以在两条指令之间单独总结已完成的工作；每次选择完整的工具调用和结果，不拆开工具对。
 
-切出 Antigravity 等大窗口路由时，只有旧历史超过目标阈值才请原模型先压缩。跨服务商预压缩失败时由目标模型接手。原模型或目标模型一次放不下时，按历史长度和摘要窗口分段，逐段保留进度；达到预算要求就停止，超过 8 段的长历史也能在当轮继续；多条“已压缩”是分段成功记录。已超预算的目标请求遇到临时网络中断，按服务商策略仅补试失败段一次；仍失败时提示摘要故障，不重发已超预算的普通请求。Windows 用户请配合 Subscriptions Enhanced `0.4.37` 使用，恢复 Gemini 辅助会话的启动和完整文本交接。
+切出 Antigravity 等大窗口路由时，只有旧历史超过目标阈值才请原模型先压缩。跨服务商预压缩失败时由目标模型接手。原模型或目标模型一次放不下时，按历史长度和摘要窗口分段，逐段保留进度；达到预算要求就停止，超过 8 段的长历史也能在当轮继续；多条“已压缩”是分段成功记录。已超预算的目标请求遇到临时网络中断，按服务商策略仅补试失败段一次；仍失败时提示摘要故障，不重发已超预算的普通请求。Windows 用户请配合 Subscriptions Enhanced `0.4.38` 使用，恢复 Gemini 辅助会话的启动和完整文本交接。
 
 同服务商切换预压缩失败仍保留 rc.5 的发送前检查及「复制原文 / 放回输入框」恢复凭证。Antigravity 常规对话和切入仍由 CLI 自管历史。`/compact` 仍走原生命令和原有设置；`read`、终端和结果溢写仍用 DSH 的现有上限。
 
@@ -86,7 +88,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 空闲会话由 DSH 的维护机制保留消息。只有取得升级执行权后才会暂停任务；宿主没有可用的步骤边界时，等会话自然空闲。安装期间新建的会话不追加维护锁；DSH `0.2.2-rc.5` 的外部子代理和后台作业只提供启动后的通知，原生管理器接单后仍可能有新作业启动。
 
-发起会话及其根会话可用 `status`；`includeActive: true` 仅在本会话树内显示阻塞者身份。首包交给原生安装器前，只能由根会话用 `cancel` 取消。工具不卸载旧包、不重启；`enabled: false` 保留原有启用状态。`restart-required` 表示须重启；`needs_review` 表示须核对，若同时显示 `inFlight`，请等原生安装收尾，不要重试。
+发起会话及其根会话可用 `status`；`includeActive: true` 仅在本会话树内显示阻塞者身份。根会话可在安装首包前用 `cancel` 取消安装，或在 `restart.status: waiting` 时只取消重启。`enabled: false` 保留原启用状态。`needs_review` 表示须核对，若同时显示 `inFlight`，请等原生安装收尾，不要重试。
+
+## 需要重启时怎么办
+
+能热更新的包直接生效。整批保存成功、有启用的包确实需要重启时，Windows Desktop 会先提示你。请处理未发文字、附件和终端，等回执、任务、排队消息、审批都结束。插件会避开即将触发的计划任务，再通过当前实例的托盘请求退出。有定时任务时，即使下次执行还很远，Desktop 也可能弹出原生确认框。请确认没有新任务在运行，再于 30 秒内点「退出」，助手会在旧进程正常退出后重开一次。点「取消」或超过 30 秒，助手就停止等待；若提示仍在，请点「取消」，等方便时自行重开。未取得本机草稿状态时，插件会等到本批超时。
+
+重开后用原会话查 `status`。`restart.status: verified` 表示已核对包版本、启用状态和运行条目；`items[].result` 仍保留安装当时的原生结论。`partial` 表示同批只有部分操作成功。升级旧版 Harness 时，旧安装器可能还没有重启能力。
 
 批次收尾后，只向原根会话发一次纯文本回执。`reported` 表示回执已入队并通过保存检查；`enqueued` 表示已入队但未确认保存；这两种情况都不会补发。回执触发的回合不能再排升级。安装器只读取私有副本；仍被 profile 依赖引用的副本保留，其余自有暂存文件在原生操作结束后回收。
 
@@ -94,7 +102,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 内置独立开关模块 `local-sessions`（默认启用），注册 7 个对标远程协作语义的本机跨会话工具：`local_list_sessions`、`local_read_session`、`local_create_session`、`local_send_message`、`local_wait_sessions`、`local_interrupt_session`、`local_get_operation`。所有工具均采用严格 JSON Schema 校验，并返回完整 JSON 文本以便全路由无损读取。
 
-变更类操作默认仅限根会话调用，禁止在插件升级回执回合执行，且严格校验工作区归属、拒绝自发自等、拒绝直接触达子智能体（引导改走原生 `send_message`）及已归档会话。审批策略对齐 DSH 原生沙箱语义：`danger-full-access` 直接放行，`workspace-write` / `read-only` 须经 `approval.request` 逐次放行，缺失策略或审批拒绝一律阻断。每次变更按 profile 级 HMR 存活账本维护 `operationId` 指纹幂等（账本不保存消息正文，绝不淘汰 `pending` / `unknown` 条目），发送消息时透传确定性 `requestId = "local-op:" + operationId` 复用原生日志幂等并自动唤醒冷会话。
+变更类操作默认仅限根会话调用，禁止在插件升级回执回合执行，且严格校验工作区归属、拒绝自发自等、拒绝直接触达子智能体（引导改走原生 `send_message`）及已归档会话。审批策略对齐 DSH 原生沙箱语义：`danger-full-access` 直接放行，`workspace-write` / `read-only` 须经 `approval.request` 逐次放行，缺失策略或审批拒绝一律阻断。每次变更按 profile 级 HMR 存活账本维护 `operationId` 指纹幂等（账本不保存消息正文；`pending` 保留，满额时超过 24 小时的 `unknown` 可能被清理），发送消息时透传确定性 `requestId = "local-op:" + operationId` 复用原生日志幂等并自动唤醒冷会话。
 
 ## 子智能体失败诊断
 
@@ -114,4 +122,4 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 改完客户端源码后运行 `node build.mjs`。`pnpm test` 检查客户端生成结果和策略单测；Windows 上可运行 `pwsh -File tests/run-installed-compaction.ps1`，用已安装的 DSH 原生循环和热重载服务测试压缩、升级暂停和同轮恢复，不调用模型服务、不改当前 profile。`build-compaction.mjs` 用同一版 DSH 的预设生成覆盖，只更换压缩后端一行。
 
-用 `pnpm pack --pack-destination .local-install` 生成安装包，在 DSH「插件 → 添加插件」粘贴 `.tgz` 的绝对路径。替换已安装版本后，若管理器提示需要重启，等手头任务结束再退出并重新打开 DSH；用新会话验证。要回退但保留三项原有增强，添加 `.local-install/local-dsh-harness-enhanced-0.1.3.tgz`，然后重新打开 DSH。
+用 `pnpm pack --pack-destination .local-install` 生成安装包，在 DSH「插件 → 添加插件」粘贴 `.tgz` 的绝对路径。升级建议用 `safe_idle_plugin_upgrade`，方便查看同一批的安装结果。原生管理器或市场替换已启用的旧版本时，插件也会根据原生更新结果提示重启。需回退时通过原生管理器安装上一版已验收的包，再按提示重开。

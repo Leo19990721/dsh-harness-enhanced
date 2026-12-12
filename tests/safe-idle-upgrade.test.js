@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { link, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -50,7 +50,16 @@ function agent(id, options = {}) {
   return self;
 }
 
-async function setup(t, { install, previous = [], root = agent('root'), quiet = 20, installWaitMs, flushWaitMs = 100, flush = () => true } = {}) {
+async function finishReport(h, kind = 'completed') {
+  const agent = h.root, message = agent.inbox.nextTurn.shift();
+  const turn = 2;
+  const end = { type: 'turn/end', data: { turn, reason: { kind } } };
+  await h.emit('agent/inbox/claimed', { agent, message, turn });
+  agent.log.push({ type: 'turn/start', data: { turn } }, { type: 'user/message', data: message }, end);
+  await h.emit('session/event', agent.session, end);
+}
+
+async function setup(t, { install, previous = [], root = agent('root'), quiet = 20, installWaitMs, flushWaitMs = 100, flush = () => true, desktop } = {}) {
   const dir = await mkdtemp(join(await realpath(tmpdir()), 'dsh-safe-idle-'));
   const dataDir = join(dir, 'data');
   const profileManifest = join(dir, 'package.json');
@@ -75,6 +84,9 @@ async function setup(t, { install, previous = [], root = agent('root'), quiet = 
     agents: { list: () => [...live], get: id => live.find(agent => agent.id === id) }, pluginManager,
     jobs: { list: id => jobs.filter(job => job.owner === undefined || job.owner === id) },
     typertGateway: { getPendingRemoteEvents: () => pending },
+    terminalController: { list: () => [] },
+    subagents: { waitForTreeWork: async () => false },
+    sessionProjections: { snapshot: () => ({ values: {} }) },
     workspaceRegistry: { archivedSessionIds: archived },
     sessions: { async flush(session) { flushed.push(session.id); return flush(session); } },
     llm: { listProviders: () => providers.map(id => ({ id })) },
@@ -86,12 +98,12 @@ async function setup(t, { install, previous = [], root = agent('root'), quiet = 
     listeners.add(listener);
     return () => listeners.delete(listener);
   };
-  const mount = (version = '1.0.0') => {
+  const mount = (version = '1.0.0', runId = 'first-process') => {
     const owned = [];
     const engine = createSafeIdleUpgrade({
-      get: name => services[name], dataDir, profileDir: dir, self: { name: self, version },
+      get: name => services[name], dataDir, profileDir: dir, self: { name: self, version }, runId,
       on(name, fn) { const off = on(name, fn); owned.push(off); return off; },
-      idleQuietMs: quiet, installWaitMs, flushWaitMs,
+      desktop, idleQuietMs: quiet, installWaitMs, flushWaitMs,
       approveEscalation: async ({ effectiveMode }) => { assert.equal(effectiveMode, 'danger-full-access'); return effectiveMode; },
       freezeMessage: message => Object.freeze(structuredClone(message)),
       async writeFileAtomic(file, data) {
@@ -345,6 +357,224 @@ test('self reload waits out the old worker, recovers matching evidence, and neve
   assert.equal((await until(() => h.status(batch.id, cold), row => row.status !== 'applying')).status, 'completed');
   assert.equal(h.calls.length, 1);
   assert.equal(h.root.received.length, 1);
+});
+
+test('mixed hot and saved updates require one restart; cold inventory establishes activation without rewriting native results', async t => {
+  const h = await setup(t, { install: (_, { expected }) => ({ changed: true, target: expected.name,
+    application: expected.name === 'live' ? 'applied' : 'restart-required', stage: 'enable' }) });
+  const batch = await h.queue([await h.pack('live'), await h.pack('cold')]);
+  const saved = await h.settled(batch.id);
+  assert.equal(saved.status, 'restart-required');
+  h.bundles.push(...['live', 'cold'].map(name => ({ name, installed: true, enabled: true, version: '1.0.0', rows: [{ entryId: name, moduleName: name }] })));
+  const entries = ['live', 'cold'].map(entryId => ({ entryId, moduleName: entryId, enabled: true, fiberPhase: entryId === 'cold' ? 'pending' : 'active' }));
+  h.services.pluginManager.listPlugins = async () => entries;
+  assert.equal((await h.status(batch.id)).status, 'restart-required');
+  h.current.stop(); await h.current.settled();
+  const next = h.mount('1.0.0', 'different-process');
+  assert.equal((await h.status(batch.id, next)).status, 'needs_review');
+  entries[1].fiberPhase = 'active';
+  const verified = await h.status(batch.id, next);
+  assert.equal(verified.status, 'completed');
+  assert.equal(verified.items[1].result.application, 'restart-required');
+  assert.equal(verified.items[1].recovery, 'installed-and-running');
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.root.received.length, 1);
+});
+
+test('legacy receipts written before startup are verifiable even with a 24-hour queue deadline, without authorizing quit', async t => {
+  const h = await setup(t, { install: () => ({ application: 'restart-required', changed: true }) });
+  const batch = await h.queue([await h.pack('old')], { waitTimeoutMs: 86_400_000 });
+  await h.settled(batch.id); await h.current.settled(); h.current.stop();
+  const file = join(h.dataDir, 'ledger.json');
+  const store = JSON.parse(await readFile(file, 'utf8'));
+  delete store.batches[batch.id].runId;
+  await writeFile(file, JSON.stringify(store));
+  const entry = { moduleName: 'old', entryId: 'row' };
+  h.bundles.push({ name: 'old', installed: true, enabled: true, version: '1.0.0', rows: [entry] });
+  h.services.pluginManager.listPlugins = async () => [{ ...entry, enabled: true, fiberPhase: 'active' }];
+  const next = h.mount(); await next.settled();
+  assert.equal((await h.status(batch.id, next)).status, 'restart-required');
+  const past = new Date(performance.timeOrigin - 60_000);
+  await utimes(file, past, past);
+  assert.equal((await h.status(batch.id, next)).restart?.status, 'verified');
+});
+
+test('Desktop waits for a persisted receipt, resumed work, a clean composer and schedules; restart intent survives unload', async t => {
+  const calls = [];
+  let clear = false;
+  const desktop = {
+    async ready() { return clear; },
+    async restart(check) { if (await check()) calls.push('quit'); return 'requested'; },
+  };
+  const h = await setup(t, { desktop, install: (_, { expected }) => ({ changed: true, target: expected.name,
+    application: expected.name === 'hot' ? 'applied' : 'restart-required', stage: 'enable' }) });
+  let due = true, delivery = true;
+  h.services.schedule = { async list({ offset }) {
+    return { total: 2, items: [{ scheduledAt: new Date(Date.now() + (due ? 5_000 : 600_000)).toISOString(), executionActive: offset === 1 && delivery }] };
+  } };
+  const batch = await h.queue([await h.pack('hot'), await h.pack('one'), await h.pack('two')]);
+  assert.equal((await h.settled(batch.id)).report.status, 'reported');
+  assert.match(h.root.received[0].content[0].text, /重启/);
+  const peer = agent('peer'); h.live.push(peer); peer.status = 'running';
+  await finishReport(h);
+  await delay(60); assert.deepEqual(calls, []);
+  peer.status = 'idle'; peer.inbox.nextStep.push(trigger); h.archived.push(peer.id);
+  await delay(60); assert.deepEqual(calls, []);
+  peer.inbox.nextStep.length = 0;
+  await delay(60); assert.deepEqual(calls, []);
+  due = false; clear = true;
+  await delay(80); assert.deepEqual(calls, []);
+  clear = false; delivery = false;
+  await delay(60); assert.deepEqual(calls, []);
+  h.jobs.push({ id: 'job', status: 'running' });
+  clear = true;
+  await delay(80); assert.deepEqual(calls, []);
+  h.jobs.length = 0;
+  await h.emit('plugin-manager/operation', { id: 'native', phase: 'started' });
+  await h.emit('plugin-manager/operation', { id: 'native', phase: 'unknown' });
+  await delay(80); assert.deepEqual(calls, []);
+  h.services.terminalController = { list: () => [{ state: 'running' }] };
+  await h.emit('plugin-manager/operation', { id: 'native', phase: 'settled' });
+  await delay(80); assert.deepEqual(calls, []);
+  h.services.terminalController = { list: () => [] };
+  await until(() => calls.length, n => n === 1);
+  await h.current.settled();
+  assert.equal((await h.status(batch.id)).restart.status, 'requested');
+  h.current.stop(); const next = h.mount(); await next.settled();
+  assert.deepEqual(calls, ['quit']);
+  assert.equal(h.root.received.length, 1);
+});
+
+test('Desktop does not exit for hot, failed, unconfirmed or cancelled restarts', async t => {
+  let attempts = 0;
+  const desktop = { ready: async () => false, restart: async () => { attempts++; } };
+  const h = await setup(t, { desktop, install: (_, { expected }) => ({ changed: expected.name !== 'same', target: expected.name,
+    application: expected.name === 'hot' ? 'applied' : expected.name === 'bad' ? 'failed' : 'restart-required', stage: 'enable' }) });
+  h.services.schedule = { async list() { return { items: [], total: 0 }; } };
+  for (const items of [['hot'], ['same'], ['bad', 'cold'], ['cold']]) {
+    const paths = [];
+    for (const name of items) paths.push(await h.pack(name));
+    const batch = await h.queue(paths);
+    const final = await h.settled(batch.id); h.root.inbox.nextTurn.length = 0;
+    if (items[0] === 'cold') {
+      assert.equal(final.restart.status, 'waiting');
+      assert.equal((await h.current.execute({ action: 'cancel', id: batch.id }, h.exec())).status, 'restart_cancelled');
+    } else assert.equal(final.restart, undefined);
+    await h.current.settled();
+  }
+  assert.equal(attempts, 0);
+});
+
+test('legacy self-upgrade passes its exact live result across HMR but old saved records never authorize an exit', async t => {
+  const native = Promise.withResolvers();
+  let attempts = 0;
+  const h = await setup(t, { desktop: { ready: async () => true, async restart(check) {
+    if (await check()) attempts++; return 'requested';
+  } }, install: () => native.promise, previous: [{ name: self, enabled: true, installed: true, version: '1.0.0' }] });
+  h.services.schedule = { list: async () => ({ total: 0 }) };
+  const batch = await h.queue([await h.pack(self, '2.0.0')]);
+  await until(() => h.calls.length, Boolean);
+  h.current.stop();
+  const filename = join(h.dataDir, 'ledger.json');
+  const old = JSON.parse(await readFile(filename, 'utf8'));
+  delete old.batches[batch.id].runId;
+  await writeFile(filename, JSON.stringify(old));
+  const next = h.mount('2.0.0');
+  native.resolve({ changed: true, application: 'restart-required', bundle: self, version: '2.0.0', stage: 'enable' });
+  assert.equal((await h.settled(batch.id, next)).status, 'restart-required');
+  await finishReport(h); await next.settled(); next.stop();
+  assert.equal(attempts, 1);
+  const cold = h.mount('2.0.0', 'another-process'); await cold.settled();
+  assert.equal((await h.status(batch.id, cold)).status, 'needs_review');
+  assert.equal(attempts, 1);
+});
+
+test('a queued install observed through the native manager never gets a second restart path', async t => {
+  let attempts = 0;
+  const h = await setup(t, { previous: [{ name: 'cold', installed: true, enabled: true, version: '0.1.0' }],
+    desktop: { ready: async () => true, restart: async () => { attempts++; return 'requested'; } },
+    async install(_, { expected }) {
+      h.bundles[0].version = expected.version;
+      await h.emit('plugin-manager/operation', { id: randomUUID(), phase: 'settled', reason: 'install', target: expected.name,
+        version: expected.version, application: 'restart-required', changed: true });
+      return { application: 'restart-required', changed: true };
+    } });
+  h.services.schedule = { list: async () => ({ total: 0 }) };
+  const batch = await h.queue([await h.pack('cold')]);
+  await h.settled(batch.id);
+  await h.current.execute({ action: 'cancel', id: batch.id }, h.exec());
+  await finishReport(h);
+  await h.current.settled(); await delay(100);
+  assert.equal(attempts, 0);
+});
+
+test('native manager and market updates share an idle restart, never on a new install or an override', async t => {
+  let approvals = 0;
+  const previous = ['cold', 'hot', 'second'].map(name => ({ name, installed: true, enabled: true, version: '1.0.0' }));
+  const h = await setup(t, { previous, desktop: { ready: async () => true, async restart(check) {
+    if (await check()) approvals++;
+    return 'requested';
+  } } });
+  h.services.schedule = { list: async () => ({ total: 0 }) };
+  await h.current.settled();
+  const updated = async (name, application, version = '2.0.0') => {
+    const op = { id: randomUUID(), reason: 'install', target: name, version };
+    await h.emit('plugin-manager/operation', { ...op, phase: 'started', stage: 'install' });
+    const bundle = h.bundles.find(b => b.name === name);
+    if (bundle) bundle.version = version;
+    else h.bundles.push({ name, version, installed: true, enabled: true });
+    await h.emit('plugin-manager/operation', { ...op, phase: 'settled', stage: 'enable', application, changed: true });
+  };
+  await updated('new', 'restart-required'); await updated('hot', 'applied');
+  await updated('second', 'overridden');
+  await delay(100); assert.equal(approvals, 0);
+  h.root.status = 'running';
+  await updated('hot', 'restart-required', '3.0.0');
+  await updated('hot', 'applied', '4.0.0');
+  h.root.status = 'idle';
+  await delay(120); assert.equal(approvals, 0, 'a later hot update supersedes the saved version');
+  h.root.status = 'running';
+  await updated('cold', 'restart-required'); await updated('second', 'restart-required', '3.0.0');
+  await delay(80); assert.equal(approvals, 0);
+  h.root.status = 'idle';
+  await until(() => approvals, value => value === 1);
+  await delay(90);
+  assert.equal(approvals, 1);
+  assert.equal(h.calls.length, 0);
+  assert.equal(h.root.received.length, 0);
+});
+
+test('Desktop never quits for a discarded, stopped or failed notice, or after losing the final flush', async t => {
+  for (const reason of ['discarded', 'aborted', 'error', 'completed']) {
+    let attempts = 0, writes = 0;
+    const h = await setup(t, { desktop: { ready: async () => true, restart: async () => { attempts++; } },
+      flush: () => ++writes === 1, install: () => ({ application: 'restart-required', changed: true }) });
+    h.services.schedule = { list: async () => ({ total: 0 }) };
+    const batch = await h.queue([await h.pack('safe')], { waitTimeoutMs: 2500 });
+    await h.settled(batch.id);
+    if (reason === 'discarded') h.root.inbox.nextTurn.length = 0;
+    else await finishReport(h, reason);
+    await h.current.settled();
+    assert.equal(attempts, 0);
+    assert.equal((await h.status(batch.id)).restart.status, 'unconfirmed');
+    assert.equal(writes, reason === 'completed' ? 2 : 1);
+  }
+});
+
+test('Desktop declines a late job after saving the intent, and never retries an interrupted quit', async t => {
+  let attempts = 0;
+  const h = await setup(t, { desktop: { ready: async () => true, async restart(check) {
+    attempts++;
+    h.jobs.push({ id: 'late', status: 'running' });
+    return await check() ? 'requested' : 'interrupted';
+  } }, install: () => ({ application: 'restart-required', changed: true }) });
+  h.services.schedule = { list: async () => ({ total: 0 }) };
+  const batch = await h.queue([await h.pack('late')]);
+  await h.settled(batch.id); await finishReport(h);
+  await h.current.settled();
+  assert.equal((await h.status(batch.id)).restart.status, 'interrupted');
+  h.jobs.length = 0; h.current.stop(); await h.mount().settled();
+  assert.equal(attempts, 1);
 });
 
 test('already-installed and restart-required stay native outcomes; missing recovery evidence requires review', async t => {

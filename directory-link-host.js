@@ -17,7 +17,7 @@ function loopback(address) {
   return isIPv4(v4) && isLocalIpv4(v4);
 }
 
-function localBrowser(req, connection) {
+export function localBrowser(req, connection, header = DIRECTORY_LINK_HEADER) {
   // Use the original Node socket, never forwarded/IP headers or a Fetch-shaped
   // request. Worker/Remote carriers do not supply this loopback socket witness.
   if (!(req.socket instanceof Socket) || !loopback(req.socket.remoteAddress)
@@ -34,7 +34,7 @@ function localBrowser(req, connection) {
   if ((site !== undefined && site !== 'same-origin')
     || (origin !== undefined && origin !== `http://${host}` && origin !== `https://${host}`)
     || (site === 'same-origin' && origin === undefined)
-    || headers[DIRECTORY_LINK_HEADER] !== '1') return false;
+    || headers[header] !== '1') return false;
   const peer = connection.admit(req).peer;
   return peer !== undefined && peer === connection.browserPeer && peer.principal?.kind === 'owner';
 }

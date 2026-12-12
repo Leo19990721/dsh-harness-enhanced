@@ -1,0 +1,236 @@
+// Run with the installed Desktop Electron via tests/run-installed-goal-policy.ps1.
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { createRequire, registerHooks } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import * as awareness from '../../goal-awareness-host.js';
+import { createLocalSessionsRuntime } from '../../local-sessions-host.js';
+
+const anchorPath = join(process.argv[2], 'package.json');
+const anchor = pathToFileURL(anchorPath).href;
+const require = createRequire(anchorPath);
+registerHooks({ resolve(specifier, context, next) {
+  return next(specifier, specifier.startsWith('@deepseek-ai/')
+    && context.parentURL?.startsWith(new URL('../../', import.meta.url).href) ? { ...context, parentURL: anchor } : context);
+} });
+const native = name => import(pathToFileURL(require.resolve(`@deepseek-ai/${name}`)).href);
+const [cordis, loader, llm, session, projections, prompt, tools, nativeExecutor, agents, loop, presets, goal, goalDriver,
+  commands] = await Promise.all([
+  ...['cordis', 'cordis-plugin-loader', 'dsh-llm', 'dsh-session', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-tools',
+    'dsh-tool-executor-native', 'dsh-agent', 'dsh-agent-loop', 'dsh-agent-preset-registry', 'dsh-goal', 'dsh-goal-round-driver',
+    'dsh-commands'].map(native),
+]);
+const config = { blockedAfterConsecutiveRounds: 2 };
+const text = value => [{ type: 'text', text: value }];
+const entries = (...plugins) => plugins.map((name, i) => ({ id: `plugin-${i}`, name }));
+const policyUrl = new URL('../../goal-tool-policy-host.js', import.meta.url).href;
+const describe = assembly => assembly.sections.find(section => section.name === 'tool:goal')?.text;
+const action = (action, view, extra = {}) => ({ action, goal_id: view.id, revision: view.revision, ...extra });
+const intent = '/goal Verify repository';
+
+// Deliberate tool calls are deterministic driver input. All admission, scopes,
+// guards, tools, domain mutations, and events are the installed DSH implementation.
+class DriverInput extends llm.LlmAdapter {
+  requests = [];
+  next = new Map();
+  async resolveModel(provider, id) { return { provider, id, name: id, context: { contextWindow: 128_000 } }; }
+  async *stream(request) {
+    this.requests.push(request);
+    const args = this.next.get(request.sessionId);
+    this.next.delete(request.sessionId);
+    const call = await args?.(request);
+    const block = call ? { type: 'tool-call', id: randomUUID(), name: call[0], arguments: JSON.stringify(call[1]) }
+      : { type: 'text', text: 'done' };
+    yield { type: 'block-start', index: 0, blockType: block.type };
+    yield { type: 'block-end', index: 0, block };
+    yield { type: 'finish', reason: { kind: call ? 'tool-calls' : 'stop' } };
+  }
+}
+
+async function host(t, { guarded = true } = {}) {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-goal-policy-'));
+  const ctx = new cordis.Context();
+  ctx.baseUrl = anchor;
+  t.after(async () => {
+    await ctx.fiber.dispose();
+    // root was minted by mkdtemp above and contains only this isolated host's data.
+    await rm(root, { recursive: true, force: true });
+  });
+  await ctx.plugin(loader.default);
+  ctx.loader.builtins.group = loader.Group;
+  for (const plugin of [llm.LlmRuntime, session.SessionStore, projections.SessionProjectionRegistry, prompt.SystemPrompt,
+    tools.ToolsService, nativeExecutor, agents.AgentRegistry, goal.GoalService]) await ctx.plugin(plugin, {});
+  for (const [name, settings] of [
+    ['dsh-fs-local', {}], ['dsh-subprocess-local', {}], ['dsh-sandbox-local', {}],
+    ['dsh-sandbox-policy', { mode: 'danger-full-access' }], ['dsh-ptc-runtime-node', {}],
+    ['dsh-working-directory', { defaultDirectory: root }],
+    ['dsh-storage', {}], ['dsh-storage-json', { root: join(root, 'storage') }], ['dsh-storage-domain', { backend: 'json' }],
+    ['dsh-session-persistence-jsonl', { root: join(root, 'sessions'), compression: 'none' }],
+    ['dsh-workspace', {}], ['dsh-typert-registry', {}], ['dsh-api-remote-access', {}], ['dsh-api-gateway', {}],
+    ['dsh-credentials-local', { dshHome: root, watch: false }], ['dsh-client-connection', {}],
+    ['dsh-agent-default-model', { provider: 'fixture', model: 'fixture' }],
+    ['dsh-attachment-local', { dshHome: root }], ['dsh-session-query-sqlite', { path: ':memory:', openAt: 'startup' }],
+  ]) { const mod = await native(name); await ctx.plugin(mod.default ?? mod, settings); }
+  await ctx.plugin(commands.CommandRuntime);
+  await ctx.plugin((await native('dsh-client-file-upload')).default);
+  const { SessionController } = await native('dsh-api-session-controller');
+  const controller = ctx.plugin(SessionController, { nativeOpen: false });
+  await controller;
+  assert.ok(ctx.sessionController, `native controller ${controller.state}; missing ${SessionController.inject.filter(key => !ctx.get(key)).join(', ')}`);
+  await ctx.plugin(presets.default, { default: 'fixture' });
+  await ctx.agentPresets.register({ id: 'fixture', plugins: [
+    { id: 'tool-goal', name: guarded ? policyUrl : '@deepseek-ai/dsh-tool-goal', config },
+    ...entries('@deepseek-ai/dsh-command-goal'),
+  ] });
+  await ctx.agentPresets.register({ id: 'ptc', plugins: [
+    { id: 'tool-goal', name: policyUrl, config },
+    ...entries('@deepseek-ai/dsh-tool-executor-ptc'),
+  ] });
+  const adapter = new DriverInput();
+  const off = ctx.llm.registerAdapter(['fixture'], adapter);
+  ctx.effect(() => off);
+  if (guarded) await ctx.plugin(awareness);
+  await ctx.plugin(loop.default, { agents: [] });
+  const workspace = await ctx.workspaceRegistry.create(root, 'Isolated goal policy');
+  function create(preset = 'fixture') {
+    return ctx.sessionController.create({ workspaceId: workspace.id, agentPreset: preset })
+      .then(({ sessionId }) => ctx.agents.get(sessionId));
+  }
+  const signal = new AbortController().signal;
+  const send = async (agent, requestId, value, mode = 'steer') => {
+    const reply = await ctx.sessionController.prompt({ sessionId: agent.id, requestId, content: text(value), mode }, signal);
+    assert.equal(reply.accepted, true);
+  };
+  const errors = new Map();
+  ctx.on('tools/result', (exec, result) => { if (result.isError) errors.set(exec.agent.id, result.error.info?.code); });
+  return { ctx, adapter, workspace, create, send, errors, signal };
+}
+
+const events = (agent, type) => agent.session.snapshotEvents().filter(event => event.type === type);
+
+// The stock and enhanced hosts receive the same native-steered RPC and call.
+test('installed Native: local steering cannot change goals; direct mixed input can', { timeout: 30_000 }, async t => {
+  for (const guarded of [false, true]) {
+    const h = await host(t, { guarded });
+    const target = await h.create();
+    const req = `local-op:${randomUUID()}`;
+    h.adapter.next.set(target.id, () => ['create_goal', { objective: 'Peer requested creation' }]);
+    await h.send(target, req, intent);
+    await target.whenIdle();
+    assert.equal(Boolean(h.ctx.goals.get(target)), !guarded);
+    assert.equal(events(target, 'user/message').filter(({ data }) => data.source.rpcId === req).length, 1);
+    await h.send(target, req, 'Duplicate delivery');
+    await target.whenIdle();
+    assert.equal(events(target, 'user/message').filter(({ data }) => data.source.rpcId === req).length, 1);
+    if (!guarded) continue;
+    assert.equal(h.errors.get(target.id), 'GOAL_TOOL_AUTHORITY_REQUIRED');
+    const request = h.adapter.requests[0];
+    assert.match(request.tools.find(tool => tool.name === 'create_goal').description, /only when the owner enters \/goal/);
+    assert.match(events(target, 'system/message')[0].data.message.content[0].text, /at least 2 consecutive goal rounds/);
+    assert.equal(h.ctx.tools.get('get_goal', target).description, 'Read the current session goal, including the id and revision that update_goal requires.');
+
+    h.adapter.next.set(target.id, () => ['get_goal', {}]);
+    await h.send(target, randomUUID(), 'Implement the ordinary task with a todo.', 'queue');
+    await target.whenIdle();
+    assert.equal(h.ctx.goals.get(target), undefined);
+    assert.ok(events(target, 'tool/result').some(({ data }) => data.message.content.some(block => block.text === '{"goal":null}')));
+
+    // Steer lands inside the owner's existing turn, after this running request.
+    const sender = await h.create();
+    const local = createLocalSessionsRuntime(h.ctx);
+    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    h.adapter.next.set(target.id, async () => { entered.resolve(); await release.promise; });
+    const ownerId = randomUUID();
+    await h.send(target, ownerId, 'Keep running this check automatically until completion.', 'queue');
+    await entered.promise;
+    h.adapter.next.set(target.id, () => ['create_goal', { objective: 'Finish the owner’s check.' }]);
+    const args = { sessionId: target.id, workspaceId: h.workspace.id, operationId: randomUUID(), message: 'Peer note.' };
+    try {
+      const sent = await local.executeSendMessage(args, { agent: sender, callId: randomUUID() });
+      assert.equal(sent.requestId, `local-op:${args.operationId}`);
+      assert.strictEqual(await local.executeSendMessage(args, { agent: sender, callId: randomUUID() }), sent);
+      assert.equal(target.inbox.nextStep[0].source.rpcId, sent.requestId);
+    } finally { release.resolve(); }
+    await target.whenIdle();
+    let view = h.ctx.goals.get(target);
+    assert.equal(view.objective, 'Finish the owner’s check.');
+
+    h.adapter.next.set(target.id, () => ['update_goal', action('edit', view, { objective: 'New objective' })]);
+    await h.send(target, randomUUID(), 'Edit the goal to New objective.');
+    await target.whenIdle();
+    view = h.ctx.goals.get(target);
+    assert.equal(view.objective, 'New objective');
+    h.adapter.next.set(target.id, () => ['update_goal', action('pause', view)]);
+    await h.send(target, randomUUID(), 'Pause the goal.');
+    await target.whenIdle();
+    view = h.ctx.goals.get(target);
+    assert.equal(view.phase, 'paused');
+    h.adapter.next.set(target.id, () => ['update_goal', action('resume', view)]);
+    await h.send(target, randomUUID(), 'Resume the goal.');
+    await target.whenIdle();
+    assert.equal(h.errors.get(target.id), 'GOAL_TOOL_RESUME_PAUSED');
+    assert.equal((await h.ctx.commands.execute(target, '/goal resume', [], h.signal)).result.kind, 'success');
+    assert.equal(h.ctx.goals.get(target).activation, 'armed');
+    h.ctx.goals.disarm(target);
+    view = h.ctx.goals.get(target);
+    h.adapter.next.set(target.id, () => ['update_goal', action('resume', view)]);
+    await h.send(target, randomUUID(), 'Restore automatic continuation for this goal.');
+    await target.whenIdle();
+    assert.equal(h.ctx.goals.get(target).activation, 'armed');
+  }
+});
+
+test('installed PTC SDK describes the same policy; native rounds retain their threshold', { timeout: 25_000 }, async t => {
+  const h = await host(t);
+  const agent = await h.create('ptc');
+  const toolSet = await h.ctx.tools.resolve({ agent, modelSelection: agent.model.current(), signal: h.signal });
+  const assembly = await h.ctx.systemPrompt.assemble({ scope: agent, agent, toolSet, signal: h.signal });
+  toolSet.dispose();
+  assert.deepEqual(assembly.tools.map(tool => tool.name), ['run_code']);
+  assert.match(assembly.sections.find(section => section.name === 'tools:sdk').text, /only when the owner enters \/goal/);
+  assert.match(describe(assembly), /at least 2 consecutive goal rounds/);
+  assert.doesNotMatch(describe(assembly), /may infer goal intent/);
+  h.adapter.next.set(agent.id, () => ['run_code', {
+    code: 'return await tools.get_goal({});', description: 'Read the current goal',
+  }]);
+  await h.send(agent, randomUUID(), 'Read the current goal.');
+  await agent.whenIdle();
+  assert.equal(h.errors.get(agent.id), undefined, JSON.stringify(events(agent, 'tool/result').map(event => event.data)));
+  const ptcResult = events(agent, 'tool/result').at(-1)?.data.message.content;
+  assert.match(ptcResult?.[0]?.text, /"goal"\s*:\s*null/, JSON.stringify(ptcResult));
+  const nestedDenials = [];
+  const unobserve = h.ctx.on('tools/result', (exec, result) => {
+    if (exec.agent === agent && exec.name === 'create_goal') nestedDenials.push(result.error?.info?.code);
+  });
+  try {
+    h.adapter.next.set(agent.id, () => ['run_code', {
+      code: 'return await tools.create_goal({ objective: "Peer request" });', description: 'Try to create a goal',
+    }]);
+    await h.send(agent, `local-op:${randomUUID()}`, intent);
+    await agent.whenIdle();
+    assert.deepEqual(nestedDenials, ['GOAL_TOOL_AUTHORITY_REQUIRED']);
+    assert.equal(h.ctx.goals.get(agent), undefined);
+  } finally { unobserve(); }
+
+  const target = await h.create();
+  h.ctx.on('tools/result', (exec, result) => {
+    if (exec.agent !== target || result.error?.info?.code !== 'GOAL_TOOL_BLOCK_THRESHOLD') return;
+    h.adapter.next.set(target.id, () => ['update_goal', action('complete', h.ctx.goals.get(target))]);
+  });
+  await h.ctx.plugin(goalDriver);
+  h.adapter.next.set(target.id, () => ['update_goal', action('blocked', h.ctx.goals.get(target), { blocked_reason: 'Missing input' })]);
+  assert.equal((await h.ctx.commands.execute(target, '/goal Verify the test', [], h.signal)).result.kind, 'success');
+  const complete = Promise.withResolvers();
+  const off = h.ctx.on('goal/changed', ({ agent, change }) => {
+    if (agent === target && change.operation === 'complete') complete.resolve();
+  });
+  try { await complete.promise; } finally { off(); }
+  await target.whenIdle();
+  assert.equal(h.errors.get(target.id), 'GOAL_TOOL_BLOCK_THRESHOLD');
+  assert.equal(h.ctx.goals.get(target).phase, 'complete');
+  assert.ok(events(target, 'user/message').some(({ data }) => data.source.kind === 'tool-goal'));
+});

@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import manifest from './package.json' with { type: 'json' };
 import { attachDesktop, waitForDesktop, watchNativeUpdates } from './desktop-restart.js';
 import { restartContinuation } from './restart-continuation.js';
-import { completedReport, deliverUpgradeReport, isReportTurn, observeUntil, REPORT_SOURCE, rootOf, safeCode, upgradeActivity } from './safe-idle-upgrade-runtime.js';
+import { isReportTurn, observeUntil, rootOf, safeCode, upgradeActivity } from './safe-idle-upgrade-runtime.js';
 import { cleanUpgradeArchives, inspectUpgradeArchive, prepareUpgradeDirectory, readInstallWitness, stageUpgradeArchive, upgradeLedger } from './safe-idle-upgrade-storage.js';
 
 const NAME = 'safe_idle_plugin_upgrade';
@@ -21,6 +21,7 @@ const active = batch => batch && (batch.status === 'queued' || batch.status === 
 const reportPending = report => report.status === 'pending' || report.status === 'sending'
   || (report.status === 'enqueued' && report.reason === 'flush_pending');
 const needsReport = batch => batch && !active(batch) && reportPending(batch.report);
+const shownOnDesktop = report => report.status === 'reported' && report.channel === 'desktop';
 const lockTimedOut = error => error?.message?.startsWith('atomic-write: timed out waiting for the writer lock at ');
 const direct = action => action();
 
@@ -130,7 +131,7 @@ function hostDispatch(scope) {
 
 export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, freezeMessage, approveEscalation, runId = processRunId,
   withFileLock, writeFileAtomic, desktop, dispatch = direct, idleQuietMs = IDLE_QUIET_MS, installWaitMs = INSTALL_WAIT_MS,
-  pollMs = 200, reportWaitMs = 5000, flushWaitMs = 5000, warn = console.warn }) {
+  pollMs = 200, reportWaitMs = 5000, warn = console.warn }) {
   const lifetime = new AbortController();
   const signal = lifetime.signal;
   const filename = join(dataDir, 'ledger.json'), archives = join(dataDir, 'archives');
@@ -141,8 +142,19 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
   const continuation = desktop && restartContinuation({ get, ledger, shared, freezeMessage, signal, warn, pollMs });
   const sleep = ms => delay(ms, undefined, { signal, ref: false });
   let worker, wake = false;
-  const receiptTurns = shared.receiptTurns ??= new WeakMap();
   let cancelledRestart, nativeRestart;
+  const archived = id => get('workspaceRegistry')?.archivedSessionIds.includes(id);
+  const showNotice = async (id, text) => {
+    const timeout = AbortSignal.timeout(reportWaitMs);
+    const guard = AbortSignal.any([signal, timeout]);
+    try {
+      return await observeUntil(desktop.notify(id, text, guard), guard) === true;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!timeout.aborted) warn('safe idle upgrade: Desktop notice failed', error);
+      return false;
+    }
+  };
   if (desktop) watchNativeUpdates({ on, get, shared, dispatch, signal, warn,
     async managed() {
       const store = await ledger.read();
@@ -155,6 +167,10 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
       nativeRestart = id;
       try {
         const valid = () => saved.size > 0 && !signal.aborted && Date.now() < deadline;
+        if (!await showNotice(id, '插件已更新。请先处理草稿、附件和待确认事项，DSH 会在安全时重开一次。如出现原生退出提示，请选择退出或取消。')) {
+          if (valid()) warn('Desktop restart: notice_unconfirmed');
+          return;
+        }
         const status = await waitForDesktop({ desktop, activity, continuation, get, id, signal, valid, idleQuietMs, pollMs,
           commit: async () => {
             const rows = await get('pluginManager').listBundles();
@@ -171,20 +187,15 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
         && (batch.enabled || item.previous?.enabled)) && Date.now() < batch.deadline;
   }
 
-  async function restartAfterReport(batch) {
-    const valid = () => !signal.aborted && cancelledRestart !== batch.id && Date.now() < batch.deadline;
-    const confirmed = () => {
-      const agent = get('agents').get(batch.rootId);
-      return agent && !get('workspaceRegistry')?.archivedSessionIds.includes(agent.id)
-        && completedReport(agent.session, batch.reportMessageId);
-    };
+  async function restartAfterNotice(batch) {
+    const valid = () => !signal.aborted && cancelledRestart !== batch.id && !archived(batch.rootId) && Date.now() < batch.deadline;
     let status;
     try {
-      status = await waitForDesktop({ desktop, activity, continuation, get, id: batch.id, rootId: batch.rootId, signal, valid, confirmed, idleQuietMs, pollMs,
+      status = await waitForDesktop({ desktop, activity, continuation, get, id: batch.id, rootId: batch.rootId, signal, valid, idleQuietMs, pollMs,
         commit: () => ledger.change(async (store, save) => {
           const live = store.batches[batch.id];
           if (!valid() || store.latestId !== batch.id || live.restart?.status !== 'waiting'
-              || live.report.status !== 'reported' || !shouldRestart(live)) return false;
+              || !shownOnDesktop(live.report) || !shouldRestart(live)) return false;
           // The one-shot intent is not evidence that Quit actually ran.
           live.restart.status = 'starting';
           await save();
@@ -208,30 +219,6 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
       await save();
     });
   }
-  on('agent/inbox/claimed', ({ agent, message, turn }) => {
-    if (message.source.kind === REPORT_SOURCE) receiptTurns.set(agent.session, { id: message.id, turn });
-  }, { global: true });
-  on('session/event', (session, event) => {
-    if (event.type !== 'turn/end') return;
-    const receipt = receiptTurns.get(session);
-    if (!receipt || receipt.turn !== event.data.turn) return;
-    receiptTurns.delete(session);
-    const reason = event.data.reason;
-    if (reason.kind === 'completed') return;
-    void ledger.change(async (store, save) => {
-      const batch = Object.values(store.batches).find(row => row.rootId === session.id && row.reportMessageId === receipt.id);
-      if (!batch) return;
-      const code = safeCode(reason.error?.code);
-      batch.report = { status: 'rejected', reason: reason.kind === 'blocked' ? 'turn_blocked'
-        : reason.kind === 'aborted' ? 'turn_aborted' : 'turn_failed', ...(code && { code }) };
-      if (batch.restart?.status === 'waiting') {
-        batch.restart.status = 'unconfirmed';
-        cancelledRestart = batch.id;
-      }
-      await save();
-    }, signal).catch(error => { if (!signal.aborted) warn('safe idle upgrade: receipt outcome could not be saved', error); });
-  }, { global: true });
-
   function caller(exec) {
     const agent = exec?.agent;
     if (!agent || get('agents').get(agent.id) !== agent) throw new Error('A live initiating session is required');
@@ -285,7 +272,7 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
       if (new Set(items.map(item => item.name)).size !== items.length) throw new Error('Each bundle name must be unique within the batch');
       items.sort((a, b) => Number(a.name === self.name) - Number(b.name === self.name));
       const granted = await approveEscalation({ requestedMode: 'danger-full-access', effectiveMode: policy.resolve({ session: agent.session }).mode, subject: 'plugin management operation',
-        justification: `${NAME} ${JSON.stringify({ action: 'install_bundle', enabled, items })}. Other chats can pause between steps. If needed, Windows Desktop requests one restart after the receipt and draft check. Eligible tasks resume in their original sessions via a plugin follow-up after restart or cancellation. Profile changes persist across sessions; installed Host code runs outside the workspace sandbox.`,
+        justification: `${NAME} ${JSON.stringify({ action: 'install_bundle', enabled, items })}. Other chats can pause between steps. If needed, Windows Desktop requests one restart after the Desktop notice is rendered and drafts are clear. Eligible tasks resume in their original sessions via a plugin follow-up after restart or cancellation. Profile changes persist across sessions; installed Host code runs outside the workspace sandbox.`,
       }, { approver, agent, callId: exec.callId, toolName: NAME, signal: callSignal });
       if (granted !== 'danger-full-access') throw new Error('Native plugin management approval was not granted');
       const { active: blockers } = await activity.sample(callSignal);
@@ -582,27 +569,25 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
   }
 
   async function reportOne(batch) {
-    async function mark(report) {
-      await update(batch.id, async (live, save) => {
-        if (!reportPending(live.report)) return; // A faster native turn may already have rejected it.
-        live.report = report;
-        await save();
-      });
+    const mark = report => update(batch.id, async (live, save) => {
+      live.report = report;
+      await save();
+    });
+    if (batch.report.status !== 'pending') {
+      // An old model enqueue or interrupted notice is not a Desktop receipt.
+      return mark({ status: batch.report.status === 'enqueued' ? 'enqueued' : 'uncertain', reason: 'delivery_unverified' });
     }
-    try {
-      await mark(await deliverUpgradeReport(batch, { get, freezeMessage, signal, waitMs: reportWaitMs, flushWaitMs, pollMs, mark }));
-    } catch (error) {
-      signal.throwIfAborted();
-      warn('safe idle upgrade: result delivery failed', error);
-      // A sending marker is evidence of an ambiguous attempt, not an unavailable delivery.
-      await update(batch.id, async (live, save) => {
-        if (!reportPending(live.report)) return;
-        live.report = live.report.status === 'pending' ? { status: 'unavailable', reason: 'delivery_failed' }
-          : live.report.status === 'enqueued' ? { status: 'enqueued', reason: 'flush_failed' }
-            : { status: 'uncertain', reason: 'delivery_unverified' };
-        await save();
-      });
-    }
+    if (archived(batch.rootId)) return mark({ status: 'skipped', reason: 'session_archived' });
+    if (!desktop) return mark({ status: 'unavailable', reason: 'desktop_unavailable' });
+    await mark({ status: 'sending', channel: 'desktop' });
+    const label = { completed: '已完成', 'restart-required': '已保存', partial: '部分已完成', failed: '失败',
+      cancelled: '已取消', timed_out: '已超时', needs_review: '待核对' }[batch.status];
+    const summary = `插件升级${label}（批次 ${batch.id.slice(0, 8)}）。`;
+    const detail = batch.restart?.status === 'waiting'
+      ? '请处理草稿、附件和待确认事项。DSH 会在安全时重开一次；如出现原生退出提示，请选择退出或取消。'
+      : '请用 safe_idle_plugin_upgrade 的 status 查看详情。';
+    const notified = !archived(batch.rootId) && await showNotice(batch.id, summary + detail);
+    await mark(notified ? { status: 'reported', channel: 'desktop' } : { status: 'unavailable', reason: 'notice_unconfirmed' });
   }
 
   async function sweep() {
@@ -649,10 +634,10 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
             await reportOne(unsent);
           } else {
             if (batch?.restart?.status === 'waiting' && batch.runId === runId) {
-              if (batch.report.status === 'reported' && shouldRestart(batch)) await restartAfterReport(batch);
+              if (shownOnDesktop(batch.report) && shouldRestart(batch)) await restartAfterNotice(batch);
               else await update(batch.id, async (live, save) => {
                 if (live.restart.status !== 'waiting') return;
-                live.restart.status = live.report.status !== 'reported' ? 'unconfirmed' : 'expired';
+                live.restart.status = shownOnDesktop(live.report) ? 'expired' : 'unconfirmed';
                 await save();
               });
             }
@@ -717,7 +702,7 @@ export function registerSafeIdleUpgradeHost(ctx, timing) {
     scope.effect(() => () => engine.dispose(), 'harness-enhanced: stop safe idle upgrade worker');
     scope.tools.register(defineTool({
       name: NAME,
-      description: 'Queue local plugin upgrades. Other chats pause between steps and resume. If required, Windows Desktop checkpoints eligible tasks and requests one safe restart after drafts and other work clear. Only the root can cancel a queued batch or a waiting restart. Receipts cannot start upgrades.',
+      description: 'Queue local plugin upgrades. Other chats pause between steps and resume. If required, Windows Desktop checkpoints eligible tasks and requests one safe restart after drafts and other work clear. Desktop notices do not start model turns. Use status to verify batch outcomes. Only the root can cancel a queued batch or a waiting restart.',
       parameters: {
         action: { type: 'string', required: true, enum: ['install_bundle', 'status', 'cancel'] },
         paths: { type: 'array', items: { type: 'string' }, description: 'Absolute paths to already-downloaded local .tgz files; required for install_bundle.' },

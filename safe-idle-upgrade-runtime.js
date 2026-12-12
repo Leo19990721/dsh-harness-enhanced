@@ -1,4 +1,4 @@
-import { setImmediate as checkpoint, setTimeout as delay } from 'node:timers/promises';
+import { setImmediate as checkpoint } from 'node:timers/promises';
 
 export const REPORT_SOURCE = 'plugin:harness-enhanced';
 const REMOTE_REASONS = new Map([
@@ -17,29 +17,6 @@ export function isReportTurn(session) {
     if (event.type === 'turn/end') return false;
     if (event.type === 'turn/start') return receipt;
     if (event.type === 'user/message' && event.data.source.kind === REPORT_SOURCE) receipt = true;
-  }
-  return false;
-}
-
-// A flushed enqueue can still be removed or stopped before a model replies.
-// Match the exact admitted message to its own terminal event, even after HMR.
-export function completedReport(session, id) {
-  let end;
-  for (const event of ownEventsBackwards(session)) {
-    if (event.type === 'turn/end') end = event.data;
-    if (event.type === 'turn/start') end = undefined;
-    if (event.type === 'user/message' && event.data.id === id && event.data.source.kind === REPORT_SOURCE) {
-      return end?.reason.kind === 'completed';
-    }
-    if (event.type === 'agent/inbox/spliced' && event.data.inserted.some(message => message.id === id)) return false;
-  }
-  return false;
-}
-
-export function hasReport(session, id) {
-  for (const event of ownEventsBackwards(session)) {
-    if (event.type === 'user/message' && event.data.id === id) return true;
-    if (event.type === 'agent/inbox/spliced' && event.data.inserted.some(message => message.id === id)) return true;
   }
   return false;
 }
@@ -106,7 +83,7 @@ export function upgradeActivity(get, on, warn) {
     if (!gate || gate.id !== id) return;
     const window = gate;
     gate = undefined;
-    window.done.resolve();
+    for (const held of paused.values()) held.resume();
     window.off();
     pulse();
   }
@@ -121,9 +98,10 @@ export function upgradeActivity(get, on, warn) {
       if (event.type !== 'step/end') return;
       // Restart may end the turn. A splice after step/end can be an input
       // already claimed by preStep, absent from both visible queues.
-      paused.set(agent, { seq: agent.session.seq, signal });
+      const { promise, resolve } = Promise.withResolvers();
+      paused.set(agent, { seq: agent.session.seq, signal, resume: resolve });
       pulse();
-      try { await observeUntil(window.done.promise, signal); }
+      try { await observeUntil(promise, signal); }
       finally { paused.delete(agent); pulse(); }
       return;
     }
@@ -153,22 +131,33 @@ export function upgradeActivity(get, on, warn) {
   }
 
   function coordinate(batch, blockers, restart = false) {
-    // Child completion, approvals and jobs may need a root to make progress.
-    // Do not freeze other tasks while waiting for one of those dependencies.
-    const ready = blockers.every(({ reason, sessionId }) => {
-      if (reason !== 'agent_busy' && reason !== 'inbox_next_turn' && reason !== 'inbox_next_step') return false;
-      const agent = get('agents').get(sessionId);
-      return agent && peer(agent, batch.rootId);
-    });
-    if (!ready) return releaseSteps(batch.id);
     const roster = agents();
     const targets = new Set(roster.filter(agent => peer(agent, batch.rootId)));
+    // During a hot install only the dependent root must keep draining child
+    // work or jobs. Unknown ownership and process exit need a clear roster.
+    for (const { reason, sessionId, agentId } of blockers) {
+      const owner = get('agents').get(sessionId ?? agentId);
+      if (!owner) return releaseSteps(batch.id);
+      if (reason === 'agent_busy' || reason === 'inbox_next_turn' || reason === 'inbox_next_step') {
+        if (peer(owner, batch.rootId)) continue;
+        if (owner.session.header.origin !== 'subagent') return releaseSteps(batch.id);
+      }
+      if (restart) return releaseSteps(batch.id);
+      let root;
+      try { root = rootOf(owner, get); }
+      catch { return releaseSteps(batch.id); }
+      targets.delete(get('agents').get(root));
+    }
     if (!targets.size || (restart && (!safeRoster(roster) || [...targets].some(agent => !restart.eligible(agent))
       || [...paused].some(([agent, held]) => !targets.has(agent) || held.signal.aborted || agent.session.seq !== held.seq)))) {
       return releaseSteps(batch.id);
     }
-    if (gate) { gate.targets = targets; return; }
-    const window = { id: batch.id, targets, restart, done: Promise.withResolvers() };
+    if (gate) {
+      gate.targets = targets;
+      for (const [agent, held] of paused) if (!targets.has(agent)) held.resume();
+      return;
+    }
+    const window = { id: batch.id, targets, restart };
     window.off = watchSelections(window);
     gate = window;
   }
@@ -364,76 +353,6 @@ export function upgradeActivity(get, on, warn) {
   }
   const restartIdle = ticket => !gate && !paused.size && restartSteps(ticket)?.length === 0;
   return { sample, claim, coordinate, releaseSteps, restartSteps, restartIdle, active: () => scan(agents(), activeHolds) };
-}
-
-export async function deliverUpgradeReport(batch, { get, freezeMessage, signal, waitMs, flushWaitMs, pollMs, mark }) {
-  const { rootId, reportMessageId } = batch;
-  const end = Date.now() + waitMs;
-  const archived = () => get('workspaceRegistry')?.archivedSessionIds?.includes(rootId);
-  const noDelivery = (status, reason) => batch.report.status === 'enqueued'
-    ? { status: 'enqueued', reason: 'flush_not_available' }
-    : { status, reason };
-  let resolving, intent = false;
-  async function persist(session) {
-    // Persist enqueue evidence before attempting the optional durability barrier.
-    await mark({ status: 'enqueued', reason: 'flush_pending' });
-    const sessions = get('sessions');
-    const timeout = AbortSignal.timeout(flushWaitMs);
-    try {
-      const flushed = await observeUntil(sessions?.flush?.(session), AbortSignal.any([signal, timeout]));
-      return flushed === true ? { status: 'reported' } : { status: 'enqueued', reason: 'flush_not_available' };
-    } catch {
-      signal.throwIfAborted();
-      return { status: 'enqueued', reason: timeout.aborted ? 'flush_timeout' : 'flush_failed' };
-    }
-  }
-  for (;;) {
-    signal.throwIfAborted();
-    if (archived()) return noDelivery('skipped', 'session_archived');
-    let agent = get('agents').get(rootId);
-    const controller = get('sessionController');
-    if (!agent && typeof controller?.resolveAgent === 'function') {
-      if (!resolving) {
-        const probe = resolving = {};
-        void Promise.resolve().then(() => controller.resolveAgent(rootId)).then(
-          result => { probe.result = result; },
-          () => { probe.result = { error: {} }; },
-        );
-      }
-      if (resolving.result?.error?.code === 'session/not-found') return noDelivery('skipped', 'session_not_found');
-      agent = resolving.result?.agent;
-    }
-    if (agent && (agent.id !== rootId || agent.session.header.origin === 'subagent')) return noDelivery('skipped', 'session_not_root');
-    if (agent && batch.report.status !== 'pending' && hasReport(agent.session, reportMessageId)) return persist(agent.session);
-    if (!intent && batch.report.status !== 'pending' && (agent || Date.now() >= end)) {
-      // Neither a prior send intent nor a lost in-memory inbox event authorizes another delivery.
-      return noDelivery('uncertain', 'delivery_unverified');
-    }
-    const ready = () => {
-      const provider = agent?.model?.current?.()?.provider ?? agent?.options?.provider;
-      return provider && (agent.ctx?.get?.('llm') ?? get('llm'))?.listProviders().some(row => row.id === provider);
-    };
-    if (agent && ready() && get('agents').get(rootId) === agent) {
-      if (!intent) { await mark({ status: 'sending' }); intent = true; }
-      signal.throwIfAborted();
-      if (archived()) return { status: 'skipped', reason: 'session_archived' };
-      if (get('agents').get(rootId) === agent && ready()) {
-        const lines = [`插件升级批次 ${batch.id}：${batch.status}`,
-          ...batch.items.map(item => {
-            const detail = safeCode(item.error?.code ?? item.result?.error?.code ?? item.result?.restartReason);
-            return `- ${item.name}@${item.version}：${item.status}${detail ? ` (${detail})` : ''}`;
-          }),
-          ...(batch.restart?.status === 'waiting' ? ['安装已保存，Desktop 需要重启一次。请先处理草稿、附件和待办确认。能安全续跑的长任务会在步骤结束时暂停，重开或取消后在原会话接着做。如有退出提示，请在 30 秒内确认；重开后用 status 核实生效情况。'] : []),
-          ...(batch.blockers?.length ? [`等待原因：${[...new Set(batch.blockers.map(row => row.reason))].join(', ')}`] : [])];
-        const message = freezeMessage({ id: reportMessageId, role: 'user', source: { kind: REPORT_SOURCE }, content: [{ type: 'text', text: lines.join('\n') }] });
-        try { agent.followup(message); }
-        catch { if (!hasReport(agent.session, reportMessageId)) return { status: 'rejected', reason: 'enqueue_rejected' }; }
-        return persist(agent.session);
-      }
-    }
-    if (Date.now() >= end) return { status: 'unavailable', reason: agent ? 'provider_unavailable' : 'session_unavailable' };
-    await delay(Math.min(pollMs, end - Date.now()), undefined, { signal, ref: false });
-  }
 }
 
 export const safeCode = value => typeof value === 'string' && /^[a-z\d_-]{1,80}$/i.test(value) ? value : undefined;

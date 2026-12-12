@@ -1,6 +1,6 @@
 # DSH 办公电脑安装手册
 
-默认安装办公 6 件套：`dsh-toolbox-ui`、`dshmarket`，加上 Harness Enhanced `0.1.21`、Toolbox Enhanced `0.1.9`、Windows MCP 增强版 `0.2.22`（支持重启保留各会话「AI 控制电脑」开关及子代理继承授权）、Subscriptions Enhanced `0.4.39`。办公版不装手机远程。已有办公环境请走[增量更新](office-update.md)，别用首次安装覆盖较新的版本。
+默认安装办公 6 件套：`dsh-toolbox-ui`、`dshmarket`，加上 Harness Enhanced `0.1.22`、Toolbox Enhanced `0.1.9`、Windows MCP 增强版 `0.2.22`（支持重启保留各会话「AI 控制电脑」开关及子代理继承授权）、Subscriptions Enhanced `0.4.40`。办公版不装手机远程。已有办公环境请走[增量更新](office-update.md)，别用首次安装覆盖较新的版本。
 
 ## 1. 先启动一次 Desktop
 
@@ -31,7 +31,7 @@ if ($pluginExit -ne 0 -or $playwrightExit -ne 0) {
 
 `-ExecutionPolicy Bypass` 仅对本次子进程生效，不改系统执行策略。如需指定自定义 Desktop 安装目录，可分别给两条命令加 `-DesktopInstallDir`，传软件目录（含 `DeepSeek Harness.exe`），不要填 profile 目录。
 
-安装脚本先核对 GitHub Release SHA-256、已发布的 `.sha256` 和包清单；固定校验值如下：Harness Enhanced `v0.1.21` 为 `36358d67deccfff9fa0289143e43ae22aaca17751ff147efe3e29ad79e1f2818`（`138,712` 字节），Windows MCP 增强版 `v0.2.22` 为 `74dc02cb20896a9390ab52233e390577319a71dde2ac297c6b5e058395f0046c`（`118,577` 字节），Subscriptions Enhanced `v0.4.39` 按 GitHub Release API 摘要及 `.sha256` 校验；全量模式附带的 Remote Enhanced `v0.1.18` 为 `e6711186756a984338984bc8c7caec05187d28035fc57f2baaf5b0c0a148402b`（`87,575` 字节）。请保留 `%USERPROFILE%\.dsh\plugin-packages` 里的 `.tgz`，后续更新会用到。Playwright 优先使用电脑上已有的 Chrome，找不到时用 Microsoft Edge，不下载额外浏览器；它单独使用 `%USERPROFILE%\.dsh\browser-profiles\playwright`，不会共用日常浏览器登录态。脚本保留已有的 `playwright` 配置。
+安装脚本先核对 GitHub Release SHA-256、已发布的 `.sha256` 和包清单；固定校验值如下：Harness Enhanced `v0.1.22` 为 `db0d20e017d53c1a8a60b52bb02e4efdff5e8eb1579232a58dfa7716e47b47bd`（`143,043` 字节），Windows MCP 增强版 `v0.2.22` 为 `74dc02cb20896a9390ab52233e390577319a71dde2ac297c6b5e058395f0046c`（`118,577` 字节），Subscriptions Enhanced `v0.4.40` 按 GitHub Release API 摘要及 `.sha256` 校验；全量模式附带的 Remote Enhanced `v0.1.18` 为 `e6711186756a984338984bc8c7caec05187d28035fc57f2baaf5b0c0a148402b`（`87,575` 字节）。请保留 `%USERPROFILE%\.dsh\plugin-packages` 里的 `.tgz`，后续更新会用到。Playwright 优先使用电脑上已有的 Chrome，找不到时用 Microsoft Edge，不下载额外浏览器；它单独使用 `%USERPROFILE%\.dsh\browser-profiles\playwright`，不会共用日常浏览器登录态。脚本保留已有的 `playwright` 配置。
 
 <details>
 <summary>手工分步安装</summary>
@@ -51,10 +51,10 @@ if ($pluginExit -ne 0 -or $playwrightExit -ne 0) {
    & $cli plugin --profile desktop add --ignore-scripts dsh-toolbox-ui dshmarket
    if ($LASTEXITCODE -ne 0) { throw '社区插件安装失败。' }
    $archives = @(
-       (Join-Path $pkgs 'local-dsh-harness-enhanced-0.1.21.tgz'),
+       (Join-Path $pkgs 'local-dsh-harness-enhanced-0.1.22.tgz'),
        (Join-Path $pkgs 'dsh-toolbox-enhanced-0.1.9.tgz'),
        (Join-Path $pkgs 'dsh-windows-mcp-0.2.22.tgz'),
-       (Join-Path $pkgs 'dsh-subscriptions-enhanced-0.4.39.tgz')
+       (Join-Path $pkgs 'dsh-subscriptions-enhanced-0.4.40.tgz')
    )
    & $cli plugin --profile desktop add --ignore-scripts @archives
    if ($LASTEXITCODE -ne 0) { throw '增强插件安装失败。' }
@@ -67,7 +67,7 @@ if ($pluginExit -ne 0 -or $playwrightExit -ne 0) {
 
 ## 3. 建工作区，启用桌面控制
 
-1. 按需下载[办公版 AGENTS.md](office-AGENTS.md)到 `%USERPROFILE%\.dsh\AGENTS.md`。已有内容不同时，先备份原件，再用下载的 UTF-8 原文替换。已有模型、API Key 和登录态保留。
+1. 按需启用[办公规则](office-AGENTS.md)。按[增量更新第 3 步](office-update.md#第-3-步同步办公版全局规则agentsmd)将规则文件和[更新脚本](update-office-rules.ps1)放在一起执行。个人习惯写在托管区外，后续只更新办公区块。已有模型、API Key 和登录态保留。
 2. 手动打开 Desktop。在左侧工作区列表选择「添加工作区」，新建或选定一个专门的办公目录，选中该工作区后开新会话。将新会话默认权限设为 **「工作区内修改」**（`workspace-write`，越界须审批），并在输入框旁确认当前会话也选了这一档。
 3. 在「插件」页打开 **Windows MCP**，首次点击「下载并安装」会拉取 `uv`、由 `python-build-standalone` 发布的 Python 3.14，以及 PyPI 依赖。等安装完成后，**从右下角托盘彻底退出 Desktop，再手动打开**，然后在办公工作区的会话开启「AI 控制电脑」。仅关闭窗口或刷新页面不算重启。
 

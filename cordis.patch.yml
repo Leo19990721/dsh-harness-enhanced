@@ -58,7 +58,7 @@
       - id: command-goal
         name: '@deepseek-ai/dsh-command-goal'
       - id: tool-goal
-        name: '@deepseek-ai/dsh-tool-goal'
+        name: '@local/dsh-harness-enhanced/goal-tool-policy'
       - id: planning
         name: cordis:group
         group: true
@@ -187,7 +187,7 @@
       - id: command-goal
         name: '@deepseek-ai/dsh-command-goal'
       - id: tool-goal
-        name: '@deepseek-ai/dsh-tool-goal'
+        name: '@local/dsh-harness-enhanced/goal-tool-policy'
       - id: planning
         name: cordis:group
         group: true
@@ -316,7 +316,7 @@
       - id: command-goal
         name: '@deepseek-ai/dsh-command-goal'
       - id: tool-goal
-        name: '@deepseek-ai/dsh-tool-goal'
+        name: '@local/dsh-harness-enhanced/goal-tool-policy'
       - id: planning
         name: cordis:group
         group: true

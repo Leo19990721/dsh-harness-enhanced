@@ -76,13 +76,43 @@ test('Desktop accepts only a current no-body challenge from its own loopback pag
   assert.equal(await second, false);
 });
 
-test('a background Desktop receives a probe without a timer, checks again after the notice and disconnects cleanly', async t => {
+test('Desktop notice has its own acknowledged challenge and cannot clear a draft probe', async t => {
+  const { probe, post } = await mount(t);
+  const signal = AbortSignal.timeout(4000);
+  const capable = { 'x-dsh-notice-capable': '1' };
+  const notice = probe.notify('batch', '插件更新完成', signal);
+  const oldReaders = [post(), post()];
+  // One old connection parks a long poll; the other receives 409.
+  assert.equal((await Promise.race(oldReaders)).status, 409);
+  const response = await post(capable);
+  for (const old of await Promise.all(oldReaders)) assert.equal(old.headers.has('x-dsh-notice'), false);
+  const token = response.headers.get('x-dsh-notice');
+  assert.ok(token);
+  assert.equal(decodeURIComponent(response.headers.get('x-dsh-notice-text')), '插件更新完成');
+  assert.equal(response.headers.get('x-dsh-update'), 'batch');
+  await post({ ...capable, 'x-dsh-probe': token, 'x-dsh-draft': 'clear' });
+  await post({ ...capable, 'x-dsh-notice': token });
+  assert.equal(await notice, true);
+  const ready = probe.ready('batch', signal);
+  const draft = (await post()).headers.get('x-dsh-probe');
+  await post({ ...capable, 'x-dsh-notice': draft });
+  await post({ 'x-dsh-probe': draft, 'x-dsh-draft': 'busy' });
+  assert.equal(await ready, false);
+});
+
+test('the Desktop reader acknowledges a rendered native notice separately from fresh draft checks', async t => {
   const { probe, endpoint } = await mount(t);
-  const notices = [], listening = Promise.withResolvers();
-  let clean = true, generation = 1, requests = 0;
+  const notices = [], alerts = [], listening = Promise.withResolvers();
+  let clean = true, generation = 1, requests = 0, onRender;
   const ctx = { connection: { isLoopback: true, generation: { getSnapshot: () => generation } },
     contextMenus: { notify(message) { notices.push(message); clean = false; } } };
-  const view = { location: new URL('dsh-app://app/'), __DSH_TRANSPORT__: { ownsHost: true }, document: {},
+  const view = { location: new URL('dsh-app://app/'), __DSH_TRANSPORT__: { ownsHost: true },
+    document: { visibilityState: 'visible', querySelectorAll: () => alerts },
+    MutationObserver: class {
+      constructor(callback) { onRender = callback; }
+      observe() {}
+      disconnect() { onRender = undefined; }
+    },
     clearTimeout, setTimeout: () => assert.fail('connected Desktop must not depend on timers'),
     fetch(path, options) {
       requests++;
@@ -97,14 +127,27 @@ test('a background Desktop receives a probe without a timer, checks again after 
   try {
     await listening.promise;
     const signal = AbortSignal.timeout(4000);
+    let confirmed = false;
+    const text = '插件已保存，准备重启。';
+    const toast = probe.notify('one', text, signal).then(value => { confirmed = value; });
+    for (; !notices.length;) await delay(5, undefined, { signal });
+    assert.equal(confirmed, false);
+    alerts.push({ textContent: 'unrelated', getClientRects: () => [{}] });
+    onRender();
+    await delay(10);
+    assert.equal(confirmed, false);
+    alerts.push({ textContent: text, getClientRects: () => [{}] });
+    onRender();
+    await toast;
+    assert.equal(confirmed, true);
     assert.equal(await probe.ready('one', signal), false);
     clean = true; generation = undefined;
     assert.equal(await probe.ready('one', signal), false);
     generation = 2;
     assert.equal(await probe.ready('one', signal, ['busy-1', 'busy-2']), true);
-    assert.deepEqual(seen.slice(-2), [['busy-1', 'busy-2'], ['busy-1', 'busy-2']]);
+    assert.deepEqual(seen.at(-1), ['busy-1', 'busy-2']);
     assert.equal(await probe.ready('one', signal), true);
-    assert.deepEqual(seen.slice(-2), [undefined, undefined]);
-    assert.equal(notices.length, 1);
+    assert.equal(seen.at(-1), undefined);
+    assert.deepEqual(notices, [text]);
   } finally { dispose(); }
 });

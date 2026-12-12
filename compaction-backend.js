@@ -2,16 +2,40 @@
 // This small entry point can start the stock backend even if the policy fails to load.
 import BasicCompactionEngine from '@deepseek-ai/dsh-compaction-basic';
 
-// A mid-turn slice can start with a tool-calling assistant or a developer
-// update. Frame that slice as a conversation only for the auxiliary request.
-class AutomaticCompaction extends BasicCompactionEngine {
-  summarize(input, agent, signal) {
-    const first = input.messages.findIndex(message => message.role !== 'system');
-    if (first < 0 || input.messages[first].role === 'user') return super.summarize(input, agent, signal);
-    const messages = input.messages.slice();
-    messages.splice(first, 0, { role: 'user', content: [{ type: 'text', text: 'Summarize the following completed steps from an ongoing task.' }] });
-    return super.summarize({ ...input, messages }, agent, signal);
+// The documented summarize hook owns only the auxiliary call. rc.5's
+// region transaction still owns validation, shrink checks, framing and storage.
+async function summarize(ctx, config, input, agent, signal, { BlockAssembler, contentHasImage, LlmError }, summaryMessages) {
+  const latest = agent.session.requestHeader()?.config;
+  const options = agent.options;
+  const conversation = latest?.provider && latest.model ? latest : options;
+  const policy = config.modelPolicies.find(row => row.provider === conversation.provider && row.model === conversation.model);
+  const configuredProvider = policy?.summarizationProvider ?? config.summarizationProvider;
+  const configuredModel = policy?.summarizationModel ?? config.summarizationModel;
+  const provider = configuredProvider || (latest ?? options).provider;
+  const model = configuredProvider ? configuredModel : (latest ?? options).model;
+  if (!provider || !model) throw new Error('no provider/model available for summarization: set both BasicCompactionConfig summarization fields, route one request, or set both AgentOptions fields');
+  const maxTokens = policy?.maxTokens ?? config.maxTokens;
+  const assembler = new BlockAssembler();
+  for await (const chunk of ctx.llm.stream({
+    provider, model, maxTokens, messages: summaryMessages(input.messages, agent.session.header.origin === 'subagent'),
+    toolHistory: agent.session.toolHistory(),
+    ...(input.tools === undefined ? {} : { tools: [...input.tools] }),
+    sessionId: agent.session.id, purpose: 'compaction', ...(signal === undefined ? {} : { signal }),
+  })) assembler.push(chunk);
+
+  const finish = assembler.finish;
+  if (finish.kind === 'error' || finish.kind === 'aborted') throw LlmError.fromFailure(finish.failure);
+  if (finish.kind === 'max-tokens') {
+    const error = new Error('summarization truncated at the token cap (incomplete checkpoint)');
+    error.code = 'MAX_TOKENS';
+    throw error;
   }
+  const rawOutput = assembler.blocks();
+  if (contentHasImage(rawOutput)) throw new LlmError('compaction summary cannot contain image output', 'UNSUPPORTED_CONTENT');
+  const summary = rawOutput.filter(block => block.type === 'text');
+  if (!summary.some(block => block.text.trim())) throw new Error('summarization produced no text summary content');
+  return { summary, rawOutput, llmStreamCall: true, provider, model, maxTokens,
+    ...(assembler.usage === undefined ? {} : { usage: assembler.usage }) };
 }
 
 export const name = 'harness-enhanced-compaction';
@@ -22,16 +46,28 @@ export async function apply(ctx, { enhanced = true, ...config } = {}) {
   let manual;
   let backend;
   try {
-    if (enhanced && config.auto !== false) {
-      const [{ installCompaction }, llmApi, sessionApi, compactionApi, { SUMMARY_CAP }] = await Promise.all([
-        import('./compaction.js'), import('@deepseek-ai/dsh-llm'), import('@deepseek-ai/dsh-session'),
-        import('@deepseek-ai/dsh-compaction'), import('./compaction-policy.js'),
+    if (enhanced) {
+      const [llmApi, { SUMMARY_CAP, summaryMessages }] = await Promise.all([
+        import('@deepseek-ai/dsh-llm'), import('./compaction-policy.js'),
       ]);
-      // The native command and registry still see the stock engine and its
-      // original manual settings. Only the automatic summary has a smaller cap.
-      manual = ctx.plugin(BasicCompactionEngine, { ...config, auto: false });
+      class GovernedCompaction extends BasicCompactionEngine {
+        summarize(input, agent, signal) {
+          return summarize(this.ctx, this.config, input, agent, signal, llmApi, summaryMessages);
+        }
+      }
+      if (config.auto === false) {
+        manual = ctx.plugin(GovernedCompaction, config);
+        await manual;
+        return;
+      }
+      const [{ installCompaction }, sessionApi, compactionApi] = await Promise.all([
+        import('./compaction.js'), import('@deepseek-ai/dsh-session'), import('@deepseek-ai/dsh-compaction'),
+      ]);
+      // Both paths use the same summarizer. The command retains its native
+      // settings; only the isolated automatic engine uses the smaller cap.
+      manual = ctx.plugin(GovernedCompaction, { ...config, auto: false });
       await manual;
-      backend = ctx.isolate('compaction').plugin(AutomaticCompaction, { auto: false, maxTokens: SUMMARY_CAP });
+      backend = ctx.isolate('compaction').plugin(GovernedCompaction, { auto: false, maxTokens: SUMMARY_CAP });
       await backend;
       const engine = backend.ctx.get('compaction');
       if (!engine) throw new Error('automatic compaction engine unavailable');

@@ -7,20 +7,24 @@ import { RESTART_HEADER, RESTART_PATH } from './local-link-path.js';
 import { observeUntil } from './safe-idle-upgrade-runtime.js';
 import { scheduleClear } from './restart-continuation.js';
 
-// Renderer can only answer a short-lived challenge. Issuing a restart is a Host
-// decision, never a browser request. One challenge per check, never cached.
+// A renderer can acknowledge a notice or answer a draft check, never request
+// Quit. Their nonces are independent and only the owning Desktop may see them.
 export function draftProbe() {
   let pending, listener;
+  async function challenge(id, signal, payload) {
+    signal.throwIfAborted();
+    if (pending) return false;
+    const current = pending = { id, ...payload, code: randomUUID(), ...Promise.withResolvers() };
+    if (current.text === undefined || listener?.canReceiveNotice) listener?.wake();
+    try { return await observeUntil(current.promise, signal); }
+    finally { if (pending === current) pending = undefined; }
+  }
   return {
-    close() { listener?.(); pending?.resolve(false); },
+    close() { pending?.resolve(false); pending = undefined; listener?.wake(); },
+    notify(id, text, signal) { return challenge(id, signal, { text: encodeURIComponent(text) }); },
     async ready(id, signal, parked) {
-      if (pending) return false;
-      const current = pending = { id, parked, code: randomUUID(), ...Promise.withResolvers() };
-      listener?.();
-      try {
-        return await observeUntil(current.promise, AbortSignal.any([signal, AbortSignal.timeout(4500)]));
-      } catch { signal.throwIfAborted(); return false; }
-      finally { pending = undefined; }
+      try { return await challenge(id, AbortSignal.any([signal, AbortSignal.timeout(4500)]), { parked }); }
+      catch { signal.throwIfAborted(); return false; }
     },
     route(connection) {
       return { kind: 'exact', path: RESTART_PATH, handler(req, res) {
@@ -29,21 +33,32 @@ export function draftProbe() {
         if (req.method !== 'POST') return reply(405);
         if (req.headers['transfer-encoding'] || Number(req.headers['content-length'] ?? 0) !== 0) return reply(413, { Connection: 'close' });
         if (req.headers.origin || req.headers['sec-fetch-site'] || !localBrowser(req, connection, RESTART_HEADER)) return reply(403);
+        const canReceiveNotice = req.headers['x-dsh-notice-capable'] === '1';
+        const notice = req.headers['x-dsh-notice'];
         const probe = req.headers['x-dsh-probe'];
-        if (probe) {
-          if (probe === pending?.code) pending.resolve(req.headers['x-dsh-draft'] === 'clear');
+        if (notice || probe) {
+          if (notice && canReceiveNotice && !probe && pending?.text !== undefined && notice === pending.code) pending.resolve(true);
+          if (probe && !notice && pending?.text === undefined && probe === pending?.code) pending.resolve(req.headers['x-dsh-draft'] === 'clear');
           return reply(204);
         }
+        // A retained old renderer must not hold the new reader's notice slot.
+        if (canReceiveNotice && !listener?.canReceiveNotice) listener?.wake();
         if (listener) return reply(409);
-        const wake = listener = () => {
+        listener = { canReceiveNotice, wake };
+        function wake() {
           clearTimeout(timer);
           listener = undefined;
-          if (!res.destroyed) reply(204, pending && { 'x-dsh-probe': pending.code, 'x-dsh-update': pending.id,
+          if (res.destroyed) return;
+          if (!pending) return reply(204);
+          if (pending.text !== undefined) return canReceiveNotice ? reply(204, {
+            'x-dsh-notice': pending.code, 'x-dsh-notice-text': pending.text, 'x-dsh-update': pending.id,
+          }) : reply(204);
+          reply(204, { 'x-dsh-probe': pending.code, 'x-dsh-update': pending.id,
             ...(pending.parked && { 'x-dsh-parked': encodeURIComponent(JSON.stringify(pending.parked)) }) });
-        };
+        }
         const timer = setTimeout(wake, 20_000);
-        res.once('close', () => { if (listener === wake) wake(); });
-        if (pending) wake();
+        res.once('close', () => { if (listener?.wake === wake) wake(); });
+        if (pending && (pending.text === undefined || canReceiveNotice)) wake();
       } };
     },
   };
@@ -109,7 +124,7 @@ export function attachDesktop(scope) {
       return () => { off(); probe.close(); };
     }, 'harness-enhanced: Desktop readiness');
   });
-  return { ready: probe.ready, restart: requestQuit };
+  return { notify: probe.notify, ready: probe.ready, restart: requestQuit };
 }
 
 // The market and built-in UI both delegate to the native manager. Its settled
@@ -145,10 +160,10 @@ export function watchNativeUpdates({ on, get, shared, dispatch, signal, managed,
 }
 
 export async function waitForDesktop({ desktop, activity, continuation, get, id, rootId, signal, valid,
-  confirmed, commit, invoked, idleQuietMs, pollMs }) {
+  commit, invoked, idleQuietMs, pollMs }) {
   let quietFrom, ticket, rows = [];
   const current = () => !signal.aborted && valid() && activity.restartIdle(ticket)
-    && (!confirmed || confirmed()) && continuation.stopped(rows);
+    && continuation.stopped(rows);
   const check = async () => {
     if (!current() || !await scheduleClear(get, rows) || !await desktop.ready(id, signal)) return false;
     const latest = await activity.sample(signal);
@@ -171,10 +186,9 @@ export async function waitForDesktop({ desktop, activity, continuation, get, id,
       } else if (quietFrom === undefined) quietFrom = performance.now();
       else if (performance.now() - quietFrom >= idleQuietMs) {
         quietFrom = undefined;
-        if (confirmed && !confirmed()) return 'unconfirmed';
         if (steps.length) {
           const planned = continuation.plan(steps);
-          const unchanged = () => !signal.aborted && valid() && (!confirmed || confirmed())
+          const unchanged = () => !signal.aborted && valid()
             && activity.restartSteps(ticket)?.length === steps.length;
           if (!planned || !await scheduleClear(get, planned, true)
               || !await desktop.ready(id, signal, steps.map(agent => agent.id)) || !unchanged()) {

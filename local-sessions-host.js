@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isReportTurn } from './safe-idle-upgrade-runtime.js';
+import { localCollaborationRequestId } from './turn-source.js';
 
 export const name = 'harness-enhanced-local-sessions';
 
@@ -855,7 +856,7 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
       },
       dispatch: async () => {
         const controller = get('sessionController');
-        const requestId = `local-op:${operationId}`;
+        const requestId = localCollaborationRequestId(operationId);
         await controller.prompt({
           requestId,
           sessionId,

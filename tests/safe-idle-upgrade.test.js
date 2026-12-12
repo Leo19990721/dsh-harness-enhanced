@@ -9,7 +9,6 @@ import { create as tar } from 'tar';
 import { createSafeIdleUpgrade } from '../safe-idle-upgrade-host.js';
 
 const self = '@local/dsh-harness-enhanced';
-const receiptSource = { kind: 'plugin:harness-enhanced' };
 const trigger = { id: 'human', role: 'user', content: [{ type: 'text', text: 'private prompt' }], source: { kind: 'user' } };
 
 async function until(read, wanted) {
@@ -50,23 +49,14 @@ function agent(id, options = {}) {
   return self;
 }
 
-async function finishReport(h, kind = 'completed') {
-  const agent = h.root, message = agent.inbox.nextTurn.shift();
-  const turn = 2;
-  const end = { type: 'turn/end', data: { turn, reason: { kind } } };
-  await h.emit('agent/inbox/claimed', { agent, message, turn });
-  agent.log.push({ type: 'turn/start', data: { turn } }, { type: 'user/message', data: message }, end);
-  await h.emit('session/event', agent.session, end);
-}
-
-async function setup(t, { install, previous = [], root = agent('root'), quiet = 20, installWaitMs, flushWaitMs = 100, flush = () => true, desktop } = {}) {
+async function setup(t, { install, previous = [], root = agent('root'), quiet = 20, installWaitMs, flush = () => true, desktop } = {}) {
   const dir = await mkdtemp(join(await realpath(tmpdir()), 'dsh-safe-idle-'));
   const dataDir = join(dir, 'data');
   const profileManifest = join(dir, 'package.json');
   const dependencies = {};
   await writeFile(profileManifest, '{}');
   const live = [root], bundles = [...previous], calls = [], mounts = [], listeners = new Set();
-  const jobs = [], pending = [], providers = [root.options.provider], archived = [], flushed = [], locks = new Set();
+  const jobs = [], pending = [], providers = [root.options.provider], archived = [], flushed = [], notices = [], locks = new Set();
   const hooks = {};
   const pluginManager = {
     async listBundles() { return bundles; },
@@ -103,7 +93,7 @@ async function setup(t, { install, previous = [], root = agent('root'), quiet = 
     const engine = createSafeIdleUpgrade({
       get: name => services[name], dataDir, profileDir: dir, self: { name: self, version }, runId,
       on(name, fn) { const off = on(name, fn); owned.push(off); return off; },
-      desktop, idleQuietMs: quiet, installWaitMs, flushWaitMs,
+      desktop: desktop && { async notify(id, text) { notices.push({ id, text }); return true; }, ...desktop }, idleQuietMs: quiet, installWaitMs,
       approveEscalation: async ({ effectiveMode }) => { assert.equal(effectiveMode, 'danger-full-access'); return effectiveMode; },
       freezeMessage: message => Object.freeze(structuredClone(message)),
       async writeFileAtomic(file, data) {
@@ -169,7 +159,7 @@ async function setup(t, { install, previous = [], root = agent('root'), quiet = 
   const status = (id, engine = current, caller = root) => engine.execute({ action: 'status', ...(id !== undefined && { id }), includeActive: true }, exec(caller));
   const settled = (id, engine = current) => until(() => status(id, engine), b => !!b.report && !['pending', 'sending'].includes(b.report.status) && b.report.reason !== 'flush_pending');
   return { dir, dataDir, current, mount, root, live, bundles, calls, services, emit, pack, exec, queue, status, settled,
-    jobs, pending, providers, archived, flushed, hooks, locks, watching, waitForWorker, lookup, registry, step };
+    jobs, pending, providers, archived, flushed, notices, hooks, locks, watching, waitForWorker, lookup, registry, step };
 }
 
 test('checks the whole archive batch, reserves one batch during validation, and installs self last', async t => {
@@ -321,8 +311,9 @@ test('timeout retains safe blocker identity and sends the result only to the ori
   assert.equal(final.items[0].status, 'timed_out');
   assert.equal(h.calls.length, 0);
   assert.equal(child.received.length, 0);
-  assert.equal(h.root.received.length, 1);
-  assert.deepEqual(h.flushed, ['root']);
+  assert.equal(h.root.received.length, 0);
+  assert.deepEqual(final.report, { status: 'unavailable', reason: 'desktop_unavailable' });
+  assert.deepEqual(h.flushed, []);
 });
 
 test('self reload waits out the old worker, recovers matching evidence, and never replays native installation', async t => {
@@ -339,8 +330,8 @@ test('self reload waits out the old worker, recovers matching evidence, and neve
   assert.equal(final.status, 'completed');
   assert.equal(final.items[0].recovery, 'installed-and-running');
   assert.equal(h.calls.length, 1);
-  assert.equal(h.root.received.length, 1);
-  assert.equal(h.root.received[0].id, final.reportMessageId);
+  assert.equal(h.root.received.length, 0);
+  assert.ok(final.reportMessageId);
   assert.deepEqual(final.items[0].previous, { version: '1.0.0', installed: true, enabled: true });
   next.stop(); await next.settled();
   // Cold takeover has no in-process ChangeResult. The native manifest must
@@ -356,7 +347,7 @@ test('self reload waits out the old worker, recovers matching evidence, and neve
   const cold = h.mount('2.0.0');
   assert.equal((await until(() => h.status(batch.id, cold), row => row.status !== 'applying')).status, 'completed');
   assert.equal(h.calls.length, 1);
-  assert.equal(h.root.received.length, 1);
+  assert.equal(h.root.received.length, 0);
 });
 
 test('mixed hot and saved updates require one restart; cold inventory establishes activation without rewriting native results', async t => {
@@ -378,7 +369,7 @@ test('mixed hot and saved updates require one restart; cold inventory establishe
   assert.equal(verified.items[1].result.application, 'restart-required');
   assert.equal(verified.items[1].recovery, 'installed-and-running');
   assert.equal(h.calls.length, 2);
-  assert.equal(h.root.received.length, 1);
+  assert.equal(h.root.received.length, 0);
 });
 
 test('legacy receipts written before startup are verifiable even with a 24-hour queue deadline, without authorizing quit', async t => {
@@ -408,15 +399,16 @@ test('Desktop waits for a persisted receipt, resumed work, a clean composer and 
   };
   const h = await setup(t, { desktop, install: (_, { expected }) => ({ changed: true, target: expected.name,
     application: expected.name === 'hot' ? 'applied' : 'restart-required', stage: 'enable' }) });
+  h.providers.length = 0;
   let due = true, delivery = true;
   h.services.schedule = { async list({ offset }) {
     return { total: 2, items: [{ scheduledAt: new Date(Date.now() + (due ? 5_000 : 600_000)).toISOString(), executionActive: offset === 1 && delivery }] };
   } };
   const batch = await h.queue([await h.pack('hot'), await h.pack('one'), await h.pack('two')]);
   assert.equal((await h.settled(batch.id)).report.status, 'reported');
-  assert.match(h.root.received[0].content[0].text, /重启/);
+  assert.match(h.notices[0].text, /安全时重开一次/);
+  assert.equal(h.notices[0].id, batch.id);
   const peer = agent('peer'); h.live.push(peer); peer.status = 'running';
-  await finishReport(h);
   await delay(60); assert.deepEqual(calls, []);
   peer.status = 'idle'; peer.inbox.nextStep.push(trigger); h.archived.push(peer.id);
   await delay(60); assert.deepEqual(calls, []);
@@ -442,7 +434,8 @@ test('Desktop waits for a persisted receipt, resumed work, a clean composer and 
   assert.equal((await h.status(batch.id)).restart.status, 'requested');
   h.current.stop(); const next = h.mount(); await next.settled();
   assert.deepEqual(calls, ['quit']);
-  assert.equal(h.root.received.length, 1);
+  assert.equal(h.root.received.length, 0);
+  assert.equal(h.notices.length, 1);
 });
 
 async function restartPeer(t, { restart, ready = async () => true, native = false, scheduled = false, flush } = {}) {
@@ -477,7 +470,7 @@ async function restartPeer(t, { restart, ready = async () => true, native = fals
     h.bundles[0].version = '1.0.0';
     await h.emit('plugin-manager/operation', { id: randomUUID(), phase: 'settled', reason: 'install', target: 'cold',
       version: '1.0.0', application: 'restart-required', changed: true });
-  } else await finishReport(h);
+  }
   return { h, peer, batch, abort, delivery };
 }
 
@@ -660,7 +653,7 @@ test('legacy self-upgrade passes its exact live result across HMR but old saved 
   const next = h.mount('2.0.0');
   native.resolve({ changed: true, application: 'restart-required', bundle: self, version: '2.0.0', stage: 'enable' });
   assert.equal((await h.settled(batch.id, next)).status, 'restart-required');
-  await finishReport(h); await next.settled(); next.stop();
+  await next.settled(); next.stop();
   assert.equal(attempts, 1);
   const cold = h.mount('2.0.0', 'another-process'); await cold.settled();
   assert.equal((await h.status(batch.id, cold)).status, 'needs_review');
@@ -681,7 +674,6 @@ test('a queued install observed through the native manager never gets a second r
   const batch = await h.queue([await h.pack('cold')]);
   await h.settled(batch.id);
   await h.current.execute({ action: 'cancel', id: batch.id }, h.exec());
-  await finishReport(h);
   await h.current.settled(); await delay(100);
   assert.equal(attempts, 0);
 });
@@ -722,20 +714,20 @@ test('native manager and market updates share an idle restart, never on a new in
   assert.equal(h.root.received.length, 0);
 });
 
-test('Desktop never quits for a discarded, stopped or failed notice, or after losing the final flush', async t => {
-  for (const reason of ['discarded', 'aborted', 'error', 'completed']) {
-    let attempts = 0, writes = 0;
-    const h = await setup(t, { desktop: { ready: async () => true, restart: async () => { attempts++; } },
-      flush: () => ++writes === 1, install: () => ({ application: 'restart-required', changed: true }) });
+test('Desktop never quits for an unacknowledged notice or a failed durability barrier', async t => {
+  for (const acknowledged of [false, true]) {
+    const ready = [];
+    const h = await setup(t, { desktop: { async notify() { return acknowledged; }, async ready() { ready.push(true); return true; }, restart: assert.fail },
+      flush: () => false, install: () => ({ application: 'restart-required', changed: true }) });
     h.services.schedule = { list: async () => ({ total: 0 }) };
     const batch = await h.queue([await h.pack('safe')], { waitTimeoutMs: 2500 });
-    await h.settled(batch.id);
-    if (reason === 'discarded') h.root.inbox.nextTurn.length = 0;
-    else await finishReport(h, reason);
+    const final = await h.settled(batch.id);
     await h.current.settled();
-    assert.equal(attempts, 0);
     assert.equal((await h.status(batch.id)).restart.status, 'unconfirmed');
-    assert.equal(writes, reason === 'completed' ? 2 : 1);
+    assert.deepEqual(h.flushed, acknowledged ? ['root'] : []);
+    assert.equal(ready.length > 0, acknowledged);
+    assert.deepEqual(final.report, acknowledged ? { status: 'reported' } : { status: 'unavailable', reason: 'notice_unconfirmed' });
+    assert.deepEqual(h.root.inbox.nextTurn, []);
   }
 });
 
@@ -748,7 +740,7 @@ test('Desktop declines a late job after saving the intent, and never retries an 
   } }, install: () => ({ application: 'restart-required', changed: true }) });
   h.services.schedule = { list: async () => ({ total: 0 }) };
   const batch = await h.queue([await h.pack('late')]);
-  await h.settled(batch.id); await finishReport(h);
+  await h.settled(batch.id);
   await h.current.settled();
   assert.equal((await h.status(batch.id)).restart.status, 'interrupted');
   h.jobs.length = 0; h.current.stop(); await h.mount().settled();
@@ -774,47 +766,24 @@ test('already-installed and restart-required stay native outcomes; missing recov
   assert.equal(h.calls.length, 3);
 });
 
-test('a receipt is plain next-turn text, compatible with Antigravity, deduplicated from history, and cannot schedule another install', async t => {
-  const h = await setup(t, { root: agent('agy') });
-  h.root.options.provider = 'antigravity'; h.providers.length = 0;
-  const path = await h.pack('one');
-  const batch = await h.queue([path]);
-  await until(() => h.status(batch.id), b => b.status === 'completed');
-  assert.equal(h.root.received.length, 0);
-  h.providers.push('antigravity');
-  const final = await h.settled(batch.id);
-  const [message] = h.root.received;
-  assert.equal(message.id, final.reportMessageId);
-  assert.deepEqual(message.source, receiptSource);
-  assert.equal(message.role, 'user');
-  assert.equal(message.content.length, 1);
-  assert.equal(message.content[0].type, 'text');
-  assert.ok(message.content[0].text.trim());
-  assert.deepEqual(h.root.log.filter(row => row.data?.inserted?.[0]?.id === message.id).map(row => row.data.target), ['next-turn']);
-  const ledger = join(h.dataDir, 'ledger.json');
-  const record = JSON.parse(await readFile(ledger, 'utf8'));
-  record.batches[batch.id].report = { status: 'sending' };
+test('a legacy model receipt cannot authorize quit during remount', async t => {
+  const h = await setup(t, { install: () => ({ application: 'restart-required', changed: true }),
+    desktop: { notify: assert.fail, ready: assert.fail, restart: assert.fail } });
+  h.root.status = 'running';
+  const batch = await h.queue([await h.pack('old')]);
   h.current.stop(); await h.current.settled();
-  await writeFile(ledger, JSON.stringify(record));
-  const next = h.mount();
-  await h.settled(batch.id, next);
-  assert.equal(h.root.received.length, 1);
-  h.root.log.push({ type: 'turn/end' }, { type: 'turn/start' }, { type: 'user/message', data: message }, { type: 'step/start' });
-  await assert.rejects(h.queue([path], undefined, next), /status.*cancel/);
-  assert.equal((await h.status(batch.id, next)).status, 'completed');
-});
-
-test('a provider rejection is recorded against the exact receipt without sending it again', async t => {
-  const h = await setup(t);
-  const batch = await h.queue([await h.pack('one')]);
-  await h.settled(batch.id);
-  const [message] = h.root.received;
-  await h.emit('agent/inbox/claimed', { agent: h.root, message, turn: 2 });
-  await h.emit('session/event', h.root.session, { type: 'turn/end', data: { turn: 2,
-    reason: { kind: 'error', error: { code: 'AGY_CHAT_ONLY', message: 'private provider error' } } } });
-  const final = await until(() => h.status(batch.id), row => row.report.status === 'rejected');
-  assert.deepEqual(final.report, { status: 'rejected', reason: 'turn_failed', code: 'AGY_CHAT_ONLY' });
-  assert.equal(h.root.received.length, 1);
+  const ledger = join(h.dataDir, 'ledger.json');
+  const store = JSON.parse(await readFile(ledger, 'utf8'));
+  const row = store.batches[batch.id];
+  row.status = row.items[0].status = 'restart-required';
+  row.items[0].result = { application: 'restart-required', changed: true };
+  row.restart = { status: 'waiting' };
+  row.report = { status: 'reported' };
+  await writeFile(ledger, JSON.stringify(store));
+  h.root.status = 'idle';
+  const next = h.mount(); await next.settled();
+  assert.equal((await h.status(batch.id, next)).restart.status, 'unconfirmed');
+  assert.equal(h.root.received.length, 0);
 });
 
 test('missing or isolated policy denies queue; foreign status/cancel see no batch or native logs', async t => {
@@ -953,6 +922,38 @@ test('the initiator, child work, jobs and interactive input keep peers progressi
   assert.equal((await h.settled(batch.id)).status, 'completed');
 });
 
+test('a child or job releases only its own root; a parked independent peer waits for the actual install', async t => {
+  const h = await setup(t, { quiet: 60 });
+  const owner = agent('owner'), independent = agent('independent');
+  const child = agent('nested', { header: { origin: 'subagent', parentSession: owner.id } });
+  owner.status = independent.status = child.status = 'running';
+  h.live.push(owner, independent, child);
+  const batch = await h.queue([await h.pack('one')], { waitTimeoutMs: 3000 });
+  await h.waitForWorker();
+  let resumed = false;
+  const waiting = h.step(independent).then(() => { resumed = true; });
+  assert.equal((await h.step(child)).agent, child);
+  assert.equal((await h.step(owner)).agent, owner);
+  // The worker samples independently. Start a new model step until the owner
+  // reaches its first eligible boundary after its child has finished.
+  child.status = 'idle';
+  let work;
+  await until(async () => {
+    work ??= h.step(owner).then(result => { work = undefined; return result; });
+    return (await h.status(batch.id)).active.length;
+  }, count => count === 0);
+  h.jobs.push({ id: 'nested-job', owner: child.id, status: 'running' });
+  assert.equal((await work).agent, owner);
+  assert.equal(resumed, false);
+  assert.equal(h.calls.length, 0);
+  h.jobs.length = 0;
+  owner.status = 'idle';
+  assert.equal((await h.settled(batch.id)).status, 'completed');
+  await waiting;
+  assert.equal(h.calls.length, 1);
+  assert.equal(resumed, true);
+});
+
 test('two peers stop independently and are both released at the batch deadline if a third stays busy', async t => {
   const h = await setup(t);
   const peers = [agent('one'), agent('two'), agent('slow')];
@@ -1000,20 +1001,17 @@ test('native timeout releases maintenance but holds the lease until settlement',
   assert.equal(h.calls.length, 1);
 });
 
-test('flush false or timeout is recorded as enqueued without another inbox delivery', async t => {
-  let reply = false;
-  const h = await setup(t, { flushWaitMs: 35, flush: () => reply });
-  const path = await h.pack('one');
-  const first = await h.queue([path]);
-  assert.deepEqual((await h.settled(first.id)).report, { status: 'enqueued', reason: 'flush_not_available' });
-  h.root.inbox.nextTurn.length = 0;
-  reply = new Promise(() => {});
-  const second = await h.queue([path]);
-  assert.deepEqual((await h.settled(second.id)).report, { status: 'enqueued', reason: 'flush_timeout' });
-  assert.deepEqual(h.root.received.map(message => message.id), [(await h.status(first.id)).reportMessageId, (await h.status(second.id)).reportMessageId]);
+test('notice failure preserves the install result and never delivers another inbox message', async t => {
+  const h = await setup(t, { desktop: { ready: assert.fail, restart: assert.fail,
+    notify: async (_id, _text, signal) => delay(1000, undefined, { signal }) } });
+  const batch = await h.queue([await h.pack('one')]);
+  const final = await h.settled(batch.id);
+  assert.equal(final.status, 'completed');
+  assert.deepEqual(final.report, { status: 'unavailable', reason: 'notice_unconfirmed' });
+  assert.deepEqual(h.root.inbox.nextTurn, []);
 });
 
-test('an archived root or a missing provider settles the receipt without waking another session', async t => {
+test('archival and continued questions keep their meaning without a usable model', async t => {
   const h = await setup(t);
   const path = await h.pack('one');
   const child = agent('archived-child', { header: { origin: 'subagent', parentSession: h.root.id } });
@@ -1035,6 +1033,6 @@ test('an archived root or a missing provider settles the receipt without waking 
   const two = await h.queue([path]);
   assert.deepEqual((await h.status(two.id)).active, [{ reason: 'question_continued', sessionId: child.id }]);
   questions.length = 0;
-  assert.deepEqual((await h.settled(two.id)).report, { status: 'unavailable', reason: 'provider_unavailable' });
+  assert.deepEqual((await h.settled(two.id)).report, { status: 'unavailable', reason: 'desktop_unavailable' });
   assert.equal(h.root.received.length, 0);
 });

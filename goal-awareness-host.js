@@ -1,27 +1,66 @@
+import { isDirectOwnerInput } from './turn-source.js';
+
 export const name = 'harness-enhanced-goal-awareness';
-export const inject = ['systemPrompt'];
+export const inject = ['systemPrompt', 'tools', 'goals', 'agents'];
+
+const GOAL_AUTHORITY_DENIAL = {
+  reason: 'Goal changes require the owner’s own request. Only the current automatic goal round also allows complete or blocked.',
+  info: { name: 'HarnessError', code: 'GOAL_TOOL_AUTHORITY_REQUIRED' },
+};
+
+function goalGuard(goals, agents, { agent, name, arguments: args }) {
+  const create = name === 'create_goal';
+  if (!create && name !== 'update_goal') return;
+  const action = args?.action;
+  const terminal = action === 'complete' || action === 'blocked';
+  if (!create && !terminal && action !== 'edit' && action !== 'pause' && action !== 'resume') return;
+  if (!agent || agent.session.header.origin === 'subagent') return GOAL_AUTHORITY_DENIAL;
+
+  const { session } = agent;
+  const { openTurnStartSeq } = agents.turnBoundaryOf(session);
+  if (openTurnStartSeq === null) return GOAL_AUTHORITY_DENIAL;
+  let goal;
+  let matchingRound = false;
+  let otherUser = false;
+  for (let seq = session.seq - 1; seq > openTurnStartSeq; seq--) {
+    const event = session.eventAt(seq);
+    if (event.type !== 'user/message') continue;
+    const { source } = event.data;
+    if (source.kind === 'user') {
+      if (event.surfaceOp === 'append' && isDirectOwnerInput(source)) return;
+      otherUser = true;
+    } else if (terminal && source.kind === 'goal') {
+      goal ??= goals.get(agent);
+      matchingRound ||= goal !== undefined && source.goalId === goal.id
+        && source.revision === goal.revision && source.round === goal.roundsStarted;
+    }
+  }
+  if (!matchingRound) return GOAL_AUTHORITY_DENIAL;
+  // Native checks the round floor only when it classifies the call as a goal-round
+  // call. An unverified `user` in a mixed round would select its human branch.
+  if (action === 'blocked' && otherUser) return {
+    ...GOAL_AUTHORITY_DENIAL,
+    reason: 'Wait for a goal round without unverified user input before marking the goal blocked, or have the owner act directly.',
+  };
+}
 
 function goalGuidance(phase, activation) {
-  const remove = 'If the goal is outdated or unrelated, briefly tell the user they can delete it from the goal bar.';
+  const remove = 'If the goal is outdated or unrelated, tell the owner they can delete it from the goal bar.';
+  const complete = 'During a direct owner turn, once the objective is achieved and verified, call update_goal with action: "complete". ';
+  const resume = 'Call update_goal with action: "resume" only when the owner explicitly asks to restore automatic continuation. ';
   if (phase === 'blocked') {
-    return 'This goal is blocked and no longer continues automatically. '
-      + 'If the current user input unblocks it and the objective is achieved, or it was already achieved, call update_goal with action: "complete". '
-      + 'If the user explicitly asks to restart automatic continuation, call update_goal with action: "resume". '
-      + remove;
+    return 'This goal is blocked and no longer continues automatically. ' + complete + resume + remove;
   }
   if (phase === 'paused') {
-    return 'This goal is paused; the model cannot resume it using update_goal. '
-      + 'If the objective is achieved, call update_goal with action: "complete". '
-      + 'If the user wants to continue, tell them to click Resume in the goal bar. '
-      + remove;
+    return 'This goal is paused. ' + complete
+      + 'To resume, the owner can click Resume in the goal bar or use /goal resume. ' + remove;
   }
   if (phase === 'active' && activation === 'disarmed') {
     return 'This goal is active but not armed for automatic continuation (for example, after a restart or interruption). '
-      + 'If the objective is achieved, call update_goal with action: "complete". '
-      + 'If the user asks to restore automatic continuation, call update_goal with action: "resume". '
-      + remove;
+      + complete + resume + remove;
   }
-  return 'This goal is in progress. Once the objective is achieved and verified, call update_goal with action: "complete".';
+  return 'This goal is in progress. During a direct owner turn or this goal’s own automatic round, '
+    + 'once the objective is achieved and verified, call update_goal with action: "complete".';
 }
 
 export function formatGoalAwarenessContext(goal, { hasUpdateGoal = true } = {}) {
@@ -48,38 +87,25 @@ export function formatGoalAwarenessContext(goal, { hasUpdateGoal = true } = {}) 
   return `<current_goal>\n${data}\n${instruction}\n</current_goal>`;
 }
 
-function readService(ctx, key) {
-  if (typeof ctx?.get === 'function') return ctx.get(key);
-  return ctx?.[key];
-}
-
 export function apply(ctx) {
-  if (typeof ctx.systemPrompt?.context !== 'function') return;
-  ctx.systemPrompt.context({
+  const { agents, goals, systemPrompt, tools } = ctx;
+  tools.guard(exec => goalGuard(goals, agents, exec));
+  systemPrompt.context({
     name: 'harness-enhanced:goal-awareness',
     order: 130,
     required: false,
     interpolate: false,
     text: ({ agent, scope, toolSet } = {}) => {
-      if (!agent || agent.session?.header?.origin === 'subagent') return '';
-
-      const goals = readService(ctx, 'goals');
-      if (typeof goals?.get !== 'function') return '';
-      const agents = readService(ctx, 'agents');
-      if (typeof agents?.get === 'function' && agents.get(agent.id) !== agent) return '';
-
+      if (!agent || agent.session.header.origin === 'subagent' || agents.get(agent.id) !== agent) return '';
       let goal;
       try {
         goal = goals.get(agent);
       } catch {
+        // A failed native goal projection must not block the ordinary chat turn.
         return '';
       }
       if (!goal || goal.phase === 'complete') return '';
-
-      const tools = readService(ctx, 'tools');
-      const hasUpdateGoal = typeof tools?.get === 'function' && toolSet != null
-        ? tools.get('update_goal', scope, toolSet) !== undefined
-        : true;
+      const hasUpdateGoal = tools.get('update_goal', scope, toolSet) !== undefined;
       return formatGoalAwarenessContext(goal, { hasUpdateGoal });
     },
   });

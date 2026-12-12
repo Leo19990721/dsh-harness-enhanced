@@ -2232,15 +2232,45 @@ window.__ModuleLoader__.load({
         close();
       };
     }
+    // The native context-menu service returns void. A matching rendered alert on
+    // the visible Desktop, not a call to notify(), is the acknowledgement.
+    async function showUpgradeNotice(ctx, view, response, signal) {
+      const doc = view.document;
+      const generation = ctx.connection.generation.getSnapshot();
+      if (signal.aborted || doc.visibilityState !== 'visible' || !generation) return false;
+      const encoded = response.headers.get('x-dsh-notice-text');
+      if (!encoded) return false;
+      const text = decodeURIComponent(encoded);
+      const alerts = () => [...doc.querySelectorAll('[role="alert"]')];
+      // A previous delivery of the same text never acknowledges a new challenge.
+      const existing = new Set(alerts());
+      const { promise, resolve } = Promise.withResolvers();
+      const rendered = new view.MutationObserver(() => {
+        if (doc.visibilityState === 'visible' && ctx.connection.generation.getSnapshot() === generation
+            && alerts().some(node => !existing.has(node) && node.textContent === text && node.getClientRects().length)) resolve(true);
+      });
+      const guard = AbortSignal.any([signal, AbortSignal.timeout(1500)]);
+      const stop = () => resolve(false);
+      try {
+        guard.addEventListener('abort', stop, { once: true });
+        rendered.observe(doc.body, { childList: true, subtree: true });
+        ctx.contextMenus.notify(text);
+        return await promise;
+      } finally {
+        guard.removeEventListener('abort', stop);
+        rendered.disconnect();
+      }
+    }
+
     // Desktop's own page holds one idle request. Background timer throttling must
     // not turn the absence of a recent poll into permission to quit.
     function attachRestartReader(ctx, clear, view = globalThis) {
       if (view.location?.protocol !== 'dsh-app:' || view.location.host !== 'app'
           || view.__DSH_TRANSPORT__?.ownsHost !== true || ctx.connection.isLoopback !== true) return;
       const stop = new AbortController();
-      let timer, notified;
+      let timer;
       const post = headers => view.fetch(RESTART_PATH, { method: 'POST', redirect: 'error', cache: 'no-store',
-        headers: { [RESTART_HEADER]: '1', ...headers }, signal: AbortSignal.any([stop.signal, AbortSignal.timeout(30_000)]) });
+        headers: { [RESTART_HEADER]: '1', 'x-dsh-notice-capable': '1', ...headers }, signal: AbortSignal.any([stop.signal, AbortSignal.timeout(30_000)]) });
       function clean(parked) {
         try {
           const editor = view.document.activeElement;
@@ -2254,6 +2284,12 @@ window.__ModuleLoader__.load({
             const response = await post();
             if (stop.signal.aborted) return;
             if (!response.ok) break;
+            const notice = response.headers.get('x-dsh-notice');
+            if (notice) {
+              if (!await showUpgradeNotice(ctx, view, response, stop.signal)) break;
+              await post({ 'x-dsh-notice': notice });
+              continue;
+            }
             const probe = response.headers.get('x-dsh-probe');
             if (!probe) continue;
             const batch = response.headers.get('x-dsh-update');
@@ -2261,12 +2297,7 @@ window.__ModuleLoader__.load({
             const ids = response.headers.get('x-dsh-parked');
             const parked = ids ? new Set(JSON.parse(decodeURIComponent(ids))) : undefined;
             const ready = clean(parked);
-            if (batch && notified !== batch) {
-              ctx.contextMenus.notify(ready ? '插件已更新。DSH 即将重启；如出现退出提示，请在 30 秒内确认。'
-                : '插件已更新。请先处理待发内容，DSH 将在空闲时重启。');
-              notified = batch;
-            }
-            await post({ 'x-dsh-probe': probe, 'x-dsh-draft': ready && clean(parked) && batch ? 'clear' : 'busy' });
+            await post({ 'x-dsh-probe': probe, 'x-dsh-draft': ready && batch ? 'clear' : 'busy' });
           } catch { break; }
         }
         if (!stop.signal.aborted) timer = view.setTimeout(listen, 2500);

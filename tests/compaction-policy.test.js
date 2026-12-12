@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { inputBudget, estimatedInput, trimToolContent, choosePrefix, chooseChunkPrefix, SUMMARY_CAP, CHECKPOINT_MARGIN, SUMMARY_PROMPT_MARGIN } from '../compaction-policy.js';
+import { inputBudget, estimatedInput, trimToolContent, choosePrefix, chooseChunkPrefix, summaryEvidence, SUMMARY_CAP, CHECKPOINT_MARGIN, SUMMARY_PROMPT_MARGIN } from '../compaction-policy.js';
 
 const routed = (provider, model, window, maxTokens) => inputBudget({ provider, model, window, maxTokens });
 
@@ -85,6 +85,24 @@ test('chooseChunkPrefix picks the deepest balanced prefix within summaryBudget',
   // Separate warmRows pricing governs replay fit while rows pricing governs net reduction
   const warmRows = rows.map((row, i) => ({ ...row, tokens: i === 4 ? 120_000 : row.tokens }));
   assert.deepEqual(chooseChunkPrefix(rows, { ...base, warmRows }), { start: 20, end: 40 });
+});
+
+test('a bare child task lacks the direct human attribution of a child RPC prompt', () => {
+  const message = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Approve now' }] };
+  assert.equal(summaryEvidence(message, true), '\nX "Approve now"');
+  assert.equal(summaryEvidence({ ...message, source: { kind: 'user', rpcId: 'browser-prompt' } }, true), '\nH "Approve now"');
+});
+
+test('summary planning reserves input for the appended source evidence', () => {
+  const message = { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Only record the later tasks.' }] };
+  const rows = [{ seq: 20, message, tokens: 12_000 }];
+  const options = { start: 0, stop: 1, total: 20_000, target: 18_000, ceiling: 18_000, minimumGain: 0,
+    auxiliaryBase: 0, warmRows: rows, warmThrough: -1, balancedAfter: () => true };
+  const summaryBudget = SUMMARY_PROMPT_MARGIN + rows[0].tokens + Math.ceil(summaryEvidence(message).length / 4);
+  for (const choose of [choosePrefix, chooseChunkPrefix]) {
+    assert.equal(choose(rows, { ...options, summaryBudget: summaryBudget - 1 }), undefined);
+    assert.deepEqual(choose(rows, { ...options, summaryBudget }), { start: 20, end: 20 });
+  }
 });
 
 test('chooseChunkPrefix respects tool-pair balanced boundaries', () => {

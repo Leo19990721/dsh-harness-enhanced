@@ -31,11 +31,11 @@ $requiredCommunity = @('dsh-toolbox-ui')
 $bundles = @(
     @{
         Repo = 'dsh-harness-enhanced'
-        Version = '0.1.21'
-        Asset = 'local-dsh-harness-enhanced-0.1.21.tgz'
+        Version = '0.1.22'
+        Asset = 'local-dsh-harness-enhanced-0.1.22.tgz'
         Name = '@local/dsh-harness-enhanced'
-        ExpectedSize = 138712
-        ExpectedHash = '36358d67deccfff9fa0289143e43ae22aaca17751ff147efe3e29ad79e1f2818'
+        ExpectedSize = 143043
+        ExpectedHash = 'db0d20e017d53c1a8a60b52bb02e4efdff5e8eb1579232a58dfa7716e47b47bd'
     }
     @{ Repo = 'dsh-toolbox-enhanced'; Version = '0.1.9'; Asset = 'dsh-toolbox-enhanced-0.1.9.tgz'; Name = '@local/dsh-toolbox-enhanced' }
     @{
@@ -48,8 +48,8 @@ $bundles = @(
     }
     @{
         Repo = 'dsh-plugin-subscriptions-enhanced'
-        Version = '0.4.39'
-        Asset = 'dsh-subscriptions-enhanced-0.4.39.tgz'
+        Version = '0.4.40'
+        Asset = 'dsh-subscriptions-enhanced-0.4.40.tgz'
         Name = 'dsh-subscriptions-enhanced'
     }
 )

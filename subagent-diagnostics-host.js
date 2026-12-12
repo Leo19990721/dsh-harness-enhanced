@@ -21,6 +21,7 @@ export const HARD_FAILURE_CODES = new Set([
 ]);
 
 const FAILING_DISPLAY_CODES = new Set([
+  'AGY_QUOTA_EXHAUSTED',
   'AUTH',
   'QUOTA_EXCEEDED',
 ]);

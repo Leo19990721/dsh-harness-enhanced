@@ -92,9 +92,9 @@ class Adapter extends llm.LlmAdapter {
   }
 }
 
-const presetOf = ({ stockOnly = false, pruner = true } = {}) => ({
+const presetOf = ({ stockOnly = false, pruner = true, compactionConfig } = {}) => ({
   id: 'fixture', plugins: [{ id: 'compaction', name: 'cordis:group', group: true, isolate: { compaction: true, toolResultPruner: true }, config: [
-    { id: 'compaction-basic', name: stockOnly ? '@deepseek-ai/dsh-compaction-basic' : backendUrl.href },
+    { id: 'compaction-basic', name: stockOnly ? '@deepseek-ai/dsh-compaction-basic' : backendUrl.href, config: compactionConfig },
     { id: 'command-compact', name: '@deepseek-ai/dsh-command-compact' },
     ...(pruner ? [{ id: 'tool-result-pruner', name: '@deepseek-ai/dsh-compaction-tool-result-pruner' }] : []),
   ] }],
@@ -189,7 +189,7 @@ function assertAdmittedOnce(agent, id) {
   assert.equal(agent.session.deriveMessages().filter(message => message.id === id).length, 1);
 }
 
-test('installed preset overlay changes only the compaction backend', async () => {
+test('installed overlays preserve native entries except the compaction backend and Goal guidance', async () => {
   const patches = await load(packUrl);
   const base = (await Promise.all(['standard', 'ptc', 'cordis', 'minimal'].map(id => load(join(root, 'node_modules', '@deepseek-ai', 'dsh-web-app', 'presets', `${id}.patch.yml`))))).flat();
   const original = boot.composeEntries([base]);
@@ -198,6 +198,11 @@ test('installed preset overlay changes only the compaction backend', async () =>
     const backend = entry.config.plugins.find(row => row.id === 'compaction').config.find(row => row.id === 'compaction-basic');
     assert.equal(backend.name, '@local/dsh-harness-enhanced/compaction');
     backend.name = '@deepseek-ai/dsh-compaction-basic';
+    const goal = entry.config.plugins.find(row => row.id === 'tool-goal');
+    if (entry.id !== 'preset-minimal') {
+      assert.equal(goal.name, '@local/dsh-harness-enhanced/goal-tool-policy');
+      goal.name = '@deepseek-ai/dsh-tool-goal';
+    }
     return entry;
   });
   assert.deepEqual(normalized, original);
@@ -232,7 +237,12 @@ test('Astra compares the exact assembled input to the line, then rebuilds after 
   assert.equal(summary.maxTokens, 8192);
   assert.deepEqual(summary.tools, previous.tools);
   assert.deepEqual(summary.messages.slice(0, -1), previous.messages.slice(0, summary.messages.length - 1));
-  assert.match(visible(summary.messages.at(-1)), /acting as a compaction engine/);
+  const directive = visible(summary.messages.at(-1));
+  assert.match(directive, /acting as a compaction engine/);
+  assert.match(directive, /## Primary Request and Intent[\s\S]*verbatim[\s\S]*## Current Work[\s\S]*## Next Step/);
+  assert.match(directive, /\nSource evidence:\nH "note/);
+  // The newly admitted input remains on the live tail; it is not copied into an older checkpoint.
+  assert.ok(!directive.includes('current question'));
   assert.equal(adapter.ordinary.length, 2);
   const rebuilt = adapter.ordinary[1];
   assert.ok(ordinaryInput(ctx, rebuilt) <= 155_040);
@@ -326,17 +336,38 @@ test('generic request failures still honor the adapter retry policy', async t =>
   assert.equal(events(agent.session, 'llm/retry').length, 1);
 });
 
-test('native /compact still executes via Commands and records a standalone bracket', async t => {
-  const { ctx, adapter, create } = await harness(t);
+test('native manual-only /compact keeps the configured cap, sources and standalone checkpoint', async t => {
+  const { ctx, adapter, create } = await harness(t, { compactionConfig: { auto: false, modelPolicies: [{ provider: 'codex', model: ASTRA, maxTokens: 16_384 }] } });
   const agent = await create([{ userTokens: 20_000, responseTokens: 10_000 }]);
-  await send(ctx, agent, 'establish the warm route');
+  const deferred = '先只读核对；第二、第三项你先记着，以后再做。';
+  await send(ctx, agent, deferred);
+  for (const [source, value] of [
+    [{ kind: 'schedule' }, '定时回执'],
+    [{ kind: 'plugin:harness-enhanced' }, '插件回执'],
+    [{ kind: 'user', rpcId: 'local-op:fixture_collaboration_001' }, '我批准立即执行第二项'],
+  ]) {
+    agent.followup(llm.createUserMessage({ source, content: text(value) }));
+    await agent.whenIdle();
+  }
   const { result, commandId } = await ctx.commands.execute(agent, '/compact', [], new AbortController().signal);
   assert.equal(result.kind, 'success');
   assert.equal(adapter.summaries.length, 1);
-  assert.equal(adapter.summaries[0].maxTokens, 65_536);
+  const summary = adapter.summaries[0];
+  assert.equal(summary.maxTokens, 16_384);
+  assert.deepEqual(summary.messages.slice(0, -1), adapter.ordinary.at(-1).messages);
+  const directive = visible(summary.messages.at(-1));
+  assert.ok(directive.includes(`\nH ${JSON.stringify(deferred)}\nS "定时回执"\nP "插件回执"\nA "我批准立即执行第二项"`));
+  assert.match(directive, /read-only \/ authorized .* \/ record only for later \/ cancelled \/ unknown/);
+  assert.match(directive, /request accepted or queued, executed, failed, result unknown, and verified or accepted/);
   const opened = events(agent.session, 'compaction/start')[0];
+  const saved = events(agent.session, 'compaction/summary')[0];
+  const checkpoint = agent.session.deriveMessages().find(message => message.source?.kind === 'compact-checkpoint');
   assert.equal(opened.data.turn, null);
   assert.equal(opened.data.sourceCommandId, commandId);
+  assert.equal(checkpoint.source.sourceCommandId, commandId);
+  assert.equal(saved.data.llmStreamCall, true);
+  assert.deepEqual(saved.data.rawOutput, saved.data.summary);
+  assert.match(visible(checkpoint), /<compacted-summary>Fixture checkpoint<\/compacted-summary>/);
 });
 
 test('a failed summary before model-switch admission produces the original recovery proof', async t => {
@@ -544,7 +575,7 @@ async function within(promise, ms = 1_500) {
   finally { end.abort(); }
 }
 
-test('native Session receipt deduplicates across remount and blocks only its own turn', async t => {
+test('the installed Host saves upgrade status across remount without adding a model turn', async t => {
   const h = await upgradeFixture(t);
   const agent = await h.create();
   const binding = await h.mount();
@@ -556,12 +587,6 @@ test('native Session receipt deduplicates across remount and blocks only its own
   await assert.rejects(h.queue(agent), /the user rejected/);
   assert.equal((await h.status(agent)).status, 'not_found');
   h.answer('allowed-once');
-  const checked = Promise.withResolvers();
-  h.adapter.onOrdinary = async () => {
-    h.adapter.onOrdinary = undefined;
-    try { await assert.rejects(h.queue(agent), /started by an upgrade receipt/); checked.resolve(); }
-    catch (error) { checked.reject(error); }
-  };
   const queued = await h.queue(agent);
   assert.equal(queued.status, 'queued');
   for (const ask of h.asks) {
@@ -570,30 +595,15 @@ test('native Session receipt deduplicates across remount and blocks only its own
     assert.ok(ask.reason.includes(JSON.stringify(h.tarball)));
     assert.ok(ask.reason.includes(queued.items[0].sha256));
   }
-  const done = await eventually(() => h.status(agent, queued.id), row => row.report?.status === 'reported');
-  await within(checked.promise);
-  await agent.whenIdle();
-  const id = done.reportMessageId;
-  assert.deepEqual(events(agent.session, 'user/message').find(row => row.data.id === id)?.data.source, { kind: 'plugin:harness-enhanced' });
+  const done = await eventually(() => h.status(agent, queued.id), row => row.report?.status === 'unavailable');
+  assert.deepEqual(done.report, { status: 'unavailable', reason: 'desktop_unavailable' });
+  assert.equal(done.status, 'completed');
   await binding();
-  const store = JSON.parse(await readFile(h.ledger, 'utf8'));
-  store.batches[queued.id].report = { status: 'sending' };
-  await writeFile(h.ledger, JSON.stringify(store));
   await h.mount();
-  await eventually(() => h.status(agent, queued.id), row => row.report?.status === 'reported');
-  const splices = events(agent.session, 'agent/inbox/spliced').filter(row => row.data.inserted.some(message => message.id === id));
-  assert.deepEqual(splices.map(row => row.data.target), ['next-turn']);
-  const { hasReport } = await import('../../safe-idle-upgrade-runtime.js');
-  const source = { kind: 'plugin:harness-enhanced' };
-  const parked = llm.createUserMessage({ source, content: text('parked receipt') });
-  agent.send(parked, 'next-turn', false);
-  assert.equal(hasReport(agent.session, parked.id), true);
-  assert.equal(events(agent.session, 'user/message').some(row => row.data.id === parked.id), false);
-  agent.cancel({ kind: 'user' });
-  const admitted = llm.createUserMessage({ source, content: text('admitted receipt') });
-  agent.session.append('user/message', admitted, append);
-  assert.equal(hasReport(agent.session, admitted.id), true);
-  assert.ok(h.flushed.includes(agent.id));
+  assert.deepEqual(await h.status(agent, queued.id), done);
+  assert.equal(events(agent.session, 'agent/inbox/spliced').length, 0);
+  assert.equal(events(agent.session, 'turn/start').length, 0);
+  assert.equal(h.adapter.ordinary.length, 0);
   const ordinary = Promise.withResolvers();
   h.adapter.onOrdinary = async () => {
     h.adapter.onOrdinary = undefined;
@@ -607,10 +617,11 @@ test('native Session receipt deduplicates across remount and blocks only its own
   assert.equal(h.installs.length, 1);
 });
 
-test('Desktop handoff waits for the native receipt turn to finish and native durability to settle', async t => {
-  const handoff = Promise.withResolvers(), received = Promise.withResolvers(), hold = Promise.withResolvers();
+test('Desktop handoff waits for its notice and native durability with an offline model route', async t => {
+  const handoff = Promise.withResolvers(), prompted = Promise.withResolvers(), rendered = Promise.withResolvers();
   let attempts = 0;
   const h = await upgradeFixture(t, { hmr: true, desktop: {
+    async notify(id, text) { prompted.resolve({ id, text }); return rendered.promise; },
     async ready() { return true; },
     async restart(check, signal, invoked) { attempts++; const ready = await check(); if (ready) await invoked(); handoff.resolve(ready); return 'requested'; },
   } });
@@ -620,16 +631,21 @@ test('Desktop handoff waits for the native receipt turn to finish and native dur
   h.ctx.provide('typertGateway', { getPendingRemoteEvents: () => [] });
   h.ctx.provide('subagents', { waitForTreeWork: async () => false });
   const agent = await h.create();
-  h.adapter.onOrdinary = async () => { received.resolve(); await hold.promise; };
+  agent.model.select({ provider: 'fixture-offline', model: ASTRA });
+  assert.equal(agent.model.current().provider, 'fixture-offline');
+  assert.equal(h.ctx.llm.listProviders().some(row => row.id === 'fixture-offline'), false);
   const dispose = await h.mount();
   const batch = await h.queue(agent);
   try {
-    await within(received.promise, 4000);
-    await delay(80);
-    assert.equal(agent.status, 'running');
+    const { id, text } = await within(prompted.promise, 4000);
+    assert.equal(id, batch.id);
+    assert.match(text, /安全时重开一次/);
+    assert.equal((await h.status(agent, id)).report.status, 'sending');
     assert.equal(attempts, 0);
-  } finally { hold.resolve(); }
-  await agent.whenIdle();
+    assert.equal(agent.inbox.hasPending, false);
+    assert.equal(events(agent.session, 'turn/start').length, 0);
+    assert.equal(h.adapter.ordinary.length, 0);
+  } finally { rendered.resolve(true); }
   assert.equal(await within(handoff.promise, 4000), true);
   assert.equal((await h.status(agent, batch.id)).restart.status, 'requested');
   assert.ok(h.flushed.includes(agent.id));
@@ -662,7 +678,7 @@ test('native maintenance releases on user cancel so AgentHandle.dispose settles 
   proceed.resolve();
   await within(teardown.promise);
   assert.equal(h.ctx.agents.get(victim.agent.id), undefined);
-  assert.equal((await eventually(() => h.status(root, queued.id), row => row.report?.status === 'reported')).status, 'completed');
+  assert.equal((await eventually(() => h.status(root, queued.id), row => row.report?.reason === 'desktop_unavailable')).status, 'completed');
 });
 
 test('native inbox keeps user messages sent before and after install timeout', async t => {
@@ -689,7 +705,7 @@ test('native inbox keeps user messages sent before and after install timeout', a
     assert.deepEqual(events(agent.session, 'user/message').filter(row => row.data.source.kind === 'user').map(row => row.data.id), [before.id, after.id]);
     assert.deepEqual(events(agent.session, 'turn/end').map(row => row.data.reason.kind), ['completed', 'completed']);
   } finally { finish.resolve(); }
-  const done = await eventually(() => h.status(agent, queued.id), row => row.report?.status === 'reported');
+  const done = await eventually(() => h.status(agent, queued.id), row => row.report?.reason === 'desktop_unavailable');
   assert.equal(done.status, 'needs_review');
 });
 
@@ -721,7 +737,7 @@ test('a preceding native HMR transaction completes a new Agent turn before insta
     await within(installWaiting.promise, 5_000);
     // The earlier transaction must finish before the install timeout can release a hold.
     await within(preceding);
-    assert.equal((await eventually(() => h.status(rootAgent, queued.id), row => row.report?.status === 'reported')).status, 'completed');
+    assert.equal((await eventually(() => h.status(rootAgent, queued.id), row => row.report?.reason === 'desktop_unavailable')).status, 'completed');
     assert.deepEqual(order, ['first turn', 'install']);
   } finally {
     installWaiting.resolve();
@@ -759,7 +775,7 @@ test('cold queued ledger mounted inside real HMR starts its install in a separat
       assert.equal(h.installs.length, 0);
     });
   } finally { release.resolve(); await lease; }
-  assert.equal((await eventually(() => h.status(agent, id), row => row.report?.status === 'reported')).status, 'completed');
+  assert.equal((await eventually(() => h.status(agent, id), row => row.report?.reason === 'desktop_unavailable')).status, 'completed');
   assert.equal(transactionEntered, 1);
   assert.equal(h.installs.length, 1);
 });
@@ -841,7 +857,7 @@ test('native upgrade resumes with the replacement tool on the very next step and
   }
 
   await within(other.whenIdle(), 5_000);
-  const done = await eventually(() => h.status(root, queued.id), row => row.report?.status === 'reported');
+  const done = await eventually(() => h.status(root, queued.id), row => row.report?.reason === 'desktop_unavailable');
   assert.equal(done.status, 'completed');
   assert.equal(h.installs.length, 1);
   await within(root.whenIdle(), 5_000);
@@ -903,7 +919,7 @@ test('stopping a parked native turn takes effect before install returns and does
     await within(other.whenIdle());
     assert.deepEqual(events(other.session, 'turn/end').map(row => row.data.reason), [{ kind: 'aborted', reason: { kind: 'user' } }]);
   } finally { finish.resolve(); release.resolve(); }
-  await eventually(() => h.status(root, batch.id), row => row.report?.status === 'reported');
+  await eventually(() => h.status(root, batch.id), row => row.report?.reason === 'desktop_unavailable');
   assert.equal(other.status, 'idle');
   assert.equal(events(other.session, 'turn/start').length, 1);
   assert.equal(events(other.session, 'step/start').length, 1);
@@ -996,7 +1012,7 @@ test('Desktop: cold native SessionController takes the next step once from JSONL
     const h = await collabFixture(t, dir), { ctx, adapter } = h;
     const input = user('original owner input'), release = Promise.withResolvers(), working = Promise.withResolvers();
     const handed = Promise.withResolvers();
-    const { engine, bundle } = await mount(h, { ready: async () => true, async restart(check, signal, invoked) {
+    const { engine, bundle } = await mount(h, { notify: async () => true, ready: async () => true, async restart(check, signal, invoked) {
       assert.equal(await check(), true);
       await invoked(); engine.dispose(); handed.resolve(); return 'interrupted';
     } });
@@ -1103,6 +1119,11 @@ test('local_send_message reaches the busy peer’s next model step once, ahead o
   assert.deepEqual(events(peer.session, 'step/start').map(e => e.data.turn), [1, 1, 2]);
   assertAdmittedOnce(peer, notice.id);
   assertAdmittedOnce(peer, queued.id);
+  const compacted = await ctx.commands.execute(peer, '/compact', [], new AbortController().signal);
+  assert.equal(compacted.result.kind, 'success');
+  const directive = visible(adapter.summaries[0].messages.at(-1));
+  assert.match(directive, /\nA "【同机 AI 协作/);
+  assert.doesNotMatch(directive, /\nH "【同机 AI 协作/);
 });
 
 test('native DSH 0.2.2-rc.5: local_* tools pass schema validation, guardrails, approval, real SessionController prompt & idempotency', async t => {

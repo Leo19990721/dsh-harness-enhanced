@@ -1,13 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { observeUntil, REPORT_SOURCE } from './safe-idle-upgrade-runtime.js';
+import { isDirectOwnerInput, isForeignSource, isLocalCollaboration } from './turn-source.js';
 
 const SOURCE = 'plugin:harness-restart';
 const reasonFor = row => `harness-restart:${row.messageId}`;
 const empty = agent => !agent.inbox.nextTurn.length && !agent.inbox.nextStep.length;
-const owner = source => source.kind === 'user' && typeof source.rpcId === 'string' && source.rpcId.length > 0
-  && (!source.principal || source.principal.kind === 'owner');
-const collaboration = source => source.rpcId.startsWith('local-op:');
 
 // Only an admitted prompt in this session's own open turn can authorize a
 // continuation. A scheduled delivery must also match the scheduler's receipt.
@@ -25,12 +23,11 @@ function origin(session, seq) {
     }
     if (event.type !== 'user/message' || event.surfaceOp !== 'append') continue;
     const { source, id } = event.data;
-    if (source.principal && source.principal.kind !== 'owner') return;
+    if (isForeignSource(source)) return;
     if (source.kind === 'user') {
-      if (!owner(source)) return;
-      // Local tool calls retain the native request ID for deduplication, but
-      // an AI sender alone cannot authorize a durable restart continuation.
-      if (!collaboration(source)) human = true;
+      if (isDirectOwnerInput(source)) human = true;
+      // Same-turn collaboration is accepted, but grants no continuation authority.
+      else if (!isLocalCollaboration(source)) return;
     } else if (source.kind === 'schedule') {
       if (scheduled) return;
       scheduled = id;

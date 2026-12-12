@@ -279,6 +279,9 @@ test('H2: non-LLM errors never penalize Provider, retries deduplicate consecutiv
   recordProviderFailure(ctx, 'p-quota', { code: 'QUOTA_EXCEEDED', status: 429, message: 'quota' }, now);
   recordProviderFailure(ctx, 'p-rate', { code: 'RATE_LIMIT', status: 429, message: 'rate limit' }, now);
   recordProviderFailure(ctx, 'p-agy', { code: 'AGY_LOGIN_REQUIRED', status: 401, message: 'sign in' }, now);
+  recordProviderFailure(ctx, 'p-agy-window', { code: 'AGY_QUOTA_EXHAUSTED', message: 'quota window exhausted' }, now);
+  assert.equal(classifyProviderHealth(1, getProviderHealthRecord(ctx, 'p-agy-window'), { now }), 'failing');
+  assert.equal(isProviderHardFailing(ctx, 'p-agy-window', { now }), false, 'other AGY quota groups may still be available');
 
   assert.equal(isProviderHardFailing(ctx, 'p-auth', { now }), false);
   assert.equal(isProviderHardFailing(ctx, 'p-quota', { now }), false);

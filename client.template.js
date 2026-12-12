@@ -6,6 +6,7 @@ window.__ModuleLoader__.load({
     /* __DIRECTORY_LINK_CLIENT__ */
     /* __SUBAGENT_UI_CLIENT__ */
     /* __COPY_TOOLTIP_CLIENT__ */
+    /* __DRAFT_ATTACHMENT_CLIENT__ */
 
     const overflow = 'button[type="button"][data-row-key^="overflow:"][aria-expanded]';
     const listArea = '[data-sidebar-list-area]';
@@ -139,6 +140,9 @@ window.__ModuleLoader__.load({
         });
         ctx.inject(['slots', 'locale', 'layout', 'sessions', 'conversation', 'connection'], scope => {
           registerFailedMessage(scope, require('react'));
+        });
+        ctx.inject(['sessions', 'uiSession', 'conversation'], scope => {
+          attachDraftAttachmentRetention(scope);
         });
         ctx.inject(['slots', 'sessions', 'uiWorkspace', 'sidebarRight', 'locale'], scope => {
           let primitives;

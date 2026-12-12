@@ -56,6 +56,7 @@ class Adapter extends llm.LlmAdapter {
   overflows = 0;
   failures = 0;
   failSummary = false;
+  toolSteps = 0;
   usage;
   toolUpdate;
   outputCap = 128_000;
@@ -68,7 +69,8 @@ class Adapter extends llm.LlmAdapter {
   async *stream(request) {
     const auxiliary = request.purpose === 'compaction';
     (auxiliary ? this.summaries : this.ordinary).push(request);
-    if (!auxiliary) await this.onOrdinary?.(request);
+    if (auxiliary) await this.onSummary?.(request);
+    else await this.onOrdinary?.(request);
     if (auxiliary && this.failSummary) throw new llm.LlmError('summary failed in fixture', 'SERVER');
     if (!auxiliary && this.overflows > 0) {
       this.overflows--;
@@ -78,11 +80,14 @@ class Adapter extends llm.LlmAdapter {
       this.failures--;
       throw new llm.LlmError('synthetic upstream failure', 'SERVER');
     }
-    const block = { type: 'text', text: auxiliary ? 'Fixture checkpoint' : 'OK' };
-    yield { type: 'block-start', index: 0, blockType: 'text' };
+    const call = !auxiliary && this.ordinary.length <= this.toolSteps;
+    const block = call
+      ? { type: 'tool-call', id: llm.ToolCallId(`step-${this.ordinary.length}`), name: 'read_fixture', arguments: '{}' }
+      : { type: 'text', text: auxiliary ? 'Fixture checkpoint' : 'OK' };
+    yield { type: 'block-start', index: 0, blockType: block.type };
     yield { type: 'block-end', index: 0, block };
     if (!auxiliary && this.usage) yield { type: 'usage', usage: this.usage };
-    yield { type: 'finish', reason: { kind: 'stop' } };
+    yield { type: 'finish', reason: { kind: call ? 'tool-calls' : 'stop' } };
   }
 }
 
@@ -1285,6 +1290,96 @@ test('Scenario D: codex (272K) ~700K history rolls through bounded multi-pass ch
   assert.ok(ordinaryInput(ctx, adapter.ordinary[0]) < LINE);
   const checkpoints = agent.session.deriveMessages().filter(message => message.source?.kind === 'compact-checkpoint');
   assert.equal(checkpoints.length, 1, 'all chunks must roll into one consolidated checkpoint');
+  assertAdmittedOnce(agent, id);
+});
+
+test('same turn resumes only a disconnected fourth summary after a rejected switch, without resending the new question', async t => {
+  const { ctx, codexAdapter, agyAdapter, createOn } = await crossProviderCompactionHarness(t);
+  const turns = [...Array.from({ length: 3 }, () => ({ userTokens: 240_000 })), { userTokens: 130_000 }, { userTokens: 139_000 }];
+  const agent = await createOn('antigravity', 'gemini-4-neon', turns);
+  await send(ctx, agent, 'before handoff');
+  agyAdapter.summaryError = new llm.LlmError('source unavailable', 'AGY_CONNECTION_FAILED');
+  codexAdapter.onSummary = () => {
+    if (codexAdapter.summaries.length === 4) throw new llm.LlmError('network interruption', 'TRANSPORT');
+  };
+  agent.model.select({ provider: 'codex', model: ASTRA });
+  const id = await send(ctx, agent, 'continue in this turn');
+  assert.equal(codeOf(agent.session), undefined);
+  assert.equal(agyAdapter.summaries.length, 1);
+  assert.equal(codexAdapter.summaries.length, 5);
+  assert.deepEqual(codexAdapter.summaries[3].messages, codexAdapter.summaries[4].messages);
+  assert.equal(events(agent.session, 'compaction/summary').length, 4);
+  assert.equal(codexAdapter.ordinary.length, 1);
+  assert.ok(ordinaryInput(ctx, codexAdapter.ordinary[0]) < LINE);
+  assertAdmittedOnce(agent, id);
+});
+
+test('persistent summary failures stop before oversized dispatch and report only the stable failure code', async t => {
+  const { ctx, adapter, create } = await harness(t);
+  for (const [code, attempts, committed] of [['TRANSPORT', 3, 1], ['ACCOUNT_QUOTA_EXCEEDED', 1, 0]]) {
+    const agent = await create([{ userTokens: 240_000 }, { userTokens: 130_000 }, { userTokens: 139_000 }]);
+    const before = adapter.summaries.length;
+    adapter.onSummary = () => {
+      if (adapter.summaries.length - before > committed) throw new llm.LlmError('private pool name', code);
+    };
+    const id = await send(ctx, agent, 'keep my input');
+    assert.equal(codeOf(agent.session), code);
+    const failure = events(agent.session, 'turn/end').at(-1).data.reason.error;
+    assert.match(failure.message, /摘要/);
+    assert.doesNotMatch(failure.message, /private pool name|缩短本次输入/);
+    assert.equal(adapter.summaries.length - before, attempts);
+    assert.equal(events(agent.session, 'compaction/summary').length, committed);
+    assert.equal(adapter.ordinary.length, 0);
+    assert.equal(events(agent.session, 'llm/retry').length, 0);
+    assertAdmittedOnce(agent, id);
+  }
+});
+
+test('long active turn compacts completed tools between live instructions, preserving the latest result and all user inputs', async t => {
+  const { ctx, adapter, create } = await harness(t);
+  const agent = await create();
+  let reads = 0;
+  const steering = user('keep my correction');
+  ctx.tools.register(tools.defineTool({
+    name: 'read_fixture', description: 'read fixture', parameters: {},
+    output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
+    async execute() {
+      reads++;
+      if (reads === 3) agent.steer(steering);
+      return `read ${reads}: ${chars(1_900)}`;
+    },
+  }));
+  adapter.toolSteps = 16;
+  // Actual cached input can be much larger than the fixed per-message heuristic.
+  adapter.onOrdinary = request => {
+    adapter.usage = { inputTokens: ordinaryInput(ctx, request), cacheReadTokens: adapter.ordinary.length === 16 ? 231_000 : 0, outputTokens: 50 };
+  };
+  const id = await send(ctx, agent, 'start a long task');
+  assert.equal(reads, 16);
+  assert.equal(codeOf(agent.session), undefined);
+  assert.equal(adapter.ordinary.length, 17);
+  assert.ok(adapter.summaries.length > 0);
+  const final = adapter.ordinary.at(-1);
+  assert.ok(final.messages.some(m => m.role === 'tool' && visible(m).startsWith('read 16:')));
+  assert.ok(final.messages.some(m => m.source?.kind === 'compact-checkpoint'));
+  for (const summary of adapter.summaries) {
+    assert.equal(summary.messages.find(m => m.role !== 'system').role, 'user');
+    assert.ok(summary.messages.every(m => m.id !== id && m.id !== steering.id));
+    assert.equal(summary.messages.filter(m => m.role === 'tool').length,
+      summary.messages.flatMap(m => m.content).filter(b => b.type === 'tool-call').length);
+  }
+  assertAdmittedOnce(agent, id);
+  assertAdmittedOnce(agent, steering.id);
+});
+
+test('long history crosses eight successful chunks without losing the same turn', async t => {
+  const { ctx, adapter, create } = await harness(t);
+  const agent = await create(Array.from({ length: 11 }, () => ({ userTokens: 225_000 })));
+  const id = await send(ctx, agent, 'resume the large session');
+  assert.equal(codeOf(agent.session), undefined);
+  assert.equal(adapter.summaries.length, 10);
+  assert.equal(adapter.ordinary.length, 1);
+  assert.ok(ordinaryInput(ctx, adapter.ordinary[0]) < LINE);
   assertAdmittedOnce(agent, id);
 });
 

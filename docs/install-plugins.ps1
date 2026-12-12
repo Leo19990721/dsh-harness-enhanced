@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 <#
 .SYNOPSIS
 Stages the office (default) or full set of Windows Desktop bundles.
@@ -31,11 +31,11 @@ $requiredCommunity = @('dsh-toolbox-ui')
 $bundles = @(
     @{
         Repo = 'dsh-harness-enhanced'
-        Version = '0.1.16'
-        Asset = 'local-dsh-harness-enhanced-0.1.16.tgz'
+        Version = '0.1.17'
+        Asset = 'local-dsh-harness-enhanced-0.1.17.tgz'
         Name = '@local/dsh-harness-enhanced'
-        ExpectedSize = 115709
-        ExpectedHash = '6ab1008318ef2d29b6edc5cfefc21425f4c4ef49ae321ed2a88296345303a7b2'
+        ExpectedSize = 118859
+        ExpectedHash = 'bb1d841fa2bf8db461ef9e91f070dfc7da28eb4654440b8ec980635cf87e2dec'
     }
     @{ Repo = 'dsh-toolbox-enhanced'; Version = '0.1.8'; Asset = 'dsh-toolbox-enhanced-0.1.8.tgz'; Name = '@local/dsh-toolbox-enhanced' }
     @{
@@ -48,8 +48,8 @@ $bundles = @(
     }
     @{
         Repo = 'dsh-plugin-subscriptions-enhanced'
-        Version = '0.4.36'
-        Asset = 'dsh-subscriptions-enhanced-0.4.36.tgz'
+        Version = '0.4.37'
+        Asset = 'dsh-subscriptions-enhanced-0.4.37.tgz'
         Name = 'dsh-subscriptions-enhanced'
     }
 )

@@ -4,7 +4,7 @@
 
 | 用途 | 参数 | 安装内容 |
 | --- | --- | --- |
-| **办公/领导推荐** | `-Profile office`（默认） | `dsh-toolbox-ui`、`dshmarket`；Harness Enhanced `0.1.16`、Toolbox Enhanced `0.1.8`、Windows MCP 增强版 `0.2.22`、Subscriptions Enhanced `0.4.36`。不安装手机远程。 |
+| **办公/领导推荐** | `-Profile office`（默认） | `dsh-toolbox-ui`、`dshmarket`；Harness Enhanced `0.1.17`、Toolbox Enhanced `0.1.8`、Windows MCP 增强版 `0.2.22`、Subscriptions Enhanced `0.4.37`。不安装手机远程。 |
 | **个人全量** | `-Profile full` | 办公 6 件套，再加 `ds-harness-remote` 和 Remote Enhanced `0.1.16`。 |
 
 **先打开 Desktop 一次，等主界面加载完，再从右下角托盘彻底退出。** 可先查看[安装脚本](docs/install-plugins.ps1)和[共用脚本](docs/desktop-deploy-common.ps1)。不克隆仓库，直接在 Windows 自带的 **Windows PowerShell 5.1** 粘贴运行：
@@ -20,7 +20,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 `-ExecutionPolicy Bypass` 只作用于这次子进程，便于运行刚下载的脚本，不改系统策略。去掉 `-Install` 只下载并校验 `.tgz`；包存放在 `%USERPROFILE%\.dsh\plugin-packages`，安装后请保留。浏览器配置、桌控初始化和验收见[办公部署手册](docs/office-setup.md)；已有办公环境请用[增量更新指南](docs/office-update.md)，避免降级。
 
-只装本仓库的 Harness Enhanced 时，从 [v0.1.16 Release](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/v0.1.16) 下载 `local-dsh-harness-enhanced-0.1.16.tgz`（不要选 Source code），在「插件 → 添加插件」粘贴该 `.tgz` 的绝对路径。适配基准为 DSH `0.2.2-rc.5`。
+只装本仓库的 Harness Enhanced 时，从 [v0.1.17 Release](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/v0.1.17) 下载 `local-dsh-harness-enhanced-0.1.17.tgz`（不要选 Source code），在「插件 → 添加插件」粘贴该 `.tgz` 的绝对路径。适配基准为 DSH `0.2.2-rc.5`。
 
 ## 代码块复制提示
 
@@ -50,13 +50,21 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 重新打开会话后，仍可从已有记录找回。当前只支持由打开页面的本机 Host 保存、且有完整压缩记录可核对的失败；会话 ID 相同的远端记录不会匹配。主动取消、已进入对话、含附件、同时认领多条输入或无法核实的情况保持原样。复制的是 DSH 收入队列的原文。插件只向拥有本机 Host 所有者权限的客户端返回匹配文字，不另存消息、不改历史、不自动发送。
 
+## 切换会话保留待发截图
+
+在会话里粘贴截图或添加文件后，可以切去其他会话再回来，附件仍在原输入框，上传也能继续。发出或移除最后一份附件后会释放占用。待发附件只保留在当前页面内存中，刷新页面或重启 Desktop 前请先发送或另存。
+
 ## 上下文压缩
 
 内置的标准、PTC、Cordis、极简预设启用新策略。它不调大模型窗口，也不从每次聊天请求里扣 65,536 token 给摘要。以 Codex 的 Astra 272,000 为例，可用输入预算是 258,400，预计输入达到 244,800 才考虑自动压缩。低于这条线时，不改写历史。支持独立输入限制的 Google Gemini 路由直接使用其输入窗口；共享窗口的 DeepSeek 和中转路由照常给实际输出上限留空间。
 
 到线后先试算一批旧工具结果能省多少。只有裁剪后不超过可用输入的 75%，才提交这些修改：保留头尾和可识别的文件路径，完整结果仍在原日志里。裁剪不够就一条也不改，优先用同会话、同路由的原历史前缀做摘要，尽量保留缓存，目标是让剩余输入回到预算的 60%。压缩只在记录确实缩短后重建普通请求，不重复提交新消息。服务端真报上下文溢出时，另外允许一轮缩减重试；没有可压内容会提示如何减负。
 
-`/compact` 仍走原生命令和原有设置；`read`、终端和结果溢写仍用 DSH 的现有上限。Google 订阅的 Antigravity CLI 自管历史，常规对话和切入 Antigravity 时仍不触发新策略；从 Antigravity 等大窗口会话切往小窗口模型且旧历史已过目标阈值时，先按需由原路由预压缩，跨服务商预压缩失败时不再拦死切换，而是放行给目标模型接力压缩。当历史超出单轮摘要预算时，启用有界多轮分段压缩（最多 8 轮），按工具调用平衡边界把旧检查点连同最老历史段依次滚合为统一检查点并校验输入单调下降。同服务商切换预压缩失败仍保留 rc.5 的发送前检查及「复制原文 / 放回输入框」恢复凭证；订阅包提供的「写作模式」及其他自定义预设未改。
+长任务执行中，保留本轮用户消息（含插话和附件）、当前步骤注入的上下文、最近一批尚未读过的工具结果。可以在两条指令之间单独总结已完成的工作；每次选择完整的工具调用和结果，不拆开工具对。
+
+切出 Antigravity 等大窗口路由时，只有旧历史超过目标阈值才请原模型先压缩。跨服务商预压缩失败时由目标模型接手。原模型或目标模型一次放不下时，按历史长度和摘要窗口分段，逐段保留进度；达到预算要求就停止，超过 8 段的长历史也能在当轮继续；多条“已压缩”是分段成功记录。已超预算的目标请求遇到临时网络中断，按服务商策略仅补试失败段一次；仍失败时提示摘要故障，不重发已超预算的普通请求。Windows 用户请配合 Subscriptions Enhanced `0.4.37` 使用，恢复 Gemini 辅助会话的启动和完整文本交接。
+
+同服务商切换预压缩失败仍保留 rc.5 的发送前检查及「复制原文 / 放回输入框」恢复凭证。Antigravity 常规对话和切入仍由 CLI 自管历史。`/compact` 仍走原生命令和原有设置；`read`、终端和结果溢写仍用 DSH 的现有上限。
 
 新策略加载失败时，该预设回到原生压缩。停用或卸载本插件会移除预设覆盖，之后启动的会话使用原生策略；运行中的会话按 DSH 规则保留已绑定的预设版本，完整重启 DSH 后统一切换。只想恢复某个内置预设的原生压缩、保留其他增强时，可在该预设的 `compaction` 组中给 `compaction-basic` 行设置 `config: { enhanced: false }`。
 

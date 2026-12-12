@@ -1,9 +1,10 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { inputBudget, trimToolContent, choosePrefix, chooseChunkPrefix, estimatedInput, SUMMARY_CAP } from './compaction-policy.js';
 
 const REBUILD = 'HARNESS_ENHANCED_REBUILD_REQUEST';
 const TOO_LARGE = 'HARNESS_ENHANCED_INPUT_TOO_LARGE';
 const OVERFLOW = 'CONTEXT_WINDOW_EXCEEDED';
-const MAX_COMPACTION_PASSES = 8;
+const TRANSIENT = new Set(['TRANSPORT', 'TIMEOUT', 'STREAM_CLOSED']);
 const sameRoute = (a, b) => a?.provider === b.provider && a?.model === b.model;
 const fail = (code, message) => ({ type: 'finish', reason: { kind: 'error', failure: { code, message } } });
 const toolTokens = tools => tools?.length ? Math.ceil(JSON.stringify(tools).length / 4) + 4 : 0;
@@ -78,11 +79,35 @@ function commitPrunes(session, proposals) {
 }
 
 const budgetOf = ({ provider, model, maxTokens }, window) => inputBudget({ provider, model, window, maxTokens });
-function isFresh(row, { openTurnStartSeq, lastStepStartSeq }) {
-  const source = row.message?.source?.kind;
-  if (row.event.type === 'user/message' && source === 'user' && openTurnStartSeq !== null && row.seq > openTurnStartSeq) return true;
-  return lastStepStartSeq !== null && row.seq > lastStepStartSeq && (row.event.type === 'system/message'
-    || row.event.type === 'user/message' && source !== 'compact-checkpoint');
+// A live instruction protects that message, not every tool result that follows it.
+// Keep the most recent tool batch intact until the model has actually seen it.
+function inspectSurface(view, { openTurnStartSeq, lastStepStartSeq }, { turn, step }) {
+  const spans = [];
+  let start = 0;
+  let protectedTokens = view.tools;
+  for (const [i, { event, message, seq, tokens }] of view.rows.entries()) {
+    const source = message?.source?.kind;
+    const instruction = event.type === 'user/message' && source !== 'compact-checkpoint'
+      && ((source === 'user' && openTurnStartSeq !== null && seq > openTurnStartSeq)
+        || (lastStepStartSeq !== null && seq > lastStepStartSeq));
+    const recent = (event.type === 'assistant/message' || event.type === 'tool/result')
+      && event.data.turn === turn && event.data.step >= step - 1;
+    const stepContext = lastStepStartSeq !== null && seq > lastStepStartSeq
+      && (event.type === 'system/message' || event.type === 'developer/message');
+    if (!(i === 0 && event.type === 'system/message') && !stepContext && !instruction && !recent) continue;
+    if (start < i) spans.push({ start, stop: i });
+    protectedTokens += tokens;
+    start = i + 1;
+  }
+  if (start < view.rows.length) spans.push({ start, stop: view.rows.length });
+  const explanation = `预计输入 ${view.total} token，可用 ${view.budget}；系统提示、工具定义、本轮指令和最新结果需保留 ${protectedTokens} token。可缩短本次输入、减少工具，或选上下文更大的模型。`;
+  return { spans, protectedTokens, explanation };
+}
+
+function summaryFailure(error) {
+  const code = error?.failure?.code ?? 'HARNESS_ENHANCED_SUMMARY_FAILED';
+  const reason = TRANSIENT.has(code) ? '摘要传输中断' : '上下文摘要失败';
+  return { code, message: `${reason}。已完成的压缩会保留，恢复后可继续本轮任务。` };
 }
 
 /** One policy per preset scope. This only acts on this scope's own loop-built requests. */
@@ -129,16 +154,7 @@ export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionA
     // crosses the destination line. Later we'll see the assembled envelope.
     if (!overflow && view.total - (switchSource ? view.tools + view.system : 0) < view.threshold) return;
     const boundary = ctx.agents.turnBoundaryOf(session);
-    const inspectSurface = currentView => {
-      const start = currentView.rows[0]?.event.type === 'system/message' ? 1 : 0;
-      const freshAt = currentView.rows.findIndex((row, i) => i >= start && isFresh(row, boundary));
-      const stop = freshAt < 0 ? currentView.rows.length : freshAt;
-      const protectedTokens = currentView.tools
-        + currentView.rows.reduce((n, row, i) => n + (i >= stop || i < start ? row.tokens : 0), 0);
-      const explanation = `预计输入 ${currentView.total} token，可用 ${currentView.budget}；系统提示、工具定义和新增内容中至少 ${protectedTokens} token 要保留。可缩短本次输入、减少工具，或选上下文更大的模型。`;
-      return { start, stop, protectedTokens, explanation };
-    };
-    const initial = inspectSurface(view);
+    const initial = inspectSurface(view, boundary, record);
     if (!switchSource && initial.protectedTokens > view.budget) return initial.explanation;
     if (checkOnly) return view.total > view.budget ? initial.explanation : undefined;
 
@@ -170,51 +186,72 @@ export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionA
 
     let currentRequest = request;
     let currentView = view;
+    // A tool batch is indivisible, so two adjacent full chunks need not
+    // each fill the window. Allow two per source window, never an open retry loop.
+    const summaryBudget = budgetOf({ ...(switchSource ?? request), maxTokens: SUMMARY_CAP }, switchSource ? warmWindow : view.window).budget;
+    if (!summaryBudget) return !switchSource && (overflow || view.total > view.budget) ? initial.explanation : undefined;
+    const passLimit = Math.max(8, 2 * Math.ceil(view.total / summaryBudget));
     let changed = false;
-    for (let pass = 0; pass < MAX_COMPACTION_PASSES; pass++) {
-      const { start, stop, protectedTokens, explanation } = pass === 0 ? initial : inspectSurface(currentView);
+    let retried = false;
+    for (let pass = 0; pass < passLimit; pass++) {
+      const { spans, protectedTokens, explanation } = pass === 0 ? initial : inspectSurface(currentView, boundary, record);
       const { rows, total, budget, threshold, target } = currentView;
       const ceiling = overflow ? budget : threshold - 1;
       if (!switchSource && protectedTokens > budget) return changed ? 'changed' : explanation;
 
       const summaryRoute = switchSource ? { ...currentRequest, ...switchSource, maxTokens: SUMMARY_CAP, signal } : currentRequest;
-      const summaryBudget = budgetOf({ ...summaryRoute, maxTokens: SUMMARY_CAP }, switchSource ? warmWindow : currentView.window).budget ?? 0;
-      const warm = switchSource && summaryBudget > 0
+      const warm = switchSource
         ? await snapshot(record, summaryRoute, { info: warmInfo, window: warmWindow, calibrate: false })
         : currentView;
       if (switchSource && warm.info) warmInfo = warm.info;
       signal.throwIfAborted();
 
-      const auxiliaryBase = Math.max(warm.tools, toolTokens(summaryRoute.tools)) + (start ? warm.rows[0].tokens : 0)
-        + warm.total - warm.heuristic;
+      // Usage calibration covers the whole previous prompt. A small replay region
+      // doesn't inherit the entire discrepancy between that prompt and its estimate.
+      const auxiliaryBase = Math.max(warm.tools, toolTokens(summaryRoute.tools))
+        + (rows[0]?.event.type === 'system/message' ? warm.rows[0].tokens : 0);
       const balancedAfter = seq => compactionApi.toolPairingBalancedAfter(session, seq);
-      const canStart = start < stop && compactionApi.toolPairingBalancedBefore(session, rows[start].seq);
-      const passMinimumGain = overflow ? Math.max(128, Math.floor(total * 0.05)) : 0;
-      const range = canStart
-        ? choosePrefix(rows, {
-          start, stop, total, target: overflow ? Math.min(target, Math.floor(total * 0.60)) : target,
-          ceiling, minimumGain: passMinimumGain, summaryBudget,
-          auxiliaryBase, warmRows: warm.rows, warmThrough: warm.warmThrough,
-          balancedAfter,
-        }) : undefined;
-      if (range) {
-        signal.throwIfAborted();
-        // Reuse the native transaction; don't send the now-stale ordinary request.
-        await engine.compactRegion(range.start, range.end, agent, signal);
-        return 'changed';
+      const options = { total, target: overflow ? Math.min(target, Math.floor(total * 0.60)) : target,
+        ceiling, minimumGain: overflow ? Math.max(128, Math.floor(total * 0.05)) : 0,
+        summaryBudget, auxiliaryBase, warmRows: warm.rows, warmThrough: warm.warmThrough, balancedAfter };
+      let range;
+      let chunk;
+      for (const span of spans) {
+        if (!compactionApi.toolPairingBalancedBefore(session, rows[span.start].seq)) continue;
+        const plan = { ...options, ...span };
+        range = choosePrefix(rows, plan);
+        if (range) break;
+        if (total > ceiling) chunk ??= chooseChunkPrefix(rows, plan);
       }
-
-      const chunkRange = canStart && total > ceiling
-        ? chooseChunkPrefix(rows, { start, stop, summaryBudget, auxiliaryBase, warmRows: warm.rows, balancedAfter })
-        : undefined;
-      if (!chunkRange) {
+      const selection = range ?? chunk;
+      if (!selection) {
         if (changed) return 'changed';
         warn(`没有能安全缩短请求的历史段。${explanation}`);
         if (overflow || !switchSource && total > budget) return explanation;
         return;
       }
       signal.throwIfAborted();
-      await engine.compactRegion(chunkRange.start, chunkRange.end, agent, signal);
+      const generation = session.surface.contentGeneration;
+      const compact = () => engine.compactRegion(selection.start, selection.end, agent, signal);
+      try {
+        await compact();
+      } catch (error) {
+        signal.throwIfAborted();
+        // Native compaction closes its own failed transaction. Retry just this
+        // region once, never a committed checkpoint or the entire user turn.
+        const failure = error?.failure;
+        if (switchSource || retried || (!overflow && total <= budget) || session.surface.contentGeneration !== generation
+          || !TRANSIENT.has(failure?.code)) throw error;
+        const policy = ctx.llm.providerRetryPolicy(request.provider);
+        const wait = failure.providerRetryAfterMs ?? policy.initialDelayMs;
+        if (wait > policy.maxDelayMs || (policy.mode === 'normal'
+          && (policy.maxRetries === 0 || !policy.retryableCodes.includes(failure.code)))) throw error;
+        retried = true;
+        await delay(wait, undefined, { signal });
+        if (session.surface.contentGeneration !== generation) throw error;
+        await compact();
+      }
+      if (range) return 'changed';
       changed = true;
       const nextRequest = { ...currentRequest, messages: session.deriveMessages(), toolHistory: session.toolHistory(), signal };
       const nextView = await snapshot(record, nextRequest, { info: currentView.info, window: currentView.window, calibrate: false });
@@ -305,13 +342,21 @@ export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionA
       const checkOnly = record.checked;
       record.checked = true;
       outcome = await reduce(record, record.view, { checkOnly });
-    } catch {
-      if (!request.signal.aborted) warn('自动压缩未完成，将沿用现有会话。');
+    } catch (error) {
+      request.signal.throwIfAborted();
+      record.summaryFailure = summaryFailure(error);
+      warn(record.summaryFailure.message);
     }
     request.signal.throwIfAborted();
     if (session.surface.contentGeneration > generation) {
       record.localCode = REBUILD;
       yield fail(REBUILD, 'Rebuild the request from the committed compaction surface.');
+      return;
+    }
+    if (record.summaryFailure && record.view?.total > record.view?.budget) {
+      const { code, message } = record.summaryFailure;
+      record.localCode = code;
+      yield fail(code, message);
       return;
     }
     if (outcome && outcome !== 'changed') {
@@ -349,8 +394,9 @@ export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionA
     let outcome;
     try {
       outcome = await reduce(record, record.view, { overflow: true });
-    } catch {
-      if (!signal.aborted) warn('服务端拒绝了请求，单次压缩恢复未完成；保留原始错误。');
+    } catch (error) {
+      if (signal.aborted) return;
+      throw llmApi.LlmError.fromFailure(summaryFailure(error));
     }
     if (signal.aborted) return;
     if (session.surface.replaceGeneration > before) return { kind: 'retry' };

@@ -1,8 +1,9 @@
-import { inputBudget, trimToolContent, choosePrefix, estimatedInput, SUMMARY_CAP } from './compaction-policy.js';
+import { inputBudget, trimToolContent, choosePrefix, chooseChunkPrefix, estimatedInput, SUMMARY_CAP } from './compaction-policy.js';
 
 const REBUILD = 'HARNESS_ENHANCED_REBUILD_REQUEST';
 const TOO_LARGE = 'HARNESS_ENHANCED_INPUT_TOO_LARGE';
 const OVERFLOW = 'CONTEXT_WINDOW_EXCEEDED';
+const MAX_COMPACTION_PASSES = 8;
 const sameRoute = (a, b) => a?.provider === b.provider && a?.model === b.model;
 const fail = (code, message) => ({ type: 'finish', reason: { kind: 'error', failure: { code, message } } });
 const toolTokens = tools => tools?.length ? Math.ceil(JSON.stringify(tools).length / 4) + 4 : 0;
@@ -111,14 +112,13 @@ export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionA
     const sample = samples.get(session);
     const previous = calibrate && sample && sample.window === window && sample.generation === session.surface.contentGeneration
       && header && sessionApi.headerEquals(sample.header, header) ? sample : undefined;
-    return { ...view, ...budget, window, header, total: estimatedInput(view.heuristic, previous) };
+    return { ...view, ...budget, info, window, header, total: estimatedInput(view.heuristic, previous) };
   }
 
   async function reduce(record, view, { overflow = false, switchSource, checkOnly = false } = {}) {
     const { agent, request } = record;
     const { session } = agent;
     const signal = AbortSignal.any([record.signal, lifetime.signal]);
-    const { rows, total, budget, threshold, pruneTarget, target } = view;
     if (view.problem) {
       const key = `${request.provider}/${request.model}: ${view.problem}`;
       if (!diagnostics.has(key)) { diagnostics.add(key); warn(key); }
@@ -127,50 +127,107 @@ export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionA
     }
     // Before admitting a switch, only trigger if the old conversation alone
     // crosses the destination line. Later we'll see the assembled envelope.
-    if (!overflow && total - (switchSource ? view.tools + view.system : 0) < threshold) return;
+    if (!overflow && view.total - (switchSource ? view.tools + view.system : 0) < view.threshold) return;
     const boundary = ctx.agents.turnBoundaryOf(session);
-    const start = rows[0]?.event.type === 'system/message' ? 1 : 0;
-    const freshAt = rows.findIndex((row, i) => i >= start && isFresh(row, boundary));
-    const stop = freshAt < 0 ? rows.length : freshAt;
-    const protectedTokens = view.tools + rows.reduce((n, row, i) => n + (i >= stop || i < start ? row.tokens : 0), 0);
-    const explanation = `预计输入 ${total} token，可用 ${budget}；系统提示、工具定义和新增内容中至少 ${protectedTokens} token 要保留。可缩短本次输入、减少工具，或选上下文更大的模型。`;
-    if (!switchSource && protectedTokens > budget) return explanation;
-    if (checkOnly) return total > budget ? explanation : undefined;
+    const inspectSurface = currentView => {
+      const start = currentView.rows[0]?.event.type === 'system/message' ? 1 : 0;
+      const freshAt = currentView.rows.findIndex((row, i) => i >= start && isFresh(row, boundary));
+      const stop = freshAt < 0 ? currentView.rows.length : freshAt;
+      const protectedTokens = currentView.tools
+        + currentView.rows.reduce((n, row, i) => n + (i >= stop || i < start ? row.tokens : 0), 0);
+      const explanation = `预计输入 ${currentView.total} token，可用 ${currentView.budget}；系统提示、工具定义和新增内容中至少 ${protectedTokens} token 要保留。可缩短本次输入、减少工具，或选上下文更大的模型。`;
+      return { start, stop, protectedTokens, explanation };
+    };
+    const initial = inspectSurface(view);
+    if (!switchSource && initial.protectedTokens > view.budget) return initial.explanation;
+    if (checkOnly) return view.total > view.budget ? initial.explanation : undefined;
 
-    const minimumGain = overflow ? Math.max(128, Math.floor(total * 0.05)) : 0;
-    const pruneLimit = overflow ? Math.min(pruneTarget, Math.floor(total * 0.75)) : pruneTarget;
-    const candidates = planPrunes(ctx, rows, record);
+    const minimumGain = overflow ? Math.max(128, Math.floor(view.total * 0.05)) : 0;
+    const pruneLimit = overflow ? Math.min(view.pruneTarget, Math.floor(view.total * 0.75)) : view.pruneTarget;
+    const candidates = planPrunes(ctx, view.rows, record);
     const saved = candidates.reduce((sum, item) => sum + item.saved, 0);
     signal.throwIfAborted();
-    if (saved > minimumGain && total - saved <= pruneLimit) {
+    if (saved > minimumGain && view.total - saved <= pruneLimit) {
       commitPrunes(session, candidates);
-      ctx.logger.info(`harness-enhanced-compaction: tool result trim, ${total} → ~${total - saved} input tokens`);
+      ctx.logger.info(`harness-enhanced-compaction: tool result trim, ${view.total} → ~${view.total - saved} input tokens`);
       return 'changed';
     }
 
-    const summaryRoute = switchSource ? { ...request, ...switchSource } : request;
-    const warm = switchSource ? await snapshot(record, summaryRoute, {
-      window: session.requestContext()?.contextWindow, calibrate: false,
-    }) : view;
-    const summaryBudget = budgetOf({ ...summaryRoute, maxTokens: SUMMARY_CAP }, warm.window).budget ?? 0;
-    const range = start < stop && compactionApi.toolPairingBalancedBefore(session, rows[start].seq)
-      ? choosePrefix(rows, {
-        start, stop, total, target: overflow ? Math.min(target, Math.floor(total * 0.60)) : target,
-        ceiling: overflow ? budget : threshold - 1, minimumGain, summaryBudget,
-        auxiliaryBase: Math.max(warm.tools, toolTokens(summaryRoute.tools)) + (start ? warm.rows[0].tokens : 0)
-          + warm.total - warm.heuristic,
-        warmRows: warm.rows, warmThrough: warm.warmThrough,
-        balancedAfter: seq => compactionApi.toolPairingBalancedAfter(session, seq),
-      }) : undefined;
-    if (!range) {
-      warn(`没有能安全缩短请求的历史段。${explanation}`);
-      if (overflow || !switchSource && total > budget) return explanation;
-      return;
+    let warmWindow;
+    let warmInfo;
+    if (switchSource) {
+      const context = session.requestContext();
+      warmWindow = sameRoute(context, switchSource) ? context.contextWindow : undefined;
+      if (warmWindow === undefined) {
+        try {
+          warmInfo = await ctx.llm.resolveModelInfo(switchSource.provider, switchSource.model, signal);
+          warmWindow = warmInfo?.context?.contextWindow;
+        } catch {
+          signal.throwIfAborted();
+        }
+      }
     }
-    signal.throwIfAborted();
-    // Reuse the native transaction; don't send the now-stale ordinary request.
-    await engine.compactRegion(range.start, range.end, agent, signal);
-    return 'changed';
+
+    let currentRequest = request;
+    let currentView = view;
+    let changed = false;
+    for (let pass = 0; pass < MAX_COMPACTION_PASSES; pass++) {
+      const { start, stop, protectedTokens, explanation } = pass === 0 ? initial : inspectSurface(currentView);
+      const { rows, total, budget, threshold, target } = currentView;
+      const ceiling = overflow ? budget : threshold - 1;
+      if (!switchSource && protectedTokens > budget) return changed ? 'changed' : explanation;
+
+      const summaryRoute = switchSource ? { ...currentRequest, ...switchSource, maxTokens: SUMMARY_CAP, signal } : currentRequest;
+      const summaryBudget = budgetOf({ ...summaryRoute, maxTokens: SUMMARY_CAP }, switchSource ? warmWindow : currentView.window).budget ?? 0;
+      const warm = switchSource && summaryBudget > 0
+        ? await snapshot(record, summaryRoute, { info: warmInfo, window: warmWindow, calibrate: false })
+        : currentView;
+      if (switchSource && warm.info) warmInfo = warm.info;
+      signal.throwIfAborted();
+
+      const auxiliaryBase = Math.max(warm.tools, toolTokens(summaryRoute.tools)) + (start ? warm.rows[0].tokens : 0)
+        + warm.total - warm.heuristic;
+      const balancedAfter = seq => compactionApi.toolPairingBalancedAfter(session, seq);
+      const canStart = start < stop && compactionApi.toolPairingBalancedBefore(session, rows[start].seq);
+      const passMinimumGain = overflow ? Math.max(128, Math.floor(total * 0.05)) : 0;
+      const range = canStart
+        ? choosePrefix(rows, {
+          start, stop, total, target: overflow ? Math.min(target, Math.floor(total * 0.60)) : target,
+          ceiling, minimumGain: passMinimumGain, summaryBudget,
+          auxiliaryBase, warmRows: warm.rows, warmThrough: warm.warmThrough,
+          balancedAfter,
+        }) : undefined;
+      if (range) {
+        signal.throwIfAborted();
+        // Reuse the native transaction; don't send the now-stale ordinary request.
+        await engine.compactRegion(range.start, range.end, agent, signal);
+        return 'changed';
+      }
+
+      const chunkRange = canStart && total > ceiling
+        ? chooseChunkPrefix(rows, { start, stop, summaryBudget, auxiliaryBase, warmRows: warm.rows, balancedAfter })
+        : undefined;
+      if (!chunkRange) {
+        if (changed) return 'changed';
+        warn(`没有能安全缩短请求的历史段。${explanation}`);
+        if (overflow || !switchSource && total > budget) return explanation;
+        return;
+      }
+      signal.throwIfAborted();
+      await engine.compactRegion(chunkRange.start, chunkRange.end, agent, signal);
+      changed = true;
+      const nextRequest = { ...currentRequest, messages: session.deriveMessages(), toolHistory: session.toolHistory(), signal };
+      const nextView = await snapshot(record, nextRequest, { info: currentView.info, window: currentView.window, calibrate: false });
+      signal.throwIfAborted();
+      if (nextView.problem || !(nextView.total < currentView.total)) {
+        warn(`分段压缩未能继续缩短请求（${currentView.total} → ${nextView.total}），中止继续分段。`);
+        return 'changed';
+      }
+      currentRequest = nextRequest;
+      currentView = nextView;
+      if (currentView.total <= ceiling) return 'changed';
+    }
+    return changed ? 'changed' : undefined;
   }
 
   ctx.on('agent/pre-step', async (payload, next) => {
@@ -191,7 +248,7 @@ export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionA
     const session = record?.agent.session;
     const previous = session?.requestHeader();
     if (!previous || sameRoute(previous.config, config) || signal.aborted || lifetime.signal.aborted
-      || externalHistory(config.provider) || externalHistory(previous.config.provider)) return config;
+      || externalHistory(config.provider)) return config;
     let generation;
     try {
       const request = { ...config, signal, tools: previous.tools, messages: session.deriveMessages(), toolHistory: session.toolHistory() };
@@ -200,18 +257,30 @@ export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionA
       request.maxTokens ??= info.defaultMaxTokens;
       const view = await snapshot(record, request, { info, window: info.context?.contextWindow, calibrate: false });
       generation = session.seq;
-      if (await reduce(record, view, { switchSource: previous.config }) === 'changed') record.checked = true;
+      await reduce(record, view, { switchSource: previous.config });
     } catch (error) {
       signal.throwIfAborted();
-      // Keep the recovery route unchanged: only a genuine, closed native
-      // compaction attempt before input admission can produce this failure code.
-      const opened = generation === undefined ? undefined : session.eventAt(generation);
-      const closed = session.eventAt(session.seq - 1);
-      if (opened?.type === 'compaction/start' && closed?.type === 'compaction/end'
-        && opened.data.compactionId === closed.data.compactionId && closed.data.error !== undefined) {
-        throw new llmApi.LlmError('切换模型前的上下文摘要失败。可取回尚未发送的文字后重试。', 'MODEL_SWITCH_COMPACTION_FAILED', { cause: error });
+      // Keep the recovery route unchanged for same-provider switches: only a genuine,
+      // closed native compaction attempt before input admission can produce this failure code.
+      const closed = session.seq > 0 ? session.eventAt(session.seq - 1) : undefined;
+      let hasClosedFailure = false;
+      if (generation !== undefined && closed?.type === 'compaction/end' && closed.data.error !== undefined) {
+        for (let seq = session.seq - 2; seq >= generation; seq--) {
+          const event = session.eventAt(seq);
+          if (event?.type === 'compaction/start' && event.data.compactionId === closed.data.compactionId) {
+            hasClosedFailure = true;
+            break;
+          }
+        }
       }
-      warn('切换模型预检未完成，将按实际请求检查。');
+      if (hasClosedFailure) {
+        if (previous.config.provider === config.provider) {
+          throw new llmApi.LlmError('切换模型前的上下文摘要失败。可取回尚未发送的文字后重试。', 'MODEL_SWITCH_COMPACTION_FAILED', { cause: error });
+        }
+        warn(`跨服务商切换（${previous.config.provider} → ${config.provider}）预压缩失败，将交由目标模型接力压缩。`);
+      } else {
+        warn('切换模型预检未完成，将按实际请求检查。');
+      }
     }
     return config;
   }, { prepend: true });

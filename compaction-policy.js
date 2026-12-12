@@ -99,6 +99,22 @@ export function choosePrefix(rows, { start, stop, total, target, ceiling, minimu
   return bestWarm ?? best?.range;
 }
 
+/** Find the deepest balanced prefix that fits the summary budget and yields meaningful shrinkage. */
+export function chooseChunkPrefix(rows, { start, stop, summaryBudget, auxiliaryBase = 0, warmRows = rows, balancedAfter }) {
+  const minRemoved = SUMMARY_CAP + CHECKPOINT_MARGIN + 1024;
+  let removed = 0;
+  let replayed = auxiliaryBase + SUMMARY_PROMPT_MARGIN;
+  let deepest;
+  for (let i = start; i < stop; i++) {
+    removed += rows[i].tokens;
+    replayed += warmRows[i].tokens;
+    if (replayed > summaryBudget) break;
+    if (removed <= minRemoved || !balancedAfter(rows[i].seq)) continue;
+    deepest = { start: rows[start].seq, end: rows[i].seq };
+  }
+  return deepest;
+}
+
 /** Prior usage is only a calibration of the prompt; old generated tokens are not a reserve. */
 export function estimatedInput(heuristic, previous) {
   if (!previous) return heuristic;

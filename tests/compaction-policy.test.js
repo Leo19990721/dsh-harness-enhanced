@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { inputBudget, estimatedInput, trimToolContent, choosePrefix } from '../compaction-policy.js';
+import { inputBudget, estimatedInput, trimToolContent, choosePrefix, chooseChunkPrefix, SUMMARY_CAP, CHECKPOINT_MARGIN, SUMMARY_PROMPT_MARGIN } from '../compaction-policy.js';
 
 const routed = (provider, model, window, maxTokens) => inputBudget({ provider, model, window, maxTokens });
 
@@ -75,4 +75,49 @@ test('summary plans use surface order, keep tool pairs together and respect the 
   assert.deepEqual(choosePrefix(rows, options), { start: 21, end: 28 });
   assert.deepEqual(choosePrefix(rows, { ...options, summaryBudget: 100_000 }), { start: 21, end: 21 });
   assert.equal(choosePrefix(rows, { ...options, summaryBudget: 60_000 }), undefined);
+});
+
+test('chooseChunkPrefix picks the deepest balanced prefix within summaryBudget', () => {
+  const rows = [10, 20, 30, 40, 50, 60].map((seq, i) => ({ seq, tokens: [0, 2_000, 60_000, 70_000, 80_000, 90_000][i] }));
+  const base = { start: 1, stop: 6, summaryBudget: 220_000, auxiliaryBase: 500, warmRows: rows, balancedAfter: () => true };
+  // 500 + 1024 + 2_000 + 60_000 + 70_000 + 80_000 = 213_524 <= 220_000; next row reaches 303_524 > 220_000
+  assert.deepEqual(chooseChunkPrefix(rows, base), { start: 20, end: 50 });
+  // Separate warmRows pricing governs replay fit while rows pricing governs net reduction
+  const warmRows = rows.map((row, i) => ({ ...row, tokens: i === 4 ? 120_000 : row.tokens }));
+  assert.deepEqual(chooseChunkPrefix(rows, { ...base, warmRows }), { start: 20, end: 40 });
+});
+
+test('chooseChunkPrefix respects tool-pair balanced boundaries', () => {
+  const rows = [1, 10, 20, 30, 40, 50].map((seq, i) => ({ seq, tokens: [0, 50_000, 60_000, 40_000, 50_000, 80_000][i] }));
+  // seq 30 is an assistant tool-call (unbalanced after); seq 40 is its tool-result (balanced after)
+  const options = { start: 1, stop: 6, auxiliaryBase: 400, warmRows: rows, balancedAfter: seq => seq !== 30 };
+  // Budget fits through seq 30 (151_424 <= 180_000) but not seq 40 (201_424 > 180_000): backs off to seq 20
+  assert.deepEqual(chooseChunkPrefix(rows, { ...options, summaryBudget: 180_000 }), { start: 10, end: 20 });
+  // Budget fits through seq 40 (201_424 <= 210_000): includes the complete tool pair
+  assert.deepEqual(chooseChunkPrefix(rows, { ...options, summaryBudget: 210_000 }), { start: 10, end: 40 });
+});
+
+test('chooseChunkPrefix enforces the minimum net reduction threshold', () => {
+  const minRemoved = SUMMARY_CAP + CHECKPOINT_MARGIN + 1024;
+  const atThreshold = [1, 10, 20].map((seq, i) => ({ seq, tokens: [0, 4_000, minRemoved - 4_000][i] }));
+  const base = { start: 1, stop: 3, summaryBudget: 100_000, auxiliaryBase: 0, balancedAfter: () => true };
+  assert.equal(chooseChunkPrefix(atThreshold, { ...base, warmRows: atThreshold }), undefined);
+
+  const aboveThreshold = [1, 10, 20].map((seq, i) => ({ seq, tokens: [0, 4_000, minRemoved - 4_000 + 1][i] }));
+  assert.deepEqual(chooseChunkPrefix(aboveThreshold, { ...base, warmRows: aboveThreshold }), { start: 10, end: 20 });
+  // Exact boundary replayed === summaryBudget is still allowed
+  const exactBudget = SUMMARY_PROMPT_MARGIN + minRemoved + 1;
+  assert.deepEqual(chooseChunkPrefix(aboveThreshold, { ...base, summaryBudget: exactBudget, warmRows: aboveThreshold }), { start: 10, end: 20 });
+  assert.equal(chooseChunkPrefix(aboveThreshold, { ...base, summaryBudget: exactBudget - 1, warmRows: aboveThreshold }), undefined);
+});
+
+test('chooseChunkPrefix returns undefined when no safe cuttable segment exists', () => {
+  const rows = [1, 10, 20, 30].map((seq, i) => ({ seq, tokens: [0, 50_000, 60_000, 70_000][i] }));
+  // First segment already exceeds summaryBudget
+  assert.equal(chooseChunkPrefix(rows, { start: 1, stop: 4, summaryBudget: 40_000, auxiliaryBase: 0, warmRows: rows, balancedAfter: () => true }), undefined);
+  // Only unbalanced prefixes fit within summaryBudget
+  assert.equal(chooseChunkPrefix(rows, { start: 1, stop: 4, summaryBudget: 120_000, auxiliaryBase: 0, warmRows: rows, balancedAfter: seq => seq === 30 }), undefined);
+  // Empty compactable span or zero budget
+  assert.equal(chooseChunkPrefix(rows, { start: 2, stop: 2, summaryBudget: 200_000, auxiliaryBase: 0, warmRows: rows, balancedAfter: () => true }), undefined);
+  assert.equal(chooseChunkPrefix(rows, { start: 1, stop: 4, summaryBudget: 0, auxiliaryBase: 0, warmRows: rows, balancedAfter: () => true }), undefined);
 });

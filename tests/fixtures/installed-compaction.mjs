@@ -1142,3 +1142,184 @@ test('native DSH 0.2.2-rc.5: real Session.append two-arg session/event + Antigra
   await fork.dispose();
   assert.equal(ctx.root[SUBAGENT_DIAGNOSTICS_KEY], undefined, 'disposing diagnostics plugin must remove root Symbol handle');
 });
+
+async function crossProviderCompactionHarness(t, { agyWindow = 1_000_000, reportContextWindow = true } = {}) {
+  const { ctx, adapter: codexAdapter } = await harness(t);
+  const agyAdapter = new Adapter();
+  agyAdapter.outputCap = 65_536;
+  agyAdapter.summaryError = undefined;
+  let reportWindow = reportContextWindow;
+  agyAdapter.setReportContextWindow = value => { reportWindow = value; };
+  agyAdapter.resolveModel = async function (provider, id) {
+    this.resolutions++;
+    return {
+      provider, id, name: id,
+      ...(reportWindow ? { context: { contextWindow: agyWindow } } : {}),
+      defaultMaxTokens: this.outputCap,
+      inputModalities: ['text'],
+    };
+  };
+  const origStream = agyAdapter.stream.bind(agyAdapter);
+  agyAdapter.stream = async function* (request) {
+    if (request.purpose === 'compaction' && this.summaryError) {
+      this.summaries.push(request);
+      throw this.summaryError;
+    }
+    yield* origStream(request);
+  };
+  ctx.llm.registerAdapter(['antigravity'], agyAdapter);
+  const createOn = async (provider, model, turns = []) => {
+    const sessionId = `fixture-xprov-${randomUUID()}`;
+    return (await ctx.agents.create({
+      sessionId,
+      seed: history(sessionId, turns),
+      agentOptions: { provider, model },
+      async setup(agentCtx) { await ctx.agentPresets.mount(agentCtx, 'fixture'); },
+    })).agent;
+  };
+  return { ctx, codexAdapter, agyAdapter, createOn };
+}
+
+test('Scenario A: antigravity (1M) below 244.8K switches to codex (272K) without compaction', async t => {
+  const { ctx, codexAdapter, agyAdapter, createOn } = await crossProviderCompactionHarness(t);
+  const agent = await createOn('antigravity', 'gemini-4-neon', [
+    { userTokens: 50_000, responseTokens: 50_000 },
+  ]);
+  await send(ctx, agent, 'warmup 100k on antigravity');
+  assert.equal(agyAdapter.ordinary.length, 1);
+  assert.equal(agyAdapter.summaries.length, 0);
+
+  agent.model.select({ provider: 'codex', model: ASTRA });
+  const id = await send(ctx, agent, 'follow up on codex without compaction');
+  assert.equal(codeOf(agent.session), undefined);
+  assert.equal(agyAdapter.summaries.length, 0);
+  assert.equal(codexAdapter.summaries.length, 0);
+  assert.equal(codexAdapter.ordinary.length, 1);
+  assert.equal(events(agent.session, 'compaction/start').length, 0);
+  assert.equal(agent.session.surface.replaceGeneration, 0);
+  assertAdmittedOnce(agent, id);
+});
+
+test('Scenario B: antigravity (1M) ~500K switches to codex (272K) with single pre-compaction by antigravity', async t => {
+  const { ctx, codexAdapter, agyAdapter, createOn } = await crossProviderCompactionHarness(t, { reportContextWindow: false });
+  const turns = Array.from({ length: 5 }, () => ({ userTokens: 50_000, responseTokens: 50_000 }));
+  const agent = await createOn('antigravity', 'gemini-4-neon', turns);
+  // Warmup writes request/header without contextWindow in request/context; switch must fall back to resolveModelInfo.
+  await send(ctx, agent, 'warmup 500k on antigravity');
+  assert.equal(agent.session.requestContext()?.contextWindow, undefined);
+  assert.equal(agyAdapter.summaries.length, 0);
+
+  agyAdapter.setReportContextWindow(true);
+  agent.model.select({ provider: 'codex', model: ASTRA });
+  const id = await send(ctx, agent, 'continue seamlessly on codex');
+  assert.equal(codeOf(agent.session), undefined);
+  assert.equal(agyAdapter.summaries.length, 1);
+  assert.equal(agyAdapter.summaries[0].provider, 'antigravity');
+  assert.equal(codexAdapter.summaries.length, 0);
+  assert.equal(codexAdapter.ordinary.length, 1);
+  assert.ok(ordinaryInput(ctx, codexAdapter.ordinary[0]) <= 155_040);
+  assert.equal(events(agent.session, 'compaction/start').length, 1);
+  assertAdmittedOnce(agent, id);
+});
+
+test('Scenario B+: if new input pushes past threshold after pre-compaction, destination model can still compact', async t => {
+  const { ctx, codexAdapter, agyAdapter, createOn } = await crossProviderCompactionHarness(t);
+  const turns = Array.from({ length: 5 }, () => ({ userTokens: 50_000, responseTokens: 50_000 }));
+  const agent = await createOn('antigravity', 'gemini-4-neon', turns);
+  await send(ctx, agent, 'warmup 500k on antigravity');
+
+  agent.model.select({ provider: 'codex', model: ASTRA });
+  // Pre-compaction trims to ~100K (retaining the latest 100K turn); a 160K new message crosses 244.8K/258.4K.
+  const id = await send(ctx, agent, `large new prompt ${chars(160_000)}`);
+  assert.equal(codeOf(agent.session), undefined);
+  assert.equal(agyAdapter.summaries.length, 1);
+  assert.equal(codexAdapter.summaries.length, 1);
+  assert.equal(codexAdapter.ordinary.length, 1);
+  assert.ok(ordinaryInput(ctx, codexAdapter.ordinary[0]) < LINE);
+  assertAdmittedOnce(agent, id);
+});
+
+test('Scenario C: antigravity (1M) ~500K pre-compaction quota failure falls through to codex (272K) multi-pass chunked compaction', async t => {
+  const { ctx, codexAdapter, agyAdapter, createOn } = await crossProviderCompactionHarness(t);
+  const turns = Array.from({ length: 10 }, () => ({ userTokens: 25_000, responseTokens: 25_000 }));
+  const agent = await createOn('antigravity', 'gemini-4-neon', turns);
+  await send(ctx, agent, 'warmup 500k before quota failure');
+  assert.equal(agyAdapter.summaries.length, 0);
+
+  agyAdapter.summaryError = new llm.LlmError('Antigravity quota exhausted', 'ACCOUNT_QUOTA_EXCEEDED', { status: 429 });
+  agent.model.select({ provider: 'codex', model: ASTRA });
+  const id = await send(ctx, agent, 'take over on codex after agy failure');
+  assert.equal(codeOf(agent.session), undefined);
+  assert.equal(agyAdapter.summaries.length, 1);
+  assert.ok(codexAdapter.summaries.length >= 2, `expected multi-pass chunked compaction on codex, got ${codexAdapter.summaries.length}`);
+  for (const summary of codexAdapter.summaries) {
+    assert.equal(summary.provider, 'codex');
+    assert.ok(ordinaryInput(ctx, summary) <= 258_400, 'each codex summary chunk must stay within summaryBudget');
+  }
+  assert.equal(codexAdapter.ordinary.length, 1);
+  assert.ok(ordinaryInput(ctx, codexAdapter.ordinary[0]) < LINE);
+  assert.ok(codexAdapter.summaries.at(-1).messages.some(message => visible(message).includes('<compacted-summary>')),
+    'later codex compaction pass must roll the earlier checkpoint forward');
+  const checkpoints = agent.session.deriveMessages().filter(message => message.source?.kind === 'compact-checkpoint');
+  assert.equal(checkpoints.length, 1, 'multi-pass chunked compaction must consolidate into a single checkpoint');
+  assertAdmittedOnce(agent, id);
+});
+
+test('Scenario D: codex (272K) ~700K history rolls through bounded multi-pass chunked compaction into one unified checkpoint', async t => {
+  const { ctx, adapter, create } = await harness(t);
+  const turns = Array.from({ length: 14 }, (_, i) => (
+    i === 3
+      ? { userTokens: 20_000, responseTokens: 10_000, result: chars(20_000), tail: 'done' }
+      : { userTokens: 25_000, responseTokens: 25_000 }
+  ));
+  const agent = await create(turns);
+  const id = await send(ctx, agent, 'continue 700k codex session');
+  assert.equal(codeOf(agent.session), undefined);
+  assert.ok(adapter.summaries.length >= 2, `expected multi-pass compaction for 700K on 272K window, got ${adapter.summaries.length}`);
+  for (const summary of adapter.summaries) {
+    assert.ok(ordinaryInput(ctx, summary) <= 258_400, 'each summary call must fit inside codex summaryBudget');
+  }
+  assert.ok(adapter.summaries.at(-1).messages.some(message => visible(message).includes('<compacted-summary>')),
+    'later chunk pass must fold the prior checkpoint into one unified checkpoint');
+  assert.equal(adapter.ordinary.length, 1);
+  assert.ok(ordinaryInput(ctx, adapter.ordinary[0]) < LINE);
+  const checkpoints = agent.session.deriveMessages().filter(message => message.source?.kind === 'compact-checkpoint');
+  assert.equal(checkpoints.length, 1, 'all chunks must roll into one consolidated checkpoint');
+  assertAdmittedOnce(agent, id);
+});
+
+test('partial chunk compaction followed by an uncuttable turn rebuilds once and fails cleanly without looping', async t => {
+  const { ctx, adapter, create } = await harness(t);
+  // Turn 1 (40K) can be chunk-compacted, leaving turn 2 (280K single user message > 258.4K summaryBudget) uncuttable.
+  const agent = await create([
+    { userTokens: 20_000, responseTokens: 20_000 },
+    { userTokens: 280_000, responseTokens: 1_000 },
+  ]);
+  const id = await send(ctx, agent, 'cannot fit remaining uncuttable turn');
+  assert.equal(codeOf(agent.session), 'HARNESS_ENHANCED_INPUT_TOO_LARGE');
+  assert.equal(adapter.summaries.length, 1);
+  assert.equal(adapter.ordinary.length, 0);
+  assert.equal(events(agent.session, 'llm/retry').length, 0);
+  assertAdmittedOnce(agent, id);
+});
+
+test('Scenario E: switching from codex (272K) to antigravity (1M) continues to skip pre-compaction', async t => {
+  const { ctx, codexAdapter, agyAdapter, createOn } = await crossProviderCompactionHarness(t);
+  const agent = await createOn('codex', ASTRA, [
+    { userTokens: 80_000, responseTokens: 80_000 },
+  ]);
+  await send(ctx, agent, 'warmup 160k on codex');
+  assert.equal(codexAdapter.ordinary.length, 1);
+  assert.equal(codexAdapter.summaries.length, 0);
+
+  agent.model.select({ provider: 'antigravity', model: 'gemini-4-neon' });
+  const id = await send(ctx, agent, 'move to antigravity 1M');
+  assert.equal(codeOf(agent.session), undefined);
+  assert.equal(codexAdapter.summaries.length, 0);
+  assert.equal(agyAdapter.summaries.length, 0);
+  assert.equal(agyAdapter.ordinary.length, 1);
+  // Only prepareCall resolves the destination model; agent/request skipped before resolveModelInfo.
+  assert.equal(agyAdapter.resolutions, 1);
+  assert.equal(events(agent.session, 'compaction/start').length, 0);
+  assertAdmittedOnce(agent, id);
+});

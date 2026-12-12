@@ -56,9 +56,24 @@ function readHiddenModelsConfig(config) {
   return resolvedConfig.hiddenModels;
 }
 
+const filteredEmpty = Symbol.for('dsh-harness-enhanced.model-visibility-filtered-empty');
 function filterModelsResult(result, hiddenSet) {
-  if (!Array.isArray(result) || !hiddenSet || hiddenSet.size === 0) return result;
-  return result.filter(model => !hiddenSet.has(model?.id));
+  if (!Array.isArray(result) || !result.length || !hiddenSet?.size) return result;
+  const visible = result.filter(model => !hiddenSet.has(model?.id));
+  // A filtered catalog must not activate the static gateway fallback. Leave
+  // empty results intact if another active layer has already marked them.
+  if (!visible.length) Object.defineProperty(visible, filteredEmpty, { value: true });
+  return visible;
+}
+
+// Use the service itself, not a per-access Cordis proxy, as the lifetime
+// anchor. Even a third-party wrapper around listModels must not bypass hides.
+const hiddenLayers = Symbol.for('dsh-harness-enhanced.model-visibility-layers');
+export function isModelHidden(llm, provider, model) {
+  for (const layer of llm?.[hiddenLayers] ?? []) {
+    if (layer.get(provider)?.has(model)) return true;
+  }
+  return false;
 }
 
 function restoreProperty(llm, meta) {
@@ -156,6 +171,9 @@ export function apply(ctx, config = {}) {
       llm.listModels = wrapped;
     }
 
+    if (!llm[hiddenLayers]) Object.defineProperty(llm, hiddenLayers, { configurable: true, value: new Set() });
+    const layers = llm[hiddenLayers];
+    layers.add(hiddenMap);
     const affectedProviders = [...hiddenMap.keys()];
     notifyProvidersUpdated(ctx, affectedProviders);
 
@@ -164,6 +182,8 @@ export function apply(ctx, config = {}) {
       if (disposed) return;
       disposed = true;
       meta.active = false;
+      layers.delete(hiddenMap);
+      if (layers.size === 0 && llm[hiddenLayers] === layers) delete llm[hiddenLayers];
       uninstallWrapper(llm, wrapped);
       notifyProvidersUpdated(ctx, affectedProviders);
     };

@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 # The managed block is replaceable only if its contents still match its marker.
 $ErrorActionPreference = 'Stop'
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
@@ -7,7 +7,9 @@ function Get-RuleDigest([string]$Text) {
     try { return [BitConverter]::ToString($sha.ComputeHash($utf8.GetBytes($Text.Replace("`r`n", "`n")))).Replace('-', '').ToLowerInvariant() }
     finally { $sha.Dispose() }
 }
-$root = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }
+. (Join-Path $PSScriptRoot 'desktop-deploy-common.ps1')
+$root = Get-DshHome
+if ([IO.File]::Exists((Join-Path $root 'plugin-sync\dsh-env-sync\skills-managed.json'))) { throw 'Synchronized profile; office rules not applied.' }
 $file = Join-Path $root 'AGENTS.md'
 if (-not [IO.Directory]::Exists($root)) { throw 'Open DSH first to create its home directory.' }
 if (Test-Path -LiteralPath $file) {
@@ -18,6 +20,7 @@ $template = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'office-AGENTS.md'),
 if (-not $template.StartsWith('# ') -or $template.Contains('<!-- dsh-office:')) { throw 'Invalid office template.' }
 $exists = [IO.File]::Exists($file)
 $before = if ($exists) { [IO.File]::ReadAllText($file, $utf8) } else { '' }
+if ($before -match 'dsh-env-(sync|release)') { throw 'Existing synchronized rules need a scoped merge. No changes made.' }
 $nl = if ($before.Contains("`r`n")) { "`r`n" } else { "`n" }
 $begin = '<!-- dsh-office:begin '
 $end = '<!-- dsh-office:end -->'
@@ -29,13 +32,19 @@ if ($before.Contains('<!-- dsh-office:')) {
     }
     $after = $before.Remove($match.Index, $match.Length).Insert($match.Index, $block)
 } else {
-    # Recognize the exact previous 23-line release, retaining any appended notes.
-    $legacy = [regex]::Match($before, '\A(?:[^\r\n]*\r?\n){22}[^\r\n]*')
-    if ($legacy.Success -and (Get-RuleDigest $legacy.Value) -ceq '723202cd60087bdc14a43088a08568b425a641b0bed456bf966d1cab17ff0929') {
+    # Migrate only an exact released prefix, not arbitrary edited office text.
+    $legacy = $null
+    foreach ($release in @(
+        @{ Lines=21; Digest='4157a66db896becd394a7007cc7c478a604cd540ab2ffd204f15e013052b85e1' },
+        @{ Lines=23; Digest='723202cd60087bdc14a43088a08568b425a641b0bed456bf966d1cab17ff0929' },
+        @{ Lines=($template -split "`n").Count; Digest=(Get-RuleDigest $template) }
+    )) {
+        $prefix = [regex]::Match($before, ('\A(?:[^\r\n]*\r?\n){' + ($release.Lines - 1) + '}[^\r\n]*'))
+        if ($prefix.Success -and (Get-RuleDigest $prefix.Value) -ceq $release.Digest) { $legacy = $prefix; break }
+    }
+    if ($legacy) {
         $after = $block + $before.Substring($legacy.Length)
-    } elseif ($before.Replace("`r`n", "`n").TrimEnd() -ceq $template) {
-        $after = $block + $nl
-    } elseif ($before -match '(?m)^# .*\(AGENTS\.md\)\s*$' -or $before.Contains('dsh-env-sync') -or $before.Contains('dsh-env-release')) {
+    } elseif ($before -match '(?m)^# (?:.*\(AGENTS\.md\)|办公助手)\s*$') {
         throw 'Existing legacy or synchronized rules need a scoped merge. No changes made.'
     } else {
         $after = $block + $nl + $nl + $before

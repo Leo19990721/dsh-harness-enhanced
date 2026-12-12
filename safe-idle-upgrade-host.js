@@ -272,7 +272,7 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
       if (new Set(items.map(item => item.name)).size !== items.length) throw new Error('Each bundle name must be unique within the batch');
       items.sort((a, b) => Number(a.name === self.name) - Number(b.name === self.name));
       const granted = await approveEscalation({ requestedMode: 'danger-full-access', effectiveMode: policy.resolve({ session: agent.session }).mode, subject: 'plugin management operation',
-        justification: `${NAME} ${JSON.stringify({ action: 'install_bundle', enabled, items })}. Other chats can pause between steps. If needed, Windows Desktop requests one restart after the Desktop notice is rendered and drafts are clear. Eligible tasks resume in their original sessions via a plugin follow-up after restart or cancellation. Profile changes persist across sessions; installed Host code runs outside the workspace sandbox.`,
+        justification: `${NAME} ${JSON.stringify({ action: 'install_bundle', enabled, items })}. All chats including this one can pause between steps. If needed, Windows Desktop requests one restart after the Desktop notice is rendered and drafts are clear. Eligible tasks resume in their original sessions via a plugin follow-up after restart or cancellation. Profile changes persist across sessions; installed Host code runs outside the workspace sandbox.`,
       }, { approver, agent, callId: exec.callId, toolName: NAME, signal: callSignal });
       if (granted !== 'danger-full-access') throw new Error('Native plugin management approval was not granted');
       const { active: blockers } = await activity.sample(callSignal);
@@ -702,7 +702,7 @@ export function registerSafeIdleUpgradeHost(ctx, timing) {
     scope.effect(() => () => engine.dispose(), 'harness-enhanced: stop safe idle upgrade worker');
     scope.tools.register(defineTool({
       name: NAME,
-      description: 'Queue local plugin upgrades. Other chats pause between steps and resume. If required, Windows Desktop checkpoints eligible tasks and requests one safe restart after drafts and other work clear. Desktop notices do not start model turns. Use status to verify batch outcomes. Only the root can cancel a queued batch or a waiting restart.',
+      description: 'Queue local plugin upgrades. This and other chats can pause between steps and resume. If required, Windows Desktop checkpoints eligible tasks and requests one safe restart after drafts and other work clear. Desktop notices do not start model turns. Use status to verify batch outcomes. Only the root can cancel a queued batch or a waiting restart.',
       parameters: {
         action: { type: 'string', required: true, enum: ['install_bundle', 'status', 'cancel'] },
         paths: { type: 'array', items: { type: 'string' }, description: 'Absolute paths to already-downloaded local .tgz files; required for install_bundle.' },

@@ -2,10 +2,14 @@
 
 ## Windows 批量部署
 
+**给办公电脑装机，优先下载 [DSH 办公装机包](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/v0.1.23/dsh-office-0.1.23.zip)。** 先启动过一次官方 Desktop，再从托盘退出。将整个包解压到本机，双击 `setup-office.cmd`，一次配置办公插件、隔离浏览器和办公规则。它带齐四份增强插件、两份社区插件以及七份旧版回退包；缺失的间接依赖和浏览器工具仍可能需要联网。中途失败后可重跑。工作区授权、桌控和账户登录见[办公安装手册](docs/office-setup.md)。仅更新现有环境见[增量更新](docs/office-update.md)。
+
+以下是**只装插件**的维护入口：
+
 | 用途 | 参数 | 安装内容 |
 | --- | --- | --- |
-| **办公/领导推荐** | `-Profile office`（默认） | `dsh-toolbox-ui`、`dshmarket`；Harness Enhanced `0.1.22`、Toolbox Enhanced `0.1.9`、Windows MCP 增强版 `0.2.22`、Subscriptions Enhanced `0.4.40`。不安装手机远程。 |
-| **个人全量** | `-Profile full` | 办公 6 件套，再加 `ds-harness-remote` 和 Remote Enhanced `0.1.18`。 |
+| **办公/领导推荐** | `-Profile office`（默认） | `dsh-toolbox-ui`、`dshmarket`；Harness Enhanced `0.1.23`、Toolbox Enhanced `0.1.10`、Windows MCP 增强版 `0.2.23`、Subscriptions Enhanced `0.4.41`。不安装手机远程。 |
+| **个人全量** | `-Profile full` | 办公 6 件套，再加 `ds-harness-remote` 和 Remote Enhanced `0.1.20`。 |
 
 **先打开 Desktop 一次，等主界面加载完，再从右下角托盘彻底退出。** 可先查看[安装脚本](docs/install-plugins.ps1)和[共用脚本](docs/desktop-deploy-common.ps1)。不克隆仓库，直接在 Windows 自带的 **Windows PowerShell 5.1** 粘贴运行：
 
@@ -20,7 +24,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 `-ExecutionPolicy Bypass` 只作用于这次子进程，便于运行刚下载的脚本，不改系统策略。去掉 `-Install` 只下载并校验 `.tgz`；包存放在 `%USERPROFILE%\.dsh\plugin-packages`，安装后请保留。浏览器配置、桌控初始化和验收见[办公部署手册](docs/office-setup.md)；已有办公环境请用[增量更新指南](docs/office-update.md)，避免降级。
 
-只装本仓库的 Harness Enhanced 时，从 [v0.1.22 Release](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/v0.1.22) 下载 `local-dsh-harness-enhanced-0.1.22.tgz`（不要选 Source code），在「插件 → 添加插件」粘贴该 `.tgz` 的绝对路径。适配基准为 DSH `0.2.2-rc.5`。
+只装本仓库的 Harness Enhanced 时，从 [v0.1.23 Release](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/v0.1.23) 下载 `local-dsh-harness-enhanced-0.1.23.tgz`（不要选 Source code），在「插件 → 添加插件」粘贴该 `.tgz` 的绝对路径。适配 DSH `0.2.2-rc.5`、`0.3.0-rc.1`，后者仍是候选版。
 
 [办公版规则](docs/office-AGENTS.md)按需采用，用[更新脚本](docs/update-office-rules.ps1)管理公共区块。个人写作习惯、称呼和本机专属要求放在区块外，后续升级原样保留。
 
@@ -70,7 +74,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 长任务执行中，保留本轮用户消息（含插话和附件）、当前步骤注入的上下文、最近一批尚未读过的工具结果。可以在两条指令之间单独总结已完成的工作；每次选择完整的工具调用和结果，不拆开工具对。
 
-切出 Antigravity 等大窗口路由时，只有旧历史超过目标阈值才请原模型先压缩。跨服务商预压缩失败时由目标模型接手。原模型或目标模型一次放不下时，按历史长度和摘要窗口分段，逐段保留进度；达到预算要求就停止，超过 8 段的长历史也能在当轮继续；多条“已压缩”是分段成功记录。已超预算的目标请求遇到临时网络中断，按服务商策略仅补试失败段一次；仍失败时提示摘要故障，不重发已超预算的普通请求。Windows 用户请配合 Subscriptions Enhanced `0.4.40` 使用，恢复 Gemini 辅助会话的启动和完整文本交接。
+切出 Antigravity 等大窗口路由时，只有旧历史超过目标阈值才请原模型先压缩。跨服务商预压缩失败时由目标模型接手。原模型或目标模型一次放不下时，按历史长度和摘要窗口分段，逐段保留进度；达到预算要求就停止，超过 8 段的长历史也能在当轮继续；多条“已压缩”是分段成功记录。已超预算的目标请求遇到临时网络中断，按服务商策略仅补试失败段一次；仍失败时提示摘要故障，不重发已超预算的普通请求。Windows 用户请配合 Subscriptions Enhanced `0.4.41` 使用，恢复 Gemini 辅助会话的启动和完整文本交接。
 
 自动压缩和 `/compact` 会提示摘要模型单列当前授权、仅作记录的事项、已经撤销的要求和待验证的操作。压缩时保留原始消息前缀，按消息来源标记协作、调度、先前摘要及工具结果。恢复时优先遵循后到的真人指令，先核对结果不明的外部操作再继续。
 
@@ -92,7 +96,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 ## 插件升级时临时暂停其他会话
 
-从这个版本开始，用 `safe_idle_plugin_upgrade` 更新插件时，发起升级的会话先收尾。其他主会话做完当前步骤后暂停，安装结束就从同一轮继续。下一步会重新取得可用工具，能直接调用已生效的新版工具。期间发来的插话和排队消息仍由 DSH 按原投递方式处理。升级失败、取消或超时也会放行；你手动停止的任务保持停止。
+用 `safe_idle_plugin_upgrade` 更新插件时，发起会话和其他主会话都能在完整步骤后暂停，安装结束就从同一轮继续。长任务无须先结束，安装工具返回也不意味着插件已经生效。旧版升级器须由发起会话先收尾；需要实际退出 Desktop 时仍须等发起会话安全结束。下一步会重新取得可用工具，能直接调用已生效的新版工具。期间发来的插话和排队消息仍由 DSH 按原投递方式处理。升级失败、取消或超时也会放行；你手动停止的任务保持停止。
 
 `safe_idle_plugin_upgrade` 的 `install_bundle` 接收已下载的本地 `.tgz` 绝对路径，按原生权限核对整批安装包后返回批次 ID。每个 profile 同时只处理一批；Harness Enhanced 排在最后。每包安装前都要有连续 2 秒的安全窗口，默认最多等待 30 分钟。子任务和后台作业正常排空；主会话有自己的待办依赖时，只让对应会话继续处理，独立会话可以先在步骤之间暂停。归属不明时先放行所有会话。真正安装前仍须等执行中的请求、工具、子任务、作业及审批处理完。
 
@@ -122,18 +126,18 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 内置独立开关模块 `subagent-diagnostics`（默认启用）。监听运行期 `agent/error`、`agent/request-error`、`session/event`，按会话缓存脱敏且限长的失败摘要（必要时经 `sessionQuery` 只读兜底）；当子智能体因错误结束向父会话发送 `subagent-settled` 通知时，在原生 `agent/pre-step` 瀑布流中不可变追加路由、阶段、错误码、状态码及脱敏原因，不泄露令牌、密钥或长堆栈。
 
-同时维护按 Provider 维度的全局路由健康遥测，提供只读工具 `list_model_route_health` 巡检全部已注册 Provider 的实时模型清单及健康态（`healthy` / `no_models` / `failing` / `degraded` / `unknown`）。`subagent-models` 在新建会话写入可选模型清单时，既不再用旧缓存覆盖实时空列表，也会自动过滤近期认证或额度硬失败且未恢复的 Provider（仍保留父会话当前正在使用的路由）。
+同时维护按 Provider 维度的全局路由健康遥测，提供只读工具 `list_model_route_health` 巡检全部已注册 Provider 的实时模型清单及健康态（`healthy` / `no_models` / `failing` / `degraded` / `unknown`）。`subagent-models` 只将目录仍然提供的模型列为候选。自动模式优先排除近期认证或额度硬失败的服务商，父会话当前服务商不因健康分数而被排除。注销或主动清空目录后，迟到的旧查询不会复活原清单。
 
 ## 模型列表可见性过滤
 
-内置独立开关模块 `harness-enhanced-model-visibility`（`@local/dsh-harness-enhanced/model-visibility`，默认 `hiddenModels: {}`）。按服务商黑名单过滤 `ctx.llm.listModels(provider)` 的返回清单，覆盖原生 `deepseek-account`、`antigravity`、`codex` 等所有已注册服务商，隐藏不常用的旧模型并同步从子智能体自动发现中排除；所有未来新发布模型默认自动出现，不会被旧配置误藏。
+内置独立开关模块 `harness-enhanced-model-visibility`（`@local/dsh-harness-enhanced/model-visibility`，默认 `hiddenModels: {}`）。按服务商黑名单过滤 `ctx.llm.listModels(provider)` 的返回清单，覆盖原生 `deepseek-account`、`antigravity`、`codex` 等所有已注册服务商，隐藏不常用的旧模型并同步从子智能体自动发现中排除；模型目录变更按服务商合并刷新，注销前启动的慢查询不会把已清除的结果写回来。新发布模型在服务商自动模式下随目录出现；订阅设置的手动白名单、账号池限制、隐藏清单各自保留。在 `0.2.2-rc.5` 上，首次创建子智能体策略时读取可用模型，不改历史授权或已继承的范围。在 `0.3.0-rc.1` 上沿用原生实时授权，目录变化会影响后续发现和显式委派。打开原生手选时，名单就是授权上限；停用增强模块后恢复原生处理。
 
-过滤只作用于模型列表展示和自动发现，不拦截 `resolveModelInfo` 和 `stream`，已有会话或显式指定模型继续正常运行。可在 profile 的 `cordis.patch.yml` 中按服务商配置 `hiddenModels`（例如 `{ 'deepseek-account': ['deepseek-v4-pro'] }`），挂载和卸载恢复后自动触发 `llm/models-updated` 刷新界面模型选择器。
+过滤只作用于模型列表展示和自动发现，不拦截 `resolveModelInfo` 和 `stream`，不改变主会话所选模型。显式委派子智能体仍受宿主授权范围限制。可在 profile 的 `cordis.patch.yml` 中按服务商配置 `hiddenModels`（例如 `{ 'deepseek-account': ['deepseek-v4-pro'] }`），挂载和卸载恢复后自动触发 `llm/models-updated` 刷新界面模型选择器。
 
 ## 开发
 
-以 DSH `0.2.2-rc.5` 的原生接口为适配基准。侧栏只接续同一个按钮、同一个分组且可见行确实增加的展开操作；未识别的界面保持原生行为。消息恢复使用 `conversation.chat.turnTail` 和 Connection 所有者专用的只读路由，复用 Session 历史的原生读取方式，向客户端最多返回匹配的一条文字。插件只检查 25 万个事件以内的日志。会话尚未载入内存时，仅查找已确认采用当前格式、磁盘文件不超过 8 MiB 的记录；实际解压由 DSH 处理。
+按已安装的 DSH 原生接口区分两个版本。侧栏只接续同一个按钮、同一个分组且可见行确实增加的展开操作；未识别的界面保持原生行为。消息恢复使用 `conversation.chat.turnTail` 和 Connection 所有者专用的只读路由，复用 Session 历史的原生读取方式，向客户端最多返回匹配的一条文字。插件只检查 25 万个事件以内的日志。会话尚未载入内存时，仅查找已确认采用当前格式、磁盘文件不超过 8 MiB 的记录；实际解压由 DSH 处理。
 
-改完客户端源码后运行 `node build.mjs`。`pnpm test` 检查客户端生成结果和策略单测；Windows 上可运行 `pwsh -File tests/run-installed-compaction.ps1`，用已安装的 DSH 原生循环和热重载服务测试压缩、升级暂停和同轮恢复，不调用模型服务、不改当前 profile。`build-compaction.mjs` 按实装 DSH 的预设生成覆盖，替换压缩后端，并在原有目标工具入口提供明确委托指引。
+改完客户端源码后运行 `node build.mjs`。`pnpm test` 检查客户端生成结果和策略单测；Windows 上可运行 `pwsh -File tests/run-installed-compaction.ps1`，用已安装的 DSH 原生循环和热重载服务测试压缩、升级暂停和同轮恢复，不调用模型服务、不改当前 profile。`build-compaction.mjs` 检查实装声明，不再复制旧预设覆盖新版。`preset-overlay.js` 只替换四个内置预设内仍在启用的原生压缩后端和目标工具，保留原有设置、自定义实现和新版 `chat`。
 
 用 `pnpm pack --pack-destination .local-install` 生成安装包，在 DSH「插件 → 添加插件」粘贴 `.tgz` 的绝对路径。升级建议用 `safe_idle_plugin_upgrade`，方便查看同一批的安装结果。原生管理器或市场替换已启用的旧版本时，插件也会根据原生更新结果提示重启。需回退时通过原生管理器安装上一版已验收的包，再按提示重开。

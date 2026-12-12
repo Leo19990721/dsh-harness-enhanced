@@ -68,6 +68,18 @@ export async function observeUntil(promise, signal) {
   finally { signal.removeEventListener('abort', stop); }
 }
 
+function questionBlocker(projections, session) {
+  if (!projections) return;
+  try {
+    const read = projections.getProjections ?? projections.snapshot;
+    const state = read.call(projections, session, ['userQuestions']);
+    // Stopped units publish their last accepted prefix, not current state. A
+    // transition can even throw undefined, so check the error's presence.
+    if (state.meta?.userQuestions?.error || Object.hasOwn(state, 'error')) return 'question_check_failed';
+    if (state.values.userQuestions?.active.some(q => q.state === 'continued')) return 'question_continued';
+  } catch { return 'question_check_failed'; }
+}
+
 export function upgradeActivity(get, on, warn) {
   let revision = 0;
   const pulse = () => { revision++; };
@@ -78,7 +90,7 @@ export function upgradeActivity(get, on, warn) {
   let activeHolds;
   let gate;
   const paused = new Map();
-  const peer = (agent, rootId) => agent.id !== rootId && agent.session.header.origin === undefined && agent.status === 'running';
+  const runningRoot = agent => agent.session.header.origin === undefined && agent.status === 'running';
   function releaseSteps(id = gate?.id) {
     if (!gate || gate.id !== id) return;
     const window = gate;
@@ -88,7 +100,7 @@ export function upgradeActivity(get, on, warn) {
     pulse();
   }
 
-  async function beforeSelection(window, { agent, signal }) {
+  function beforeSelection(window, { agent, signal }) {
     if (gate !== window || !window.targets.has(agent) || signal.aborted) return;
     // The loop may have claimed steering between step/end and selection. Never
     // park the first step, an in-flight tool or a second reader for this agent.
@@ -101,45 +113,87 @@ export function upgradeActivity(get, on, warn) {
       const { promise, resolve } = Promise.withResolvers();
       paused.set(agent, { seq: agent.session.seq, signal, resume: resolve });
       pulse();
-      try { await observeUntil(promise, signal); }
-      finally { paused.delete(agent); pulse(); }
-      return;
+      return observeUntil(promise, signal).finally(() => { paused.delete(agent); pulse(); });
     }
   }
 
-  function watchSelections(window) {
-    // agent/pre-step is too late: both the declarations and the executable
-    // registrations have already been captured. Use Cordis's read waterfall
-    // only on the loop's own tools reference; never replace the shared service.
-    return on('internal/get', (ctx, key, _error, next) => {
-      const tools = next();
-      if (key !== 'tools' || !ctx.fiber?.provisions || ![...ctx.fiber.provisions].some(row => row.name === 'agentLoop')) return tools;
-      return new Proxy(tools, {
+  // Never replace the shared service. Keep the traced Cordis receiver and
+  // intercept only reads by the AgentLoop fiber, not by plugins/tools.
+  function loopRead(key, method, invoke) {
+    return (ctx, name, _error, next) => {
+      const service = next();
+      if (name !== key || !service || !ctx.fiber?.provisions || ![...ctx.fiber.provisions].some(row => row.name === 'agentLoop')) return service;
+      return new Proxy(service, {
         get(target, prop) {
           const value = Reflect.get(target, prop, target);
           if (typeof value !== 'function') return value;
-          // Preserve Cordis's traced receiver for native and PTC dispatch.
-          if (prop !== 'resolve') return value.bind(target);
-          return async input => {
-            await beforeSelection(window, input);
-            input.signal.throwIfAborted();
-            return value.call(target, input);
-          };
+          if (prop !== method) return value.bind(target);
+          return input => invoke(ctx, input, value.bind(target));
         },
       });
-    });
+    };
+  }
+
+  function useCapturedStep(loop, { agent, signal, toolStep }, captured) {
+    // The loop keeps its original step in a local variable until execute().
+    // Pair the exact capture used by assemble (including PTC's pinned SDK)
+    // with that batch only. Agent ownership survives the upgrader's own HMR.
+    const off = agent.ctx.on('internal/get', loopRead('tools', 'execute', (ctx, batch, execute) => {
+      if (batch.toolStep !== toolStep) return execute(batch);
+      if (ctx !== loop || batch.agent !== agent || batch.signal !== signal) throw new Error('Resumed tool step owner changed');
+      return execute({ ...batch, toolStep: captured });
+    }));
+    const stop = agent.ctx.on('session/event', (session, event) => {
+      if (session === agent.session && (event.type === 'step/end' || event.type === 'turn/end')) {
+        off(); stop();
+      }
+    }, { global: true });
+  }
+
+  function watchSelections(window) {
+    // The asynchronous executor resolves before assembly. Registry hosts
+    // instead synchronously capture, then await assembly before agent/pre-step.
+    // Without a supported boundary there is no hold: wait for natural idle.
+    const tools = get('tools');
+    if (typeof tools?.resolve === 'function') {
+      return on('internal/get', loopRead('tools', 'resolve', async (_ctx, input, resolve) => {
+        await beforeSelection(window, input);
+        input.signal.throwIfAborted();
+        return resolve(input);
+      }));
+    }
+    if (typeof tools?.getAll !== 'function' || typeof tools.execute !== 'function') return;
+    return on('internal/get', loopRead('systemPrompt', 'assemble', async (ctx, input, assemble) => {
+      const { agent, toolStep, signal } = input;
+      const ToolStep = toolStep?.constructor;
+      if (!agent || !signal || toolStep?.agent !== agent || typeof ToolStep?.capture !== 'function'
+        || typeof agent.ctx?.on !== 'function' || typeof ctx.get('tools')?.execute !== 'function') return assemble(input);
+      const hold = beforeSelection(window, input);
+      if (!hold) return assemble(input);
+      await hold;
+      signal.throwIfAborted();
+      // Capture again only after a hold, before any prompt provider runs.
+      // Do not change the registry, the original step, or the native guards.
+      const captured = ToolStep.capture(ctx.tools, agent);
+      useCapturedStep(ctx, input, captured);
+      return assemble({ ...input, toolStep: captured });
+    }));
   }
 
   function coordinate(batch, blockers, restart = false) {
     const roster = agents();
-    const targets = new Set(roster.filter(agent => peer(agent, batch.rootId)));
+    // The queue tool has returned by step/end. Its caller can yield exactly
+    // like another root for installation, without ending its turn or goal.
+    // A true restart still requires the initiating session to finish.
+    const targets = new Set(roster.filter(agent => runningRoot(agent) && (!restart || agent.id !== batch.rootId)));
     // During a hot install only the dependent root must keep draining child
     // work or jobs. Unknown ownership and process exit need a clear roster.
     for (const { reason, sessionId, agentId } of blockers) {
+      if (!sessionId && !agentId) return releaseSteps(batch.id);
       const owner = get('agents').get(sessionId ?? agentId);
       if (!owner) return releaseSteps(batch.id);
       if (reason === 'agent_busy' || reason === 'inbox_next_turn' || reason === 'inbox_next_step') {
-        if (peer(owner, batch.rootId)) continue;
+        if (runningRoot(owner) && (!restart || owner.id !== batch.rootId)) continue;
         if (owner.session.header.origin !== 'subagent') return releaseSteps(batch.id);
       }
       if (restart) return releaseSteps(batch.id);
@@ -159,7 +213,7 @@ export function upgradeActivity(get, on, warn) {
     }
     const window = { id: batch.id, targets, restart };
     window.off = watchSelections(window);
-    gate = window;
+    if (window.off) gate = window;
   }
 
   on('agent/status', ({ status }) => { if (status === 'running') pulse(); }, { global: true });
@@ -176,9 +230,18 @@ export function upgradeActivity(get, on, warn) {
   for (const name of ['agent/inbox/inserted', 'agent/created', 'agent/disposed', 'workspace/session-archived', 'workspace/session-unarchiving']) {
     on(name, pulse, { global: true });
   }
-  on('subagent/start', ({ local, runId, parentSessionId, id }) => {
+  on('subagent/start', ({ local, runId, parentSessionId }) => {
     pulse();
-    if (local === false) external.set(runId, { parentSessionId, id });
+    if (local !== false) return;
+    // parentSessionId names the durable creator, not necessarily the tree
+    // root. Resolve while the creator is resident, and pin this run only.
+    // A backend's external id is not a local Agent identity.
+    let owner;
+    try {
+      const creator = get('agents').get(parentSessionId);
+      if (creator) owner = get('agents').get(rootOf(creator, get));
+    } catch { /* An unknown owner blocks installation, but no root may be frozen. */ }
+    external.set(runId, owner);
   }, { global: true });
   on('subagent/end', ({ runId }) => { external.delete(runId); pulse(); }, { global: true });
   for (const event of REMOTE_REASONS.keys()) {
@@ -207,8 +270,8 @@ export function upgradeActivity(get, on, warn) {
           && agent.session.header.origin === 'subagent' && stoppedWithInbox(agent.session);
         if (!waiting && !stopped && nextTurn.length) add('inbox_next_turn', agent.id);
         if (!waiting && !stopped && nextStep.length) add('inbox_next_step', agent.id);
-        const questions = projections?.snapshot(agent.session, ['userQuestions']).values.userQuestions;
-        if (questions?.active.some(question => question.state === 'continued')) add('question_continued', agent.id);
+        const reason = questionBlocker(projections, agent.session);
+        if (reason) add(reason, agent.id);
       }
       if (typeof agent.runMaintenance !== 'function') add('agent_maintenance_unavailable', agent.id);
       if (agent.status === 'idle' && !held?.has(agent)) {
@@ -220,7 +283,7 @@ export function upgradeActivity(get, on, warn) {
       if (tree === 'pending') add('subagent_work', agent.id);
       if (tree === 'failed') add('subagent_check_failed', agent.id);
     }
-    for (const { parentSessionId, id } of external.values()) add('subagent_work', parentSessionId, id);
+    for (const owner of external.values()) add('subagent_work', roster.includes(owner) ? owner.id : undefined);
     const jobs = get('jobs');
     const liveJobs = new Map(observedJobs);
     if (typeof jobs?.list === 'function') {
@@ -333,12 +396,13 @@ export function upgradeActivity(get, on, warn) {
   // input is safe for an install, but not for closing the Desktop process.
   function safeRoster(roster) {
     const terminals = get('terminalController');
+    const projections = get('sessionProjections');
     return !activeHolds && !management.size && typeof get('jobs')?.list === 'function' && typeof terminals?.list === 'function'
       && typeof get('typertGateway')?.getPendingRemoteEvents === 'function'
-      && typeof get('subagents')?.waitForTreeWork === 'function' && typeof get('sessionProjections')?.snapshot === 'function'
+      && typeof get('subagents')?.waitForTreeWork === 'function' && typeof (projections?.getProjections ?? projections?.snapshot) === 'function'
       && roster.every(agent => !agent.inbox.nextTurn.length && !agent.inbox.nextStep.length
         && !terminals.list(agent.id).some(terminal => terminal.state === 'running')
-        && !get('sessionProjections').snapshot(agent.session, ['userQuestions']).values.userQuestions?.active.some(q => q.state === 'continued'));
+        && !questionBlocker(projections, agent.session));
   }
   function restartSteps(ticket) {
     if (ticket === undefined || ticket !== revision || (gate && !gate.restart)) return;

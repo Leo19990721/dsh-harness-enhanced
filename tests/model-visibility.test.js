@@ -7,6 +7,7 @@ import {
   MODEL_VISIBILITY_WRAPPER_SYMBOL,
   name,
   normalizeHiddenModels,
+  isModelHidden,
 } from '../model-visibility-host.js';
 import {
   apply as applySubagentModels,
@@ -57,6 +58,7 @@ function createFakeContext({ providers = [], modelsByProvider = {}, usePrototype
     emitted,
     get(key) {
       if (key === 'llm') return llm;
+      if (key === 'subagentModelSelection') return { config: { enabled: { get: () => false }, allowedModels: { get: () => [] } } };
       return undefined;
     },
     effect(fn) {
@@ -337,12 +339,17 @@ test('restores prototype-inherited listModels, handles hot-reload overlap, chain
   assert.equal(Boolean(ctx.llm.listModels[MODEL_VISIBILITY_WRAPPER_SYMBOL]), true);
   assert.deepEqual(await ctx.llm.listModels('codex'), [{ id: 'gpt-6.2-sol' }]);
 
+  assert.equal(isModelHidden(ctx.llm, 'codex', 'old-a'), true);
+  assert.equal(isModelHidden(ctx.llm, 'codex', 'old-b'), true);
+  assert.equal(isModelHidden(ctx.llm, 'other', 'old-b'), false);
   // Simulate hot-reload: older instance unloads while newer instance stays active.
   dispose1();
   // Calling dispose1 again must be a safe no-op.
   dispose1();
   assert.deepEqual(await ctx.llm.listModels('codex'), [{ id: 'old-a' }, { id: 'gpt-6.2-sol' }]);
 
+  assert.equal(isModelHidden(ctx.llm, 'codex', 'old-a'), false);
+  assert.equal(isModelHidden(ctx.llm, 'codex', 'old-b'), true);
   // Unload newer instance: prototype method must be restored with no lingering own shadow.
   dispose2();
   assert.equal(Object.hasOwn(ctx.llm, 'listModels'), false);
@@ -362,11 +369,13 @@ test('restores prototype-inherited listModels, handles hot-reload overlap, chain
     return rows.map(row => ({ ...row, tagged: true }));
   };
   extCtx.llm.listModels = thirdPartyWrapper;
+  assert.equal(isModelHidden(extCtx.llm, 'codex', 'old-a'), true);
 
   assert.deepEqual(await extCtx.llm.listModels('codex'), [{ id: 'gpt-6.2-sol', tagged: true }]);
 
   // Unloading our plugin must NOT clobber thirdPartyWrapper, while turning our wrapper into a transparent pass-through.
   extCtx.dispose();
+  assert.equal(isModelHidden(extCtx.llm, 'codex', 'old-a'), false);
   assert.equal(extCtx.llm.listModels, thirdPartyWrapper);
   assert.deepEqual(await extCtx.llm.listModels('codex'), [
     { id: 'old-a', tagged: true },

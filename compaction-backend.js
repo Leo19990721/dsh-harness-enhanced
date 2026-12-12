@@ -2,7 +2,7 @@
 // This small entry point can start the stock backend even if the policy fails to load.
 import BasicCompactionEngine from '@deepseek-ai/dsh-compaction-basic';
 
-// The documented summarize hook owns only the auxiliary call. rc.5's
+// The documented summarize hook owns only the auxiliary call. The native
 // region transaction still owns validation, shrink checks, framing and storage.
 async function summarize(ctx, config, input, agent, signal, { BlockAssembler, contentHasImage, LlmError }, summaryMessages) {
   const latest = agent.session.requestHeader()?.config;
@@ -60,9 +60,11 @@ export async function apply(ctx, { enhanced = true, ...config } = {}) {
         await manual;
         return;
       }
-      const [{ installCompaction }, sessionApi, compactionApi] = await Promise.all([
+      const [{ installCompaction }, session, compactionApi] = await Promise.all([
         import('./compaction.js'), import('@deepseek-ai/dsh-session'), import('@deepseek-ai/dsh-compaction'),
       ]);
+      // Request header equality moved with the Session Store, not the event types.
+      const sessionApi = typeof session.headerEquals === 'function' ? session : await import('@deepseek-ai/dsh-session-store');
       // Both paths use the same summarizer. The command retains its native
       // settings; only the isolated automatic engine uses the smaller cap.
       manual = ctx.plugin(GovernedCompaction, { ...config, auto: false });

@@ -348,7 +348,7 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
 
   function ledger() {
     const profileDir = options.profileDir ?? get('profileContext')?.dir;
-    return getProfileLedger(profileDir, ctx?.root ?? ctx);
+    return getProfileLedger(profileDir, ctx?.[Symbol.for('cordis.root')] ?? ctx?.root ?? ctx);
   }
 
   function resolveCaller(exec, { requireRoot = false } = {}) {

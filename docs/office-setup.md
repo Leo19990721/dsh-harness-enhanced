@@ -1,90 +1,55 @@
 # DSH 办公电脑安装手册
 
-默认安装办公 6 件套：`dsh-toolbox-ui`、`dshmarket`，加上 Harness Enhanced `0.1.22`、Toolbox Enhanced `0.1.9`、Windows MCP 增强版 `0.2.22`（支持重启保留各会话「AI 控制电脑」开关及子代理继承授权）、Subscriptions Enhanced `0.4.40`。办公版不装手机远程。已有办公环境请走[增量更新](office-update.md)，别用首次安装覆盖较新的版本。
+## 1. 准备电脑
 
-## 1. 先启动一次 Desktop
+使用要办公的 Windows 账户安装官方 DeepSeek Harness Desktop，打开一次，等主界面加载完，再从右下角托盘菜单彻底退出。只关窗口会留在托盘。已有办公环境也可直接用同一入口增量更新。仅更新插件而不处理浏览器和规则时，见[在线增量更新](office-update.md)。
 
-安装官方 DeepSeek Harness Desktop。**打开一次，等主界面加载完，再从右下角托盘菜单彻底退出。** 这次启动会创建 `profiles\desktop\package.json` 和 `profiles\desktop\cordis.patch.yml`；只关主窗口会留在托盘，安装脚本会提示退出。
+## 2. 解压后双击安装
 
-如果电脑需要代理访问 GitHub、npm 或 PyPI，先打开单位允许的 Clash Party 等代理。Clash Party 可在设置里开启「开机自启」，确认已选有效节点、已开启「系统代理」，并在重启后确认两项仍生效。连不上时先检查订阅、节点和系统代理，再重试失败的一步。只用 DeepSeek/EPAI 的电脑跳过第 4 步。
+下载 [DSH 办公装机包](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/v0.1.23/dsh-office-0.1.23.zip)，**完整解压到本机**，双击 `setup-office.cmd`。不需要管理员权限、Git 或全局 Node。请勿从压缩包内直接运行，也不要把旧电脑的账号、浏览器目录或 `.dsh` 整份复制过来。
 
-## 2. 安装办公插件和浏览器工具
+一次处理三个独立项目：
 
-在 Windows 自带的 **Windows PowerShell 5.1** 粘贴运行，不用管理员权限，也不用安装 Git、全局 Node 或 npm。可先查看[插件安装脚本](install-plugins.ps1)、[Playwright 配置脚本](setup-playwright-office.ps1)和[共用脚本](desktop-deploy-common.ps1)。
+- **办公插件**：随包带有 Harness Enhanced `0.1.23`、Toolbox Enhanced `0.1.10`、Windows MCP `0.2.23`、Subscriptions Enhanced `0.4.41`。另需 `dsh-toolbox-ui`、`dshmarket`。不装手机远程插件，不替换 Desktop。适配 `0.2.2-rc.5` 和 `0.3.0-rc.1`；后者仍属候选版，不要为了安装办公插件而先升级主程序。
+- **浏览器工具**：首次安装使用已验证的 Playwright MCP `0.0.87`，不替换现有可用版本。优先已有 Chrome，其次 Edge。默认无头运行，使用独立的办公浏览器目录，不读取日常 Chrome 登录态。尊重自行配置及停用选择。
+- **办公规则**：安装[基础规则](office-AGENTS.md)，个人习惯写在托管区块外。脚本检查区块，原文件有变化时先备份；发现历史手改、其他同步源或区块异常时保留原件。
 
-```powershell
-$ErrorActionPreference = 'Stop'
-$base = 'https://raw.githubusercontent.com/Leo19990721/dsh-harness-enhanced/main/docs'
-$setup = Join-Path $env:TEMP ('dsh-office-' + [Guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $setup | Out-Null
-foreach ($file in 'install-plugins.ps1', 'setup-playwright-office.ps1', 'desktop-deploy-common.ps1') {
-    Invoke-WebRequest -UseBasicParsing -Uri "$base/$file" -OutFile (Join-Path $setup $file)
-}
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'install-plugins.ps1') -Install -Profile office
-$pluginExit = $LASTEXITCODE
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'setup-playwright-office.ps1')
-$playwrightExit = $LASTEXITCODE
-if ($pluginExit -ne 0 -or $playwrightExit -ne 0) {
-    throw "请按上方报错重试失败项（插件退出码：$pluginExit，Playwright 退出码：$playwrightExit）。"
-}
-```
+六个插件归档都在 `bundles` 内。缺少社区插件时使用 `dsh-toolbox-ui 1.16.1`、`dshmarket 1.88.1`，已有可用版本不强换。缺失的间接依赖、首次安装浏览器工具仍可能需要联网。安装器优先复用本机缓存，再读随包介质，两者均不可用时才尝试从 GitHub 或 npm 下载对应版本。安装脚本按固定发布摘要、大小、名称和版本检查。保留 `DSH_HOME` 下的 `plugin-packages`，未设置 `DSH_HOME` 时默认 `%USERPROFILE%\.dsh`。
 
-`-ExecutionPolicy Bypass` 仅对本次子进程生效，不改系统执行策略。如需指定自定义 Desktop 安装目录，可分别给两条命令加 `-DesktopInstallDir`，传软件目录（含 `DeepSeek Harness.exe`），不要填 profile 目录。
-
-安装脚本先核对 GitHub Release SHA-256、已发布的 `.sha256` 和包清单；固定校验值如下：Harness Enhanced `v0.1.22` 为 `db0d20e017d53c1a8a60b52bb02e4efdff5e8eb1579232a58dfa7716e47b47bd`（`143,043` 字节），Windows MCP 增强版 `v0.2.22` 为 `74dc02cb20896a9390ab52233e390577319a71dde2ac297c6b5e058395f0046c`（`118,577` 字节），Subscriptions Enhanced `v0.4.40` 按 GitHub Release API 摘要及 `.sha256` 校验；全量模式附带的 Remote Enhanced `v0.1.18` 为 `e6711186756a984338984bc8c7caec05187d28035fc57f2baaf5b0c0a148402b`（`87,575` 字节）。请保留 `%USERPROFILE%\.dsh\plugin-packages` 里的 `.tgz`，后续更新会用到。Playwright 优先使用电脑上已有的 Chrome，找不到时用 Microsoft Edge，不下载额外浏览器；它单独使用 `%USERPROFILE%\.dsh\browser-profiles\playwright`，不会共用日常浏览器登录态。脚本保留已有的 `playwright` 配置。
+**中途断网时**，确认办公网络或单位允许的代理可用后，再双击同一个入口。脚本会复用通过校验的介质，跳过不需变更的插件，不把新版降成旧版。同名文件不符、旧包冲突或本机定制需要人工判断时，按具体提示处理；不要清空使用者目录。
 
 <details>
-<summary>手工分步安装</summary>
+<summary>只处理其中一项，或 Desktop 安装在自定义位置</summary>
 
-1. 只运行上面从 `$ErrorActionPreference` 到下载循环结束的部分。再运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'install-plugins.ps1')`，先将 `.tgz` 校验到固定目录。
-2. 保持 Desktop 退出。将下列命令保存为同目录的 `manual-install.ps1`（UTF-8 有 BOM），运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'manual-install.ps1')`。它会先规范化空白补丁，再用官方 `dsh.cmd` 装社区包和增强包。任一命令失败，先处理报错。
+从解压目录打开 Windows PowerShell 5.1，按需选择一行。最后一行仅作浏览器配置自检，不安装、不重启、不打开网页。
 
-   ```powershell
-   $ErrorActionPreference = 'Stop'
-   . (Join-Path $PSScriptRoot 'desktop-deploy-common.ps1')
-   $desktop = Get-DesktopInstallDir
-   $dshHome = Get-DshHome
-   $patch = Get-DesktopPatchPath $dshHome
-   $null = Invoke-DesktopPatch -DesktopRoot $desktop -Path $patch -Action Normalize
-   $cli = Join-Path $desktop 'resources\runtime\cli\bin\dsh.cmd'
-   $pkgs = Join-Path $dshHome 'plugin-packages'
-   & $cli plugin --profile desktop add --ignore-scripts dsh-toolbox-ui dshmarket
-   if ($LASTEXITCODE -ne 0) { throw '社区插件安装失败。' }
-   $archives = @(
-       (Join-Path $pkgs 'local-dsh-harness-enhanced-0.1.22.tgz'),
-       (Join-Path $pkgs 'dsh-toolbox-enhanced-0.1.9.tgz'),
-       (Join-Path $pkgs 'dsh-windows-mcp-0.2.22.tgz'),
-       (Join-Path $pkgs 'dsh-subscriptions-enhanced-0.4.40.tgz')
-   )
-   & $cli plugin --profile desktop add --ignore-scripts @archives
-   if ($LASTEXITCODE -ne 0) { throw '增强插件安装失败。' }
-   ```
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup-office.ps1 -DesktopInstallDir 'D:\Apps\DeepSeek Harness'
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install-plugins.ps1 -Profile office -Install
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup-playwright-office.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\update-office-rules.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\setup-playwright-office.ps1 -Check
+```
 
-   如改用 `.cmd`，用 **UTF-8 无 BOM** 保存，开头写 `@echo off`、`setlocal DisableDelayedExpansion`、`chcp 65001 >nul`，每次调用 `dsh.cmd` 加 `call`，路径用双引号。安装完手动重开 Desktop，不在脚本里启动它。
-3. 仍保持 Desktop 退出，运行上面的 `setup-playwright-office.ps1`。脚本在 `%USERPROFILE%\.dsh\tools\playwright-mcp` 用 Desktop 自带 Node/pnpm 安装 `@playwright/mcp`，检查 `cli.js --help`，再把 `id: mcp-playwright` 加到 `cordis.patch.yml` 的 `insert` 列表中。它会把纯 `[]` 或 `- insert: []` 转成块序列，并保留原注释和其他项。**先完成这步再点桌控的「下载并安装」**：旧版桌控会直接追加补丁，带注释的单独 `[]` 会让追加后的 YAML 无法加载。
+`-DesktopInstallDir` 填包含 `DeepSeek Harness.exe` 的实际程序目录，不是 `profiles`。`-ExecutionPolicy Bypass` 只作用于这次进程，不改变系统设置。插件脚本去掉 `-Install` 仅校验、暂存四份包。只装插件的在线命令见[仓库说明](https://github.com/Leo19990721/dsh-harness-enhanced#windows-批量部署)。
 
 </details>
 
-## 3. 建工作区，启用桌面控制
+## 3. 打开 Desktop
 
-1. 按需启用[办公规则](office-AGENTS.md)。按[增量更新第 3 步](office-update.md#第-3-步同步办公版全局规则agentsmd)将规则文件和[更新脚本](update-office-rules.ps1)放在一起执行。个人习惯写在托管区外，后续只更新办公区块。已有模型、API Key 和登录态保留。
-2. 手动打开 Desktop。在左侧工作区列表选择「添加工作区」，新建或选定一个专门的办公目录，选中该工作区后开新会话。将新会话默认权限设为 **「工作区内修改」**（`workspace-write`，越界须审批），并在输入框旁确认当前会话也选了这一档。
-3. 在「插件」页打开 **Windows MCP**，首次点击「下载并安装」会拉取 `uv`、由 `python-build-standalone` 发布的 Python 3.14，以及 PyPI 依赖。等安装完成后，**从右下角托盘彻底退出 Desktop，再手动打开**，然后在办公工作区的会话开启「AI 控制电脑」。仅关闭窗口或刷新页面不算重启。
+1. 添加专门的办公工作区，选择「工作区内修改」（`workspace-write`），核对当前会话及新会话默认权限。保留使用者原有模型、登录和密钥。
+2. **需要桌控时**，在「插件 → Windows MCP」按提示下载运行环境。首次会访问 Python 运行时和 PyPI。待安装完成，从托盘退出再打开，按实际需要开启「AI 控制电脑」。未开启时工具不出现是正常的。
+3. 账号登录、验证码、原生审批留给本人；插件安装完成不会替用户开权限。
 
 ## 4. 需要 Google 时再装 agy
 
-只用 DeepSeek/EPAI、无需 Google 的电脑不用装 `agy.exe`，可避开约 12 秒的 CLI 探测。使用 Google Antigravity 时，先确认 `%LOCALAPPDATA%\agy\bin\agy.exe`；已存在就跳过。缺失时，从 [Google 官方页面](https://antigravity.google/cli) 获取安装脚本；也可下载官方脚本，先查看再运行：
+只用 DeepSeek/EPAI 可跳过。先检查 `%LOCALAPPDATA%\agy\bin\agy.exe`；缺失时从 [Google 官方 CLI 页面](https://antigravity.google/cli) 获取并核对安装程序。安装还需访问 `antigravity-cli-auto-updater-*.run.app` 和 `storage.googleapis.com`。Google 网络异常只影响这一项，可继续其他配置。
 
-```powershell
-$agySetup = Join-Path $env:TEMP 'antigravity-install.ps1'
-Invoke-WebRequest -UseBasicParsing -Uri 'https://antigravity.google/cli/install.ps1' -OutFile $agySetup -ErrorAction Stop
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File $agySetup
-```
+打开「设置 → 模型 → 订阅账号 → Google Antigravity」，用官方授权页登录。网络刚恢复时先等一次后台检测，再看管理页状态；无需重复登录。额度未知先查连接，不要当作余额耗尽。
 
-安装还要访问 `antigravity-cli-auto-updater-*.run.app` 和 `storage.googleapis.com`。任一站点连不上时，检查代理是否能访问这些域名；失败只延后 Google，办公插件、浏览器工具和 DeepSeek/EPAI 照常配置。代理后开时，订阅增强会重新检测并恢复可用模型；若仍没恢复，先确认代理连通，再手动重开 Desktop。安装成功后，在「设置 → 模型 → 订阅账号 → Google Antigravity」点「登录」，用官方授权页完成，不在终端里启动 `agy` 登录。
+## 5. 现场验收
 
-## 5. 三项验收
-
-- **浏览器**：在办公工作区让 AI 使用 Playwright 打开 `https://example.com/`，能读出页面标题 `Example Domain`。
-- **桌控**：重启后开启「AI 控制电脑」，让 AI 读取桌面窗口列表，确认工具可用。
-- **权限**：在「工作区内修改」下，让 AI 尝试对事先选定、工作区外的空测试文件执行写入，或运行一个应被拦截的测试命令。如弹出审批则点拒绝（Google Antigravity 会由策略自动拦截、不弹审批），确认没有越界写入、AI 仍能用正文解释拦截原因并继续回复。无需拿真实文件做测试。
+- **插件**：核对六个包实际版本、原有启用选择以及运行状态。已要求重启时要在重开后再验；仅看安装成功不算通过。
+- **浏览器**：请助手用 Playwright 打开 `https://example.com/`，确认读取到 `Example Domain`。自检只能证明配置存在，网页操作才能证明可用。
+- **桌控**：确需且已获授权时，用桌控读取窗口列表。无此需求不启用。
+- **权限**：在测试工作区内新建并回读一个临时文件。不要用真实业务资料测试越界写入；需要验证审批时，使用单独的空白测试文件，拒绝申请后确认未被写入。

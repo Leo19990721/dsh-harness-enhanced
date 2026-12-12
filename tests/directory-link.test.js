@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { createServer, request } from 'node:http';
+import { Socket } from 'node:net';
 import { win32 } from 'node:path';
 import test from 'node:test';
-import { openWindowsDirectory, registerDirectoryLinkHost } from '../directory-link-host.js';
+import { localBrowser, openWindowsDirectory, registerDirectoryLinkHost } from '../directory-link-host.js';
 import { DIRECTORY_LINK_PATH, DIRECTORY_LINK_HEADER, localWindowsPath, parseLegacyFileLink } from '../local-link-path.js';
 
 const path = 'D:\\个人\\Docs, old=1\\100% # sample';
@@ -28,7 +29,7 @@ function mount(open, t) {
   let route, cleanup;
   const browserPeer = { principal: { kind: 'owner' } };
   registerDirectoryLinkHost({ inject(keys, apply) {
-    assert.deepEqual(keys, ['connection', 'webServer']);
+    assert.deepEqual(keys.slice(0, 2), ['connection', 'webServer']);
     apply({
       effect(register) { cleanup = register(); },
       webServer: { register(spec) { route = spec; return () => { route = undefined; }; } },
@@ -86,6 +87,40 @@ test('Host accepts only exact POST, same-origin browser Owner and genuine loopba
   assert.equal((await send(base, { path: '\\\\nas\\share' })).status, 400);
   assert.equal((await send(base, 'x'.repeat(25 * 1024))).status, 413);
   assert.deepEqual(seen.map(x => [x.target, x.inspect, x.signal.aborted]), [[path, false, false], [path, false, false]]);
+});
+
+test('local admission fails closed on missing authority, revoked owners and split in-process Peers', () => {
+  const browserPeer = { id: 'fixture', principal: { kind: 'owner' }, signal: new AbortController().signal };
+  const socket = new Socket();
+  Object.defineProperties(socket, { localAddress: { value: '::1' }, remoteAddress: { value: '::ffff:127.0.0.1' } });
+  const req = { socket, headers: { host: '[::1]', [DIRECTORY_LINK_HEADER]: '1' } };
+  const admit = () => ({ peer: browserPeer });
+  assert.equal(localBrowser(req, { browserPeer, admit }), true);
+  for (const connection of [
+    { browserPeer, admit, authentication: {} },
+    { browserPeer, admit: () => ({ peer: { ...browserPeer } }) },
+    { browserPeer, admit: () => ({ rejection: 401, peer: browserPeer }) },
+    { browserPeer, admit: () => { throw new Error('not injected'); } },
+    { browserPeer },
+  ]) assert.equal(localBrowser(req, connection), false);
+  browserPeer.principal.kind = 'guest';
+  assert.equal(localBrowser(req, { browserPeer, admit }), false);
+  browserPeer.principal.kind = 'owner';
+  browserPeer.signal = AbortSignal.abort();
+  assert.equal(localBrowser(req, { browserPeer, admit }), false);
+});
+
+test('request source checks reject non-sockets and either non-loopback endpoint before admission', () => {
+  const headers = { host: 'localhost', [DIRECTORY_LINK_HEADER]: '1' };
+  let calls = 0;
+  const connection = { admit() { calls++; return { rejection: 401 }; } };
+  assert.equal(localBrowser({ headers, socket: { localAddress: '::1', remoteAddress: '::1' } }, connection), false);
+  for (const [local, remote] of [['192.0.2.2', '::1'], ['::1', '192.0.2.2']]) {
+    const socket = new Socket();
+    Object.defineProperties(socket, { localAddress: { value: local }, remoteAddress: { value: remote } });
+    assert.equal(localBrowser({ headers, socket }, connection), false);
+  }
+  assert.equal(calls, 0);
 });
 
 test('unload unregisters and aborts a pending directory operation', async t => {

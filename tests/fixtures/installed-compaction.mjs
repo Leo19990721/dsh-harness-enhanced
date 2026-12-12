@@ -23,13 +23,17 @@ registerHooks({ resolve(specifier, context, nextResolve) {
   return nextResolve(specifier, context);
 } });
 const fromDsh = name => import(pathToFileURL(require.resolve(`@deepseek-ai/${name}`)).href);
-const [cordis, loader, llm, sessions, projections, prompt, tools, executor, agents, loop, meter,
+const [cordis, loader, llm, projections, prompt, tools, agents, loop, meter,
   commands, presets, retry, boot, include] = await Promise.all([
-  'cordis', 'cordis-plugin-loader', 'dsh-llm', 'dsh-session', 'dsh-session-projection', 'dsh-system-prompt',
-  'dsh-tools', 'dsh-tool-executor-native', 'dsh-agent', 'dsh-agent-loop', 'dsh-token-meter',
+  'cordis', 'cordis-plugin-loader', 'dsh-llm', 'dsh-session-projection', 'dsh-system-prompt',
+  'dsh-tools', 'dsh-agent', 'dsh-agent-loop', 'dsh-token-meter',
   'dsh-commands', 'dsh-agent-preset-registry', 'dsh-llm-retry', 'dsh-app-boot', 'cordis-plugin-include',
 ].map(fromDsh));
-assert.equal(boot.getDshRuntimeVersion(), '0.2.2-rc.5');
+const runtime = require('./package.json');
+assert.equal(runtime.name, '@deepseek-ai/dsh-desktop-runtime');
+assert.equal(boot.getDshRuntimeVersion(), runtime.version);
+assert.equal(require('@deepseek-ai/dsh/package.json').version, runtime.version);
+console.log(`Installed DSH ${runtime.version}`);
 const text = value => [{ type: 'text', text: value }];
 const user = value => llm.createUserMessage({ source: { kind: 'user', rpcId: randomUUID() }, content: text(value) });
 const visible = message => message.content.map(block => block.text ?? '').join('');
@@ -46,8 +50,15 @@ const events = (session, type) => session.snapshotEvents().filter(event => event
 const append = { surfaceOp: 'append' };
 const backendUrl = new URL('../../compaction-backend.js', import.meta.url);
 const packUrl = new URL('../../cordis.patch.yml', import.meta.url);
-const yaml = require('js-yaml');
-const load = async url => yaml.load(await readFile(url, 'utf8'), { schema: include.entryListSchema });
+const parse = include.parseEntryYaml ?? (text => require('js-yaml').load(text, { schema: include.entryListSchema }));
+const load = async url => parse(await readFile(url, 'utf8'));
+// Follow the installation's own composition. Mount just the required providers,
+// never the Desktop profile or its credentials/persistence rows.
+const baseRows = boot.composeEntries([await load(join(root, 'node_modules', '@deepseek-ai', 'dsh-base', 'cordis.patch.yml'))]);
+const fromBase = row => import(pathToFileURL(require.resolve(row.name)).href);
+const sessions = await fromBase(baseRows.find(row => row.id === 'session'));
+const dataProviders = await Promise.all(baseRows.filter(row => row.id === 'session-data-persisted').map(fromBase));
+const nativeTools = await fromBase(baseRows.find(row => /^tool-(registry|executor)-native$/.test(row.id)));
 
 class Adapter extends llm.LlmAdapter {
   ordinary = [];
@@ -83,10 +94,16 @@ class Adapter extends llm.LlmAdapter {
     const step = this.toolSession ? this.ordinary.filter(row => row.sessionId === this.toolSession).length : this.ordinary.length;
     const call = !auxiliary && (!this.toolSession || this.toolSession === request.sessionId) && step <= this.toolSteps;
     const block = call
-      ? { type: 'tool-call', id: llm.ToolCallId(`step-${step}`), name: 'read_fixture', arguments: '{}' }
+      ? { type: 'tool-call', id: llm.ToolCallId(`step-${step}`), name: 'read_fixture', arguments: '{}', ...this.toolCall }
       : { type: 'text', text: auxiliary ? 'Fixture checkpoint' : 'OK' };
-    yield { type: 'block-start', index: 0, blockType: block.type };
-    yield { type: 'block-end', index: 0, block };
+    const queue = call && step === 1 && this.upgradeArchive;
+    if (queue) {
+      yield { type: 'block-start', index: 0, blockType: 'tool-call' };
+      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: llm.ToolCallId('install-1'), name: 'safe_idle_plugin_upgrade',
+        arguments: JSON.stringify({ action: 'install_bundle', paths: [this.upgradeArchive] }) } };
+    }
+    yield { type: 'block-start', index: queue ? 1 : 0, blockType: block.type };
+    yield { type: 'block-end', index: queue ? 1 : 0, block };
     if (!auxiliary && this.usage) yield { type: 'usage', usage: this.usage };
     yield { type: 'finish', reason: { kind: call ? 'tool-calls' : 'stop' } };
   }
@@ -106,7 +123,7 @@ async function harness(t, options = {}) {
   t.after(() => ctx.fiber.dispose());
   await ctx.plugin(loader.default);
   ctx.loader.builtins.group = loader.Group;
-  for (const plugin of [llm.default, sessions.default, projections.default, tools.default, executor, agents.default, meter.default, commands.default, retry]) {
+  for (const plugin of [llm.default, ...dataProviders.map(row => row.default), sessions.default, projections.default, tools.default, nativeTools, agents.default, meter.default, commands.default, retry]) {
     if (plugin === tools.default) await ctx.plugin(prompt.default, { personaPrefix: SYSTEM });
     await ctx.plugin(plugin);
   }
@@ -117,21 +134,28 @@ async function harness(t, options = {}) {
   const adapter = new Adapter();
   const provider = options.provider ?? 'codex';
   ctx.llm.registerAdapter([provider], adapter);
-  await ctx.plugin(loop.default, { agents: [] });
+  await ctx.plugin(loop.default);
   async function create(turns = [], model = ASTRA) {
     return (await createHandle(turns, model)).agent;
   }
   async function createHandle(turns = [], model = ASTRA) {
     const sessionId = `fixture-${randomUUID()}`;
-    return ctx.agents.create({ sessionId, seed: history(sessionId, turns), agentOptions: { provider, model },
+    return ctx.agents.create({ sessionId, seed: await history(ctx, sessionId, turns), agentOptions: { provider, model },
       async setup(agentCtx) { await ctx.agentPresets.mount(agentCtx, 'fixture'); } });
   }
   return { ctx, adapter, create, createHandle, unregister };
 }
 
-function history(sessionId, turns) {
-  if (!turns.length) return [];
-  const session = sessions.Session.create(sessionId);
+async function history(ctx, sessionId, turns) {
+  if (!turns.length) return;
+  const provider = ctx.get('sessionData');
+  if (!provider) return seedHistory(sessions.Session.create(sessionId), turns);
+  const data = await provider.create(sessionId);
+  try { return seedHistory(sessions.Session.fromData(data, { mode: 'create' }), turns); }
+  finally { await data.close(); }
+}
+
+function seedHistory(session, turns) {
   session.append('system/message', { turn: 1, step: 1,
     message: llm.createSystemMessage(`You are an AI agent powered by DeepSeek Harness.\n\n${SYSTEM}`) }, append);
   let turn = 0;
@@ -184,6 +208,18 @@ function ordinaryInput(ctx, req) {
   return req.messages.reduce((sum, message) => sum + ctx.tokenMeter.estimateMessage(message), schemaTokens);
 }
 
+function assertHistoryUnchanged({ session }) {
+  // A legacy head is normalized once by the incremental system prompt owner.
+  // No history node, including the original tool or assistant, may be replaced.
+  const replaced = session.snapshotEvents().filter(event => event.surfaceOp?.op === 'replace');
+  assert.equal(replaced.length, session.surface.replaceGeneration);
+  if (session.surface.systemNodes) {
+    assert.deepEqual(replaced.map(e => [e.type, e.surfaceOp.startSeq, e.surfaceOp.endSeq, e.sourceEventSeqs]),
+      [['system/message', 0, 0, [0]]]);
+    assert.equal(replaced[0].data.message.source.kind, 'system-prompt');
+  } else assert.deepEqual(replaced, []);
+}
+
 function assertAdmittedOnce(agent, id) {
   assert.equal(events(agent.session, 'user/message').filter(event => event.data.id === id).length, 1);
   assert.equal(agent.session.deriveMessages().filter(message => message.id === id).length, 1);
@@ -194,18 +230,73 @@ test('installed overlays preserve native entries except the compaction backend a
   const base = (await Promise.all(['standard', 'ptc', 'cordis', 'minimal'].map(id => load(join(root, 'node_modules', '@deepseek-ai', 'dsh-web-app', 'presets', `${id}.patch.yml`))))).flat();
   const original = boot.composeEntries([base]);
   const enhanced = boot.composeEntries([base, patches]);
-  const normalized = enhanced.filter(entry => entry.id.startsWith('preset-')).map(entry => {
+  // Both Desktop generations must start from their own declarations, including
+  // the Host's !!js nodes. Do not pin presets to the presence of a new service.
+  const declarations = enhanced.filter(entry => entry.id.startsWith('preset-'));
+  assert.deepEqual(declarations, original);
+  const overlay = enhanced.find(entry => entry.id === 'harness-enhanced-preset-overlay');
+  assert.equal(overlay.name, '@local/dsh-harness-enhanced/preset-overlay');
+  const provider = await import('../../preset-overlay.js');
+  const ctx = new cordis.Context();
+  ctx.baseUrl = anchor;
+  const active = new Map();
+  const published = () => original.map(({ config: { id } }) => structuredClone(active.get(id)));
+  const expected = original.map(row => row.config);
+  const normalized = structuredClone(original).map(entry => {
     const backend = entry.config.plugins.find(row => row.id === 'compaction').config.find(row => row.id === 'compaction-basic');
-    assert.equal(backend.name, '@local/dsh-harness-enhanced/compaction');
-    backend.name = '@deepseek-ai/dsh-compaction-basic';
+    backend.name = '@local/dsh-harness-enhanced/compaction';
     const goal = entry.config.plugins.find(row => row.id === 'tool-goal');
-    if (entry.id !== 'preset-minimal') {
-      assert.equal(goal.name, '@local/dsh-harness-enhanced/goal-tool-policy');
-      goal.name = '@deepseek-ai/dsh-tool-goal';
-    }
-    return entry;
+    if (entry.id !== 'preset-minimal') goal.name = '@local/dsh-harness-enhanced/goal-tool-policy';
+    return entry.config;
   });
-  assert.deepEqual(normalized, original);
+  try {
+    await ctx.plugin(loader.default);
+    await ctx.plugin({ apply(c) {
+      const registry = new cordis.Service(c, 'agentPresets', true);
+      registry.register = async config => {
+        assert.equal(active.has(config.id), false);
+        active.set(config.id, config);
+        return () => active.delete(config.id);
+      };
+    } });
+    const start = async () => {
+      const fiber = ctx.plugin(provider);
+      await fiber.await();
+      await ctx.loader.await();
+      assert.equal(fiber.state, 2);
+      return fiber;
+    };
+    await ctx.loader.root.update(declarations);
+    await ctx.loader.await();
+    assert.deepEqual(published(), expected);
+    const hot = await start();
+    assert.deepEqual(published(), normalized);
+    assert.deepEqual(declarations, original);
+    await hot.dispose();
+    await ctx.loader.await();
+    assert.deepEqual(published(), expected);
+    await ctx.loader.root.update([]);
+    const cold = await start();
+    await ctx.loader.root.update(structuredClone(original));
+    await ctx.loader.await();
+    assert.deepEqual(published(), normalized);
+    const customized = structuredClone(original);
+    const standard = customized.find(row => row.config.id === 'standard');
+    const goal = standard.config.plugins.find(row => row.id === 'tool-goal');
+    goal.name = 'custom-goal';
+    const backend = standard.config.plugins.find(row => row.id === 'compaction').config.find(row => row.id === 'compaction-basic');
+    backend.disabled = true;
+    backend.config = { custom: true };
+    customized.find(row => row.config.id === 'minimal').disabled = true;
+    await ctx.loader.root.update(customized);
+    await ctx.loader.await();
+    assert.equal(active.has('minimal'), false);
+    assert.deepEqual(active.get('standard'), standard.config);
+    await cold.dispose();
+    await ctx.loader.await();
+    assert.equal(active.has('minimal'), false);
+    assert.deepEqual(active.get('standard'), standard.config);
+  } finally { await ctx.fiber.dispose(); }
 });
 
 test('Astra keeps 100k unchanged, with one exact-route preparation', async t => {
@@ -218,7 +309,7 @@ test('Astra keeps 100k unchanged, with one exact-route preparation', async t => 
   assert.equal(adapter.ordinary[0].maxTokens, 128_000);
   assert.equal(agent.session.requestContext().contextWindow, W);
   assert.equal(adapter.resolutions, 1);
-  assert.equal(agent.session.surface.replaceGeneration, 0);
+  assertHistoryUnchanged(agent);
 });
 
 test('Astra compares the exact assembled input to the line, then rebuilds after a native summary', async t => {
@@ -251,6 +342,26 @@ test('Astra compares the exact assembled input to the line, then rebuilds after 
   assert.equal(events(agent.session, 'compaction/start').length, 1);
   assert.equal(events(agent.session, 'compaction/prune').length, 0);
   assert.equal(events(agent.session, 'llm/retry').length, 0);
+});
+
+test('a changed system section is included in the exact budget and rebuilt once after compaction', async t => {
+  const { ctx, adapter, create } = await harness(t);
+  const agent = await create([{ userTokens: 120_000 }, { userTokens: 123_000 }]);
+  let instruction = 'prior instruction';
+  ctx.systemPrompt.section({ name: 'fixture:budget', order: 100, text: () => instruction });
+  await send(ctx, agent, 'warm prompt');
+  assert.equal(adapter.summaries.length, 0);
+  instruction = 'current instruction ' + chars(3_000);
+  const id = await send(ctx, agent, 'tiny');
+  assert.equal(adapter.summaries.length, 1);
+  assert.equal(adapter.ordinary.length, 2);
+  const request = adapter.ordinary.at(-1);
+  assert.ok(ordinaryInput(ctx, request) < LINE);
+  const system = request.messages.filter(m => m.role === 'system').map(visible).join('\n');
+  assert.equal(system.split('current instruction').length, 2);
+  assert.ok(system.includes(instruction));
+  assert.ok(!system.includes('prior instruction'));
+  assertAdmittedOnce(agent, id);
 });
 
 test('Astra commits only a successful prune batch; raw results, pair IDs and paths survive', async t => {
@@ -298,7 +409,7 @@ test('if automatic summarization fails, the unchanged request and native /compac
   assertAdmittedOnce(agent, await send(ctx, agent, chars(2_000)));
   assert.equal(adapter.summaries.length, 1);
   assert.equal(adapter.ordinary.length, 2);
-  assert.equal(agent.session.surface.replaceGeneration, 0);
+  assertHistoryUnchanged(agent);
   assert.equal(codeOf(agent.session), undefined);
   adapter.failSummary = false;
   const { result } = await ctx.commands.execute(agent, '/compact', [], new AbortController().signal);
@@ -790,24 +901,35 @@ function armed(ctx) {
   return ready.promise;
 }
 
-test('native upgrade resumes with the replacement tool on the very next step and keeps queued followups in order', async t => {
+for (const initiator of ['other session', 'current session']) test(`native upgrade from ${initiator} resumes with the replacement tool on the very next step and keeps queued followups in order`, async t => {
   const toolStarted = Promise.withResolvers(), releaseTool = Promise.withResolvers();
   const inInstall = Promise.withResolvers(), finishInstall = Promise.withResolvers();
   const reads = [];
+  const declarations = [], executions = [];
   const h = await upgradeFixture(t, {
     async install() {
+      if (current) await unmount();
       unregister();
       register(2);
+      if (current) await h.mount();
       inInstall.resolve();
       await finishInstall.promise;
     },
   });
   const root = await h.create();
-  const other = await h.create();
-  const register = version => h.ctx.tools.register(tools.defineTool({
+  const current = initiator === 'current session';
+  const other = current ? root : await h.create();
+  if (typeof h.ctx.tools.getAll === 'function') {
+    other.ctx.systemPrompt.section({ name: 'fixture:tool-step', order: 100, text({ toolStep }) {
+      declarations.push(toolStep);
+      return '';
+    } });
+  }
+  const register = version => other.ctx.tools.register(tools.defineTool({
     name: 'read_fixture', description: `Read version ${version}`, parameters: {},
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
-    async execute() {
+    async execute(_args, exec) {
+      executions.push(exec.toolStep);
       if (version === 1) {
         toolStarted.resolve();
         await releaseTool.promise;
@@ -815,12 +937,15 @@ test('native upgrade resumes with the replacement tool on the very next step and
       reads.push(version);
       return `output ${version}`;
     },
-  }), { when: ({ agent }) => agent === other });
+  }));
   const unregister = register(1);
+  if (current) h.adapter.upgradeArchive = h.tarball;
   h.adapter.toolSession = other.id;
   h.adapter.toolSteps = 2;
   const otherRequests = () => h.adapter.ordinary.filter(request => request.sessionId === other.id);
-  await h.mount();
+  const unmount = await h.mount();
+  const readerCount = () => h.ctx.events.dispatch('waterfall', ['internal/get']).length;
+  const before = readerCount();
 
   const initial = user('run real tool before upgrade');
   const steer = user('steering sent during install');
@@ -828,17 +953,24 @@ test('native upgrade resumes with the replacement tool on the very next step and
   const follow2 = user('second queued follow-up during install');
   let queued;
   try {
+    const listening = armed(h.ctx);
     other.followup(initial);
     await within(toolStarted.promise);
-    const listening = armed(h.ctx);
-    queued = await h.queue(root);
+    if (current) {
+      const receipt = events(root.session, 'tool/result').find(e => e.data.message.toolCallId === 'install-1');
+      assert.ok(receipt, 'the actual initiating tool returned within the first native batch');
+      queued = JSON.parse(visible(receipt.data.message));
+      assert.equal(h.asks.length, 1);
+      assert.equal(events(root.session, 'step/end').length, 0);
+    } else queued = await h.queue(root);
     assert.equal(queued.status, 'queued');
     await within(listening);
+    assert.equal(h.installs.length, 0);
     releaseTool.resolve();
 
     await within(inInstall.promise, 5_000);
     assert.deepEqual(reads, [1]);
-    assert.equal(events(other.session, 'tool/result').length, 1);
+    assert.equal(events(other.session, 'tool/result').length, current ? 2 : 1);
     assert.equal(events(other.session, 'step/end').length, 1);
     assert.equal(events(other.session, 'step/start').length, 1);
     assert.equal(events(other.session, 'turn/end').length, 0);
@@ -863,10 +995,17 @@ test('native upgrade resumes with the replacement tool on the very next step and
   await within(root.whenIdle(), 5_000);
 
   assert.equal(codeOf(other.session), undefined);
+  assert.equal(readerCount(), before, 'no gate or step reader survives the turn');
   const toolResults = events(other.session, 'tool/result');
-  assert.deepEqual(toolResults.map(row => [row.data.message.toolCallId, visible(row.data.message)]),
+  if (current) assert.deepEqual(JSON.parse(visible(toolResults[0].data.message)), queued);
+  assert.deepEqual(toolResults.slice(current ? 1 : 0).map(row => [row.data.message.toolCallId, visible(row.data.message)]),
     [['step-1', 'output 1'], ['step-2', 'output 2']]);
   assert.deepEqual(reads, [1, 2]);
+  if (typeof h.ctx.tools.getAll === 'function') {
+    assert.ok(declarations[0] && declarations[1]);
+    assert.notEqual(declarations[0], declarations[1]);
+    for (const i of [0, 1]) assert.equal(executions[i], declarations[i], 'prompt and execution share the exact same ToolStep');
+  }
   assert.equal(other.inbox.hasPending, false);
   assert.deepEqual(
     events(other.session, 'step/start').map(event => ({ turn: event.data.turn, step: event.data.step })),
@@ -879,17 +1018,80 @@ test('native upgrade resumes with the replacement tool on the very next step and
   const ids = [initial.id, steer.id, follow1.id, follow2.id];
   for (const id of ids) assertAdmittedOnce(other, id);
   assert.deepEqual(events(other.session, 'user/message').filter(event => event.data.source.kind === 'user').map(event => event.data.id), ids);
-  assert.equal(events(other.session, 'tool/call').length, 2);
-  assert.equal(other.session.deriveMessages().filter(message => message.role === 'tool').length, 2);
+  const n = current ? 3 : 2;
+  assert.equal(events(other.session, 'tool/call').length, n);
+  assert.equal(other.session.deriveMessages().filter(message => message.role === 'tool').length, n);
 
   const requests = otherRequests();
   const inputs = req => req.messages.filter(message => message.role === 'user' && message.source?.kind === 'user').map(message => message.id);
   // Steering sent after the loop has claimed step 2 belongs to the next
   // unclaimed step; ordinary followups still get individual turns.
   assert.deepEqual(requests.map(inputs), [[initial.id], [initial.id], ids.slice(0, 2), ids.slice(0, 3), ids]);
-  assert.deepEqual(requests.map(req => req.messages.filter(message => message.role === 'tool').length), [0, 1, 2, 2, 2]);
+  assert.deepEqual(requests.map(req => req.messages.filter(message => message.role === 'tool').length), [0, n - 1, n, n, n]);
   assert.deepEqual(requests.slice(0, 2).map(req => req.tools.find(tool => tool.name === 'read_fixture')?.description),
     ['Read version 1', 'Read version 2']);
+});
+
+const registryModes = typeof tools.default.prototype.getAll === 'function' ? ['native', 'PTC'] : [];
+for (const mode of registryModes) test(`a resumed ${mode} registry step still rejects a same-name tool replaced during model generation`, async t => {
+  const started = Promise.withResolvers(), finish = Promise.withResolvers();
+  const executed = [];
+  const h = await upgradeFixture(t, { install() { replace(2); } });
+  const agent = await h.create();
+  await h.mount();
+  let dispose;
+  function replace(version) {
+    dispose?.();
+    dispose = agent.ctx.tools.register(tools.defineTool({
+      name: 'read_fixture', description: `version ${version}`, parameters: {},
+      output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
+      async execute() {
+        executed.push(version);
+        if (version === 1) { started.resolve(); await finish.promise; }
+        return `output ${version}`;
+      },
+    }));
+  }
+  if (mode === 'PTC') {
+    const { PtcToolRegistry } = await fromDsh('dsh-tool-registry-ptc');
+    await h.ctx.plugin((await fromDsh('dsh-fs-local')).default, { cwd: resolve(h.tarball, '..') });
+    await h.ctx.plugin((await fromDsh('dsh-working-directory')).default, { defaultDirectory: resolve(h.tarball, '..') });
+    // Exercise the native SDK renderer, binding lookup and nested dispatch.
+    // Only the evaluator is a stub: no worker, code evaluation or subprocess.
+    const runtime = {
+      language: 'typescript', programFormat: 'function-body',
+      resolve: input => ({ ...input, timeoutMs: null, cwd: resolve(h.tarball, '..') }),
+      async release() {},
+      async run({ bindings }) { return { output: text(await bindings[0].functions.read_fixture({})) }; },
+    };
+    new PtcToolRegistry(agent.ctx, { name: 'run_code', runtime }).mountRoot();
+    h.adapter.toolCall = { name: 'run_code', arguments: JSON.stringify({ code: 'await tools.read_fixture({})', description: 'Invoke fixture through the PTC binding' }) };
+  }
+  replace(1);
+  h.adapter.toolSteps = 3;
+  h.adapter.onOrdinary = () => { if (h.adapter.ordinary.length === 2) replace(3); };
+  try {
+    agent.followup(user('test replacement during generation'));
+    await within(started.promise);
+    const listening = armed(h.ctx);
+    await h.queue(agent);
+    await within(listening);
+  } finally { finish.resolve(); }
+  await within(agent.whenIdle(), 6_000);
+  assert.equal(h.installs.length, 1);
+  for (const [i, request] of h.adapter.ordinary.slice(0, 3).entries()) {
+    if (mode === 'PTC') {
+      assert.deepEqual(request.tools.map(tool => tool.name), ['run_code']);
+      assert.match(request.messages.filter(m => m.role === 'system').map(visible).join('\n'), new RegExp(`version ${i + 1}`));
+    } else assert.equal(request.tools.find(tool => tool.name === 'read_fixture').description, `version ${i + 1}`);
+  }
+  const outcome = events(agent.session, mode === 'PTC' ? 'tool/ptc-dispatch' : 'tool/result');
+  assert.equal(outcome.length, 3);
+  assert.equal(outcome[1].data.error.code, 'UNKNOWN_TOOL');
+  const results = events(agent.session, 'tool/result').map(event => event.data.message);
+  assert.equal(results[1].isError, true);
+  assert.equal(visible(results[2]), 'output 3');
+  assert.deepEqual(executed, [1, 3]);
 });
 
 test('stopping a parked native turn takes effect before install returns and does not replay its tool', async t => {
@@ -964,7 +1166,7 @@ async function collabFixture(t, previous) {
     resolve: () => undefined,
     bindPrompt: () => ({ commit() {}, [Symbol.dispose]() {} }),
   });
-  await ctx.plugin(plug(sessionControllerMod), { nativeOpen: false });
+  await ctx.plugin(plug(sessionControllerMod));
 
   const ws = await ctx.workspaceRegistry.create(wsDir, 'Collab Workspace');
   const { registerLocalSessionsHost } = await import('../../local-sessions-host.js');
@@ -988,6 +1190,63 @@ async function collabFixture(t, previous) {
     setApproval: value => { approvalAnswer = value; },
   };
 }
+
+test('a native external grandchild outlives its creator; only its tree keeps making progress', async t => {
+  const { upgradeActivity } = await import('../../safe-idle-upgrade-runtime.js');
+  const { ctx, ws, wsDir, adapter } = await collabFixture(t);
+  await ctx.plugin((await fromDsh('dsh-working-directory')).default);
+  await ctx.plugin((await fromDsh('dsh-subagent')).default);
+  await ctx.plugin(await fromDsh('dsh-subagent-spawn-in-process'));
+  const activity = upgradeActivity(key => ctx.get(key), ctx.on.bind(ctx), assert.fail);
+  const create = async () => ctx.agents.get((await ctx.sessionController.create({ workspaceId: ws.id, agentPreset: 'fixture' })).sessionId);
+  const owner = await create(), peer = await create();
+  const result = Promise.withResolvers(), childWork = Promise.withResolvers(), release = Promise.withResolvers();
+  const control = new AbortController();
+  const task = { cwd: wsDir, delivery: 'caller', prompt: text('isolated task'), label: 'fixture', signal: control.signal };
+  ctx.subagents.registerProvider({ name: 'external', inheritsParentContext: false,
+    capabilities: { agentOptions: false, agentPreset: false, depthLimit: false, outputSchema: false },
+    async start() { return { id: randomUUID(), result: result.promise, async dispose() {} }; },
+  });
+  const finish = () => result.resolve({ output: text('complete'), stopReason: 'completed' });
+  try {
+    adapter.onOrdinary = () => childWork.promise;
+    const local = await ctx.subagents.startActivation({ ...task, provider: 'spawn', parent: owner });
+    const creator = ctx.agents.get(local.childId);
+    assert.equal(ctx.subagents.rootOf(creator), owner);
+    const remote = await ctx.subagents.startActivation({ ...task, provider: 'external', parent: creator });
+    childWork.resolve();
+    await within(local.result);
+    assert.equal(ctx.agents.get(creator.id), undefined);
+    const steps = [];
+    adapter.onOrdinary = undefined;
+    adapter.ordinary.length = 0;
+    adapter.toolSteps = 2;
+    ctx.tools.register(tools.defineTool({ name: 'read_fixture', description: 'root work', parameters: {},
+      output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
+      async execute(_args, exec) { steps.push(exec.agent.id); await release.promise; return 'ok'; },
+    }));
+    peer.followup(user('independent'));
+    owner.followup(user('drain tree'));
+    const sample = await activity.sample(control.signal);
+    activity.coordinate({ id: 'test', rootId: owner.id }, sample.active);
+    await eventually(() => steps.length, n => n === 2);
+    release.resolve();
+    await within(owner.whenIdle());
+    assert.deepEqual(new Set(steps), new Set([owner.id, peer.id]));
+    assert.equal(events(peer.session, 'step/end').length, 1);
+    assert.equal(peer.status, 'running');
+    const active = activity.active();
+    assert.ok(active.some(row => row.reason === 'subagent_work' && row.sessionId === owner.id));
+    assert.ok(!active.some(row => row.sessionId === peer.id));
+    finish();
+    await within(remote.result);
+    assert.deepEqual((await activity.sample(control.signal)).active, []);
+  } finally {
+    childWork.resolve(); finish(); release.resolve(); activity.releaseSteps();
+  }
+  await within(peer.whenIdle());
+  assert.equal(events(peer.session, 'turn/end').at(-1).data.reason.kind, 'completed');
+});
 
 test('Desktop: cold native SessionController takes the next step once from JSONL, including a committed scheduler turn', async t => {
   const { createSafeIdleUpgrade } = await import('../../safe-idle-upgrade-host.js');
@@ -1126,7 +1385,7 @@ test('local_send_message reaches the busy peer’s next model step once, ahead o
   assert.doesNotMatch(directive, /\nH "【同机 AI 协作/);
 });
 
-test('native DSH 0.2.2-rc.5: local_* tools pass schema validation, guardrails, approval, real SessionController prompt & idempotency', async t => {
+test('native DSH: local_* tools pass schema validation, guardrails, approval, real SessionController prompt & idempotency', async t => {
   const h = await collabFixture(t);
   const allNewTools = [
     'local_list_sessions',
@@ -1263,7 +1522,7 @@ test('native DSH 0.2.2-rc.5: local_* tools pass schema validation, guardrails, a
   assert.equal(receipt.result.requestId, `local-op:${opSend}`);
 });
 
-test('native DSH 0.2.2-rc.5: subagent failure diagnostic enriches non-antigravity parent via agent/pre-step and updates route health + subagent-models filtering', async t => {
+test('native DSH: subagent failure diagnostic enriches non-antigravity parent via agent/pre-step and updates route health + subagent-models filtering', async t => {
   const { ctx, adapter } = await harness(t);
   const { DIAGNOSTIC_MARKER, registerSubagentDiagnosticsHost } = await import('../../subagent-diagnostics-host.js');
   const { apply: applySubagentModels } = await import('../../subagent-models-host.js');
@@ -1288,7 +1547,8 @@ test('native DSH 0.2.2-rc.5: subagent failure diagnostic enriches non-antigravit
   ctx.llm.registerAdapter(['empty-free'], new EmptyAdapter());
 
   registerSubagentDiagnosticsHost(ctx);
-  applySubagentModels(ctx);
+  await ctx.plugin((await fromDsh('dsh-tool-subagent/model-selection-settings')).default, {});
+  await applySubagentModels(ctx);
 
   // Run one healthy turn on antigravity so route health records it as healthy
   const healthyAgent = (await ctx.agents.create({
@@ -1365,14 +1625,23 @@ test('native DSH 0.2.2-rc.5: subagent failure diagnostic enriches non-antigravit
     async setup(agentCtx) { await ctx.agentPresets.mount(agentCtx, 'fixture'); },
   });
   const policyEv = events(freshHandle.agent.session, 'subagent/model-selection-policy').at(-1);
-  assert.ok(policyEv, 'subagent-models must write model-selection-policy');
-  assert.deepEqual(policyEv.data.allowedModels, [
+  const settings = ctx.subagentModelSelection;
+  let routes;
+  if (typeof settings.allowedRoutes === 'function') {
+    assert.equal(policyEv, undefined, 'live model selection must not persist a legacy policy');
+    await delay(0);
+    routes = settings.allowedRoutes();
+  } else {
+    assert.ok(policyEv, 'subagent-models must write model-selection-policy');
+    routes = policyEv.data.allowedModels;
+  }
+  assert.deepEqual(routes, [
     { provider: 'codex', model: ASTRA },
     { provider: 'antigravity', model: 'gemini-4-neon' },
   ]);
 });
 
-test('native DSH 0.2.2-rc.5: real Session.append two-arg session/event + Antigravity zero-mutation M0 + shared Symbol resolveDiagnostic end-to-end', async t => {
+test('native DSH: real Session.append two-arg session/event + Antigravity zero-mutation M0 + shared Symbol resolveDiagnostic end-to-end', async t => {
   const { ctx } = await harness(t);
   const [sessionQueryMod] = await Promise.all(['dsh-session-query'].map(fromDsh));
   await ctx.plugin(sessionQueryMod.default ?? sessionQueryMod);
@@ -1478,10 +1747,11 @@ test('native DSH 0.2.2-rc.5: real Session.append two-arg session/event + Antigra
   assert.equal(visible(persistedAgyNotice), 'Background subagent worker failed before it finished.', 'Antigravity parent message content must remain untouched');
   assert.equal(visible(persistedAgyNotice).includes(DIAGNOSTIC_MARKER), false);
 
-  // Shared Symbol handle on ctx.root works when destructured (exactly like agy-local-host.js:40)
-  const handle = ctx.root[SUBAGENT_DIAGNOSTICS_KEY];
+  // Read the plugin's shared handle from another scope, as the adapter does.
+  const owner = ctx[Symbol.for('cordis.root')] ?? ctx.root;
+  const handle = owner[SUBAGENT_DIAGNOSTICS_KEY];
   assert.equal(handle?.version, 1);
-  const resolver = ctx.root?.[SUBAGENT_DIAGNOSTICS_KEY]?.resolveDiagnostic;
+  const resolver = handle.resolveDiagnostic;
   assert.equal(typeof resolver, 'function');
 
   // 1. Memory cache hit
@@ -1503,9 +1773,9 @@ test('native DSH 0.2.2-rc.5: real Session.append two-arg session/event + Antigra
   assert.match(diagFromObserve, /code=ACCOUNT_TOKEN_INVALID/);
   assert.equal(diagFromObserve.includes('pass123'), false);
 
-  // 3. Disposing the plugin cleanly deletes ctx.root[SUBAGENT_DIAGNOSTICS_KEY]
+  // 3. Disposing the plugin cleanly deletes the root handle.
   await fork.dispose();
-  assert.equal(ctx.root[SUBAGENT_DIAGNOSTICS_KEY], undefined, 'disposing diagnostics plugin must remove root Symbol handle');
+  assert.equal(owner[SUBAGENT_DIAGNOSTICS_KEY], undefined, 'disposing diagnostics plugin must remove root Symbol handle');
 });
 
 async function crossProviderCompactionHarness(t, { agyWindow = 1_000_000, reportContextWindow = true } = {}) {
@@ -1537,7 +1807,7 @@ async function crossProviderCompactionHarness(t, { agyWindow = 1_000_000, report
     const sessionId = `fixture-xprov-${randomUUID()}`;
     return (await ctx.agents.create({
       sessionId,
-      seed: history(sessionId, turns),
+      seed: await history(ctx, sessionId, turns),
       agentOptions: { provider, model },
       async setup(agentCtx) { await ctx.agentPresets.mount(agentCtx, 'fixture'); },
     })).agent;
@@ -1561,7 +1831,7 @@ test('Scenario A: antigravity (1M) below 244.8K switches to codex (272K) without
   assert.equal(codexAdapter.summaries.length, 0);
   assert.equal(codexAdapter.ordinary.length, 1);
   assert.equal(events(agent.session, 'compaction/start').length, 0);
-  assert.equal(agent.session.surface.replaceGeneration, 0);
+  assertHistoryUnchanged(agent);
   assertAdmittedOnce(agent, id);
 });
 

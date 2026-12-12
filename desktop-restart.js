@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { localBrowser } from './directory-link-host.js';
+import { LOCAL_BROWSER_SERVICES, localBrowser } from './directory-link-host.js';
 import { RESTART_HEADER, RESTART_PATH } from './local-link-path.js';
 import { observeUntil } from './safe-idle-upgrade-runtime.js';
 import { scheduleClear } from './restart-continuation.js';
@@ -118,7 +118,7 @@ export async function requestQuit(check, signal, invoked, relay = fileURLToPath(
 export function attachDesktop(scope) {
   if (process.platform !== 'win32' || !process.connected || !/[\\/]dsh-desktop-host[\\/]lib[\\/]index\.js$/i.test(process.argv[1])) return;
   const probe = draftProbe();
-  scope.inject(['connection', 'webServer'], ctx => {
+  scope.inject(LOCAL_BROWSER_SERVICES, ctx => {
     ctx.effect(() => {
       const off = ctx.webServer.register(probe.route(ctx.connection));
       return () => { off(); probe.close(); };

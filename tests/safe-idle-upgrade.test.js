@@ -130,6 +130,7 @@ async function setup(t, { install, previous = [], root = agent('root'), quiet = 
   const watching = () => [...listeners].some(listener => listener.name === 'internal/get');
   const waitForWorker = () => until(watching, Boolean);
   const registry = { resolve(input) { assert.equal(this, registry); return input; } };
+  services.tools = registry;
   function lookup(ctx = loop) {
     const hooks = [...listeners].filter(listener => listener.name === 'internal/get');
     const dispatch = () => hooks.length ? hooks.shift().fn(ctx, 'tools', undefined, dispatch) : registry;
@@ -720,7 +721,9 @@ test('Desktop never quits for an unacknowledged notice or a failed durability ba
     const h = await setup(t, { desktop: { async notify() { return acknowledged; }, async ready() { ready.push(true); return true; }, restart: assert.fail },
       flush: () => false, install: () => ({ application: 'restart-required', changed: true }) });
     h.services.schedule = { list: async () => ({ total: 0 }) };
-    const batch = await h.queue([await h.pack('safe')], { waitTimeoutMs: 2500 });
+    // This exercises failed durability, not queue expiry. On Windows the
+    // atomic journal plus two quiet periods can itself exceed 2.5 seconds.
+    const batch = await h.queue([await h.pack('safe')], { waitTimeoutMs: 10_000 });
     const final = await h.settled(batch.id);
     await h.current.settled();
     assert.equal((await h.status(batch.id)).restart.status, 'unconfirmed');
@@ -898,15 +901,45 @@ test('cancel, failed install and turn abort each free only their own cooperative
   assert.equal(h.calls.length, 1);
 });
 
-test('the initiator, child work, jobs and interactive input keep peers progressing instead of freezing them', async t => {
+test('without a supported selection API, an active Agent must reach natural idle', async t => {
+  const h = await setup(t);
+  h.services.tools = { execute: assert.fail };
+  h.root.status = 'running';
+  const batch = await h.queue([await h.pack('one')]);
+  await until(() => h.locks.has(join(h.dataDir, 'worker')), Boolean);
+  assert.equal((await h.step(h.root)).agent, h.root);
+  await delay(50);
+  assert.equal(h.watching(), false);
+  assert.equal(h.calls.length, 0);
+  h.root.status = 'idle';
+  assert.equal((await h.settled(batch.id)).status, 'completed');
+  assert.equal(h.calls.length, 1);
+});
+
+test('a long-running initiator can yield after the queue tool and resume in the same turn', async t => {
+  const h = await setup(t, { quiet: 25 });
+  h.root.status = 'running';
+  const batch = await h.queue([await h.pack('one'), await h.pack('two')], { waitTimeoutMs: 2000 });
+  await h.waitForWorker();
+  assert.equal(h.calls.length, 0);
+  h.root.inbox.nextTurn.push(trigger);
+  assert.equal((await h.step(h.root)).agent, h.root);
+  assert.equal(h.calls.length, 2);
+  assert.deepEqual(h.root.inbox.nextTurn, [trigger]);
+  assert.equal((await h.settled(batch.id)).status, 'completed');
+  assert.equal(h.root.status, 'running');
+  assert.equal(h.watching(), false);
+});
+
+test('child work, jobs and interactive input keep the dependent root progressing', async t => {
   const h = await setup(t, { quiet: 60 });
   const peer = agent('peer');
   const child = agent('child', { header: { origin: 'subagent', parentSession: peer.id } });
-  peer.status = h.root.status = child.status = 'running';
+  peer.status = child.status = 'running';
   h.live.push(peer, child);
   const batch = await h.queue([await h.pack('one')]);
-  for (const target of [h.root, child, peer]) assert.equal((await h.step(target)).agent, target);
-  h.root.status = child.status = 'idle';
+  for (const target of [child, peer]) assert.equal((await h.step(target)).agent, target);
+  child.status = 'idle';
   await h.waitForWorker();
   const parked = h.step(peer);
   await until(() => h.status(batch.id), row => !row.active.length);
@@ -952,6 +985,62 @@ test('a child or job releases only its own root; a parked independent peer waits
   await waiting;
   assert.equal(h.calls.length, 1);
   assert.equal(resumed, true);
+});
+
+test('external work retains its root after its direct creator exits; an unrelated root stays parked', async t => {
+  const h = await setup(t);
+  const creator = agent('creator', { header: { origin: 'subagent', parentSession: h.root.id } });
+  const independent = agent('independent');
+  h.root.status = independent.status = 'running';
+  h.live.push(independent, creator);
+  const info = { local: false, runId: 'outside', parentSessionId: creator.id, id: 'remote' };
+  await h.emit('subagent/start', info);
+  h.live.pop();
+  await h.emit('agent/disposed', { agent: creator });
+  const batch = await h.queue([await h.pack('one')]);
+  await h.waitForWorker();
+  let resumed = false;
+  const waiting = h.step(independent).then(() => { resumed = true; });
+  assert.equal((await h.step(h.root)).agent, h.root);
+  const active = (await h.status(batch.id)).active;
+  assert.ok(active.some(row => row.reason === 'subagent_work'));
+  assert.ok(!JSON.stringify(active).includes('independent'));
+  assert.equal(resumed, false);
+  assert.equal(h.calls.length, 0);
+  h.root.status = 'idle';
+  await h.emit('subagent/end', info);
+  assert.equal((await h.settled(batch.id)).status, 'completed');
+  await waiting;
+  assert.equal(h.calls.length, 1);
+});
+
+test('external work of unknown ownership releases all parked steps but still prevents installation', async t => {
+  const h = await setup(t);
+  h.root.status = 'running';
+  const batch = await h.queue([await h.pack('one')]);
+  await h.waitForWorker();
+  const parked = h.step(h.root);
+  const info = { local: false, runId: 'unknown', parentSessionId: 'missing', id: h.root.id };
+  await h.emit('subagent/start', info);
+  assert.equal((await parked).agent, h.root);
+  assert.equal(h.watching(), false);
+  h.root.status = 'idle';
+  assert.equal(h.calls.length, 0);
+  assert.ok((await h.status(batch.id)).active.some(row => row.reason === 'subagent_work'));
+  await h.emit('subagent/end', info);
+  assert.equal((await h.settled(batch.id)).status, 'completed');
+});
+
+test('a stopped question projection cannot certify idleness using stale data', async t => {
+  const h = await setup(t);
+  let stopped = true;
+  h.services.sessionProjections = { getProjections: () => ({ values: { userQuestions: { active: [] } },
+    meta: { userQuestions: { registered: true, error: stopped } }, ...(stopped ? { error: undefined } : {}) }) };
+  const batch = await h.queue([await h.pack('one')]);
+  assert.ok((await h.status(batch.id)).active.some(row => row.reason === 'question_check_failed'));
+  assert.equal(h.calls.length, 0);
+  stopped = false;
+  assert.equal((await h.settled(batch.id)).status, 'completed');
 });
 
 test('two peers stop independently and are both released at the batch deadline if a third stays busy', async t => {

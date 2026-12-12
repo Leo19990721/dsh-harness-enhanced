@@ -42,7 +42,7 @@ export function apply(ctx, config) {
   const resolved = Config(config);
   // Project policy at registration so Native schemas and the PTC SDK both use
   // it. Cordis effects, argument validation, execution, and outputs stay native.
-  native.apply(ctx.extend({
+  return native.apply(ctx.extend({
     tools: { register: (definition, options) => tools.register(reviseTool(definition), options) },
     systemPrompt: {
       getSectionOrder: order => systemPrompt.getSectionOrder(order),

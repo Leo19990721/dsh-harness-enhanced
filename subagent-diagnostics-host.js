@@ -88,6 +88,16 @@ export function sanitizeDiagnosticMessage(raw, maxChars = MAX_DIAGNOSTIC_MESSAGE
     if (kept.length >= 4) break;
   }
   text = kept.join(' ');
+  // Legacy pool errors may end inside an ordinary account name, before the
+  // separator that distinguishes it from a public model. Keep structured
+  // failure fields, but never guess where that truncated identity ends.
+  if (text.endsWith('…') && /\b(?:pool\b|(?:codex|claude|grok|copilot|antigravity)\/)/i.test(text)) return '[REDACTED]';
+  // Older pool adapters put the serialized account tuple in public errors.
+  text = text.replace(/\b([a-z][\w-]*\/)\[(?:"(?:[^"\\]|\\.)*"|[^"\]])*\]\//gi, '$1[REDACTED]/');
+
+  text = text.replace(/\b((?:codex|claude|grok|copilot|antigravity)\/)[^/\s]+\/(?=[^/\s])/gi, '$1[REDACTED]/');
+  // A legacy diagnostic may be truncated mid-tuple, before its closing delimiter.
+  text = text.replace(/\b((?:codex|claude|grok|copilot|antigravity)\/)\[".*$/gi, '$1[REDACTED]');
 
   // Redact embedded credentials in URLs (e.g. https://user:pass@host, redis://:pass@host).
   text = text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)([^/\s@:]*:[^/\s@]+)@/gi, '$1[REDACTED]@');
@@ -122,7 +132,7 @@ function storeKeyFor(ctx) {
   // Always key by Cordis ctx.root (which is referentially identical across all
   // plugin scopes and HMR reloads), never by ctx.get('llm') which returns a fresh
   // per-access Proxy wrapper in Cordis.
-  const root = ctx?.root;
+  const root = ctx?.[Symbol.for('cordis.root')] ?? ctx?.root;
   if (root && typeof root === 'object') return root;
   if (ctx && typeof ctx === 'object') return ctx;
   return undefined;
@@ -638,7 +648,8 @@ export function createSubagentDiagnosticsRuntime(ctx, options = {}) {
       failureStore.delete(sessionId);
       return undefined;
     }
-    return entry;
+    // The process-wide cache may still contain values written before HMR.
+    return { ...entry, message: sanitizeDiagnosticMessage(entry.message) };
   }
 
   async function resolveFailureSummary(childSessionId, opts = {}) {
@@ -893,7 +904,7 @@ export function createSubagentDiagnosticsRuntime(ctx, options = {}) {
             ...(record.lastFailure.model !== undefined ? { model: record.lastFailure.model } : {}),
             ...(record.lastFailure.stage !== undefined ? { stage: record.lastFailure.stage } : {}),
             ...(record.lastFailure.retryAfterMs !== undefined ? { retryAfterMs: record.lastFailure.retryAfterMs } : {}),
-            message: record.lastFailure.message,
+            message: sanitizeDiagnosticMessage(record.lastFailure.message),
             at: record.lastFailure.at,
             isHardFailure: record.lastFailure.isHardFailure,
           },

@@ -75,6 +75,49 @@ function createFakeCtx({ providers = [], modelsByProvider = {}, observeSession, 
   return ctx;
 }
 
+test('pool diagnostics never echo a subscription identity, even from earlier host records', () => {
+  const raw = 'pool "public-model" exhausted: every member is cooling down; codex/["test-tenant","user","private-member"]/public-model (SERVER) recovers in 5m03s';
+  const result = sanitizeDiagnosticMessage(raw);
+  assert.doesNotMatch(result, /test-tenant|private-member/);
+  assert.match(result, /public-model .*\(SERVER\) recovers in 5m03s/);
+  assert.doesNotMatch(sanitizeDiagnosticMessage('last claude/["tenant-id","user","private-name"]/* (RATE_LIMIT)'), /tenant-id|private-name/);
+});
+
+test('pre-upgrade cache rows cannot leak subscription keys through any read surface', async () => {
+  const ctx = createFakeCtx({ providers: [{ id: 'codex' }] });
+  const prior = createSubagentDiagnosticsRuntime(ctx);
+  const data = { at: Date.now(), model: 'public-model', code: 'SERVER', message: 'pool exhausted: last codex/fixture-private@example.invalid/public-model (SERVER); claude/fixture-private/*; grok/["fixture-private","user","name"]/x' };
+  prior.failureStore.set('child', data);
+  prior.routeHealthStore.set('codex', { lastFailure: data });
+  registerSubagentDiagnosticsHost(ctx);
+  const shared = ctx.root[SUBAGENT_DIAGNOSTICS_KEY];
+  const fresh = createSubagentDiagnosticsRuntime(ctx);
+  for (const snapshot of [shared.getFailure('child'), shared.formatDiagnostic('child'), await shared.resolveDiagnostic('child'), await fresh.listModelRouteHealth({})]) {
+    assert.match(JSON.stringify(snapshot), /public-model/);
+    assert.doesNotMatch(JSON.stringify(snapshot), /fixture-private/);
+  }
+});
+
+test('HMR rejects pool identity fragments even when truncated in a previous release', async () => {
+  for (const member of ['claude/private-account@example.invalid/model', 'grok/["private-account","user","name"]/model']) {
+    const ctx = createFakeCtx({ providers: [{ id: 'pool' }] });
+    const old = createSubagentDiagnosticsRuntime(ctx);
+    const raw = 'pool exhausted: '.padEnd(376, 'x') + ' ' + member;
+    const message = raw.slice(0, 399) + '…';
+    assert.match(message, /private-/);
+    const prior = { provider: 'pool', model: 'public-model', at: Date.now(), code: 'SERVER', status: 503, message };
+    old.failureStore.set('truncated', prior);
+    old.routeHealthStore.set('pool', { lastFailure: prior });
+    registerSubagentDiagnosticsHost(ctx);
+    const handle = ctx.root[SUBAGENT_DIAGNOSTICS_KEY];
+    for (const result of [handle.getFailure('truncated'), handle.formatDiagnostic('truncated'),
+      await handle.resolveDiagnostic('truncated'), await createSubagentDiagnosticsRuntime(ctx).listModelRouteHealth({})]) {
+      assert.match(JSON.stringify(result), /public-model/);
+      assert.doesNotMatch(JSON.stringify(result), /private-/);
+    }
+  }
+});
+
 test('M8: sanitizeDiagnosticMessage redacts cookies before line-join, URL creds, bare Auth, key prefixes, and preserves surrogate pairs', () => {
   const raw = [
     'Cookie: session_id=supersecret; sid=abc123',

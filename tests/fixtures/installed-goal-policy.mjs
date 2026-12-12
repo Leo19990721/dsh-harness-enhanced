@@ -18,10 +18,11 @@ registerHooks({ resolve(specifier, context, next) {
     && context.parentURL?.startsWith(new URL('../../', import.meta.url).href) ? { ...context, parentURL: anchor } : context);
 } });
 const native = name => import(pathToFileURL(require.resolve(`@deepseek-ai/${name}`)).href);
+const modern = typeof (await native('dsh-tools')).ToolsService.prototype.setRoot === 'function';
 const [cordis, loader, llm, session, projections, prompt, tools, nativeExecutor, agents, loop, presets, goal, goalDriver,
   commands] = await Promise.all([
-  ...['cordis', 'cordis-plugin-loader', 'dsh-llm', 'dsh-session', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-tools',
-    'dsh-tool-executor-native', 'dsh-agent', 'dsh-agent-loop', 'dsh-agent-preset-registry', 'dsh-goal', 'dsh-goal-round-driver',
+  ...['cordis', 'cordis-plugin-loader', 'dsh-llm', modern ? 'dsh-session-store' : 'dsh-session', 'dsh-session-projection', 'dsh-system-prompt', 'dsh-tools',
+    modern ? 'dsh-tool-registry-native' : 'dsh-tool-executor-native', 'dsh-agent', 'dsh-agent-loop', 'dsh-agent-preset-registry', 'dsh-goal', 'dsh-goal-round-driver',
     'dsh-commands'].map(native),
 ]);
 const config = { blockedAfterConsecutiveRounds: 2 };
@@ -75,10 +76,11 @@ async function host(t, { guarded = true } = {}) {
     ['dsh-agent-default-model', { provider: 'fixture', model: 'fixture' }],
     ['dsh-attachment-local', { dshHome: root }], ['dsh-session-query-sqlite', { path: ':memory:', openAt: 'startup' }],
   ]) { const mod = await native(name); await ctx.plugin(mod.default ?? mod, settings); }
+  if (modern) await ctx.plugin((await native('dsh-session-data-persisted')).default);
   await ctx.plugin(commands.CommandRuntime);
   await ctx.plugin((await native('dsh-client-file-upload')).default);
   const { SessionController } = await native('dsh-api-session-controller');
-  const controller = ctx.plugin(SessionController, { nativeOpen: false });
+  const controller = ctx.plugin(SessionController, modern ? {} : { nativeOpen: false });
   await controller;
   assert.ok(ctx.sessionController, `native controller ${controller.state}; missing ${SessionController.inject.filter(key => !ctx.get(key)).join(', ')}`);
   await ctx.plugin(presets.default, { default: 'fixture' });
@@ -88,13 +90,13 @@ async function host(t, { guarded = true } = {}) {
   ] });
   await ctx.agentPresets.register({ id: 'ptc', plugins: [
     { id: 'tool-goal', name: policyUrl, config },
-    ...entries('@deepseek-ai/dsh-tool-executor-ptc'),
+    ...entries(modern ? '@deepseek-ai/dsh-tool-registry-ptc' : '@deepseek-ai/dsh-tool-executor-ptc'),
   ] });
   const adapter = new DriverInput();
   const off = ctx.llm.registerAdapter(['fixture'], adapter);
   ctx.effect(() => off);
   if (guarded) await ctx.plugin(awareness);
-  await ctx.plugin(loop.default, { agents: [] });
+  await ctx.plugin(loop.default, modern ? {} : { agents: [] });
   const workspace = await ctx.workspaceRegistry.create(root, 'Isolated goal policy');
   function create(preset = 'fixture') {
     return ctx.sessionController.create({ workspaceId: workspace.id, agentPreset: preset })
@@ -130,7 +132,7 @@ test('installed Native: local steering cannot change goals; direct mixed input c
     assert.equal(h.errors.get(target.id), 'GOAL_TOOL_AUTHORITY_REQUIRED');
     const request = h.adapter.requests[0];
     assert.match(request.tools.find(tool => tool.name === 'create_goal').description, /only when the owner enters \/goal/);
-    assert.match(events(target, 'system/message')[0].data.message.content[0].text, /at least 2 consecutive goal rounds/);
+    assert.match(events(target, 'system/message')[0].data.message.content.map(block => block.text).join('\n'), /at least 2 consecutive goal rounds/);
     assert.equal(h.ctx.tools.get('get_goal', target).description, 'Read the current session goal, including the id and revision that update_goal requires.');
 
     h.adapter.next.set(target.id, () => ['get_goal', {}]);
@@ -184,18 +186,53 @@ test('installed Native: local steering cannot change goals; direct mixed input c
   }
 });
 
+test('installed goal awareness follows the declared Native or PTC tools at assembly and refresh', { timeout: 25_000 }, async t => {
+  const h = await host(t);
+  for (const preset of ['ptc', 'fixture']) {
+    const agent = await h.create(preset);
+    h.ctx.goals.create(agent, { objective: 'Check the declared tool set' });
+    h.ctx.goals.disarm(agent);
+    async function check(allowed) {
+      const context = { agent, scope: agent, signal: h.signal };
+      if (modern) context.toolStep = (await native('dsh-tools/pipeline')).ToolStep.capture(h.ctx.tools, agent);
+      else context.toolSet = await h.ctx.tools.resolve({ agent, modelSelection: agent.model.current(), signal: h.signal });
+      try {
+        const assembly = await h.ctx.systemPrompt.assemble(context);
+        if (modern && preset === 'ptc') {
+          const sdk = assembly.sections.find(section => section.name === 'tools:sdk').text;
+          assert.equal(/^  update_goal:/mu.test(sdk), allowed);
+        }
+        // AgentLoop passes the running agent and its signal again, but not
+        // the ToolStep during request admission (including retry/compaction).
+        const refreshed = h.ctx.systemPrompt.refreshContext?.(assembly, { agent, scope: agent, signal: h.signal });
+        for (const view of [assembly, refreshed].filter(Boolean)) {
+          const goal = view.contexts.find(entry => entry.name === 'harness-enhanced:goal-awareness');
+          assert.ok(goal?.text, 'goal state included');
+          assert.equal(goal.text.includes('call update_goal'), allowed, `${preset}: ${goal.text}`);
+          assert.equal(goal.text.includes('does not provide update_goal'), !allowed);
+        }
+      } finally { context.toolSet?.dispose(); }
+    }
+    await check(true);
+    const allow = agent.ctx.tools.restrict({ deny: ['update_goal'] });
+    try { await check(false); } finally { allow(); }
+    await check(true);
+  }
+});
+
 test('installed PTC SDK describes the same policy; native rounds retain their threshold', { timeout: 25_000 }, async t => {
   const h = await host(t);
   const agent = await h.create('ptc');
-  const toolSet = await h.ctx.tools.resolve({ agent, modelSelection: agent.model.current(), signal: h.signal });
-  const assembly = await h.ctx.systemPrompt.assemble({ scope: agent, agent, toolSet, signal: h.signal });
-  toolSet.dispose();
+  const captured = modern ? { toolStep: (await native('dsh-tools/pipeline')).ToolStep.capture(h.ctx.tools, agent) }
+    : { toolSet: await h.ctx.tools.resolve({ agent, modelSelection: agent.model.current(), signal: h.signal }) };
+  const assembly = await h.ctx.systemPrompt.assemble({ scope: agent, agent, ...captured, signal: h.signal });
+  captured.toolSet?.dispose();
   assert.deepEqual(assembly.tools.map(tool => tool.name), ['run_code']);
   assert.match(assembly.sections.find(section => section.name === 'tools:sdk').text, /only when the owner enters \/goal/);
   assert.match(describe(assembly), /at least 2 consecutive goal rounds/);
   assert.doesNotMatch(describe(assembly), /may infer goal intent/);
   h.adapter.next.set(agent.id, () => ['run_code', {
-    code: 'return await tools.get_goal({});', description: 'Read the current goal',
+    code: modern ? 'console.log(JSON.stringify(await tools.get_goal({})));' : 'return await tools.get_goal({});', description: 'Read the current goal',
   }]);
   await h.send(agent, randomUUID(), 'Read the current goal.');
   await agent.whenIdle();
@@ -208,7 +245,7 @@ test('installed PTC SDK describes the same policy; native rounds retain their th
   });
   try {
     h.adapter.next.set(agent.id, () => ['run_code', {
-      code: 'return await tools.create_goal({ objective: "Peer request" });', description: 'Try to create a goal',
+      code: `${modern ? '' : 'return '}await tools.create_goal({ objective: "Peer request" });`, description: 'Try to create a goal',
     }]);
     await h.send(agent, `local-op:${randomUUID()}`, intent);
     await agent.whenIdle();

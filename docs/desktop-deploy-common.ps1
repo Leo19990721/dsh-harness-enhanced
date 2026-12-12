@@ -7,29 +7,75 @@ function Get-DshHome {
     return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:DSH_HOME)
 }
 
+function Resolve-DesktopCandidates([string[]]$Candidates) {
+    foreach ($candidate in $Candidates) {
+        if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
+        $path = [Environment]::ExpandEnvironmentVariables($candidate.Trim().Trim('"'))
+        if ($path -notmatch '^(?:[a-z]:[/\\]|\\\\)') { continue }
+        if ((Test-Path -LiteralPath (Join-Path $path 'DeepSeek Harness.exe') -PathType Leaf) -and
+            (Test-Path -LiteralPath (Join-Path $path 'resources\app.asar') -PathType Leaf)) {
+            (Get-Item -LiteralPath $path).FullName.TrimEnd('\', '/')
+        }
+    }
+}
+
 function Get-DesktopInstallDir([string]$RequestedDir) {
     if ($RequestedDir) {
-        $candidates = @($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RequestedDir))
-    } else {
-        $candidates = @(Get-ItemProperty -Path @(
-            'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
-            'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
-            'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
-        ) -ErrorAction SilentlyContinue | Where-Object DisplayName -eq 'DeepSeek Harness' | ForEach-Object { $_.InstallLocation })
-        $candidates += Join-Path $env:LOCALAPPDATA 'Programs\DeepSeek Harness'
-        foreach ($programFiles in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
-            if ($programFiles) { $candidates += Join-Path $programFiles 'DeepSeek Harness' }
+        $explicit = @(Resolve-DesktopCandidates @($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RequestedDir)))
+        if ($explicit.Count -eq 1) { return $explicit[0] }
+        throw "-DesktopInstallDir 不是有效的 Desktop 软件目录：$RequestedDir（需要 DeepSeek Harness.exe 和 resources\app.asar）。"
+    }
+
+    $live = @(Get-Process -Name 'DeepSeek Harness' -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($_.Path) { Split-Path -Parent $_.Path }
+    })
+    if ($env:DSH_NODE_EXECUTABLE -match '(?i)[\\/]DeepSeek Harness\.exe$') {
+        $live += Split-Path -Parent $env:DSH_NODE_EXECUTABLE
+    }
+    $roots = @(Resolve-DesktopCandidates $live | Sort-Object -Unique)
+    if ($roots.Count -eq 1) { return $roots[0] }
+    if ($roots.Count -gt 1) { throw "检测到多套 Desktop：$($roots -join '；')。请用 -DesktopInstallDir 指定要使用的软件目录。" }
+
+    $registered = @(Get-ItemProperty -Path @(
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+        'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+    ) -ErrorAction SilentlyContinue | Where-Object DisplayName -eq 'DeepSeek Harness' | ForEach-Object {
+        $_.InstallLocation
+        # Some installers leave InstallLocation blank. These fields are paths or command lines; never execute them.
+        foreach ($entry in @($_.DisplayIcon, $_.UninstallString)) {
+            if ($entry -match '^\s*"?(.+?[\\/](?:Uninstall )?DeepSeek Harness\.exe)(?="|\s|,|$)') {
+                Split-Path -Parent $Matches[1]
+            }
+        }
+    })
+    if ($env:LOCALAPPDATA) { $registered += Join-Path $env:LOCALAPPDATA 'Programs\DeepSeek Harness' }
+    foreach ($programFiles in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+        if ($programFiles) { $registered += Join-Path $programFiles 'DeepSeek Harness' }
+    }
+    # User and common Start Menu shortcuts cover portable/nonstandard installs without registry metadata.
+    $shortcutPaths = @(foreach ($folder in 'Programs', 'CommonPrograms') {
+        $base = [Environment]::GetFolderPath($folder)
+        if ($base) {
+            Join-Path $base 'DeepSeek Harness.lnk'
+            Join-Path $base 'DeepSeek Harness\DeepSeek Harness.lnk'
+        }
+    }) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+    if ($shortcutPaths) {
+        try {
+            $shell = New-Object -ComObject WScript.Shell
+            foreach ($lnk in $shortcutPaths) {
+                $target = $shell.CreateShortcut($lnk).TargetPath
+                if ($target -match '(?i)[\\/]DeepSeek Harness\.exe$') { $registered += Split-Path -Parent $target }
+            }
+        } catch {
+            Write-Verbose "Unable to read Desktop shortcut: $($_.Exception.Message)"
         }
     }
-    foreach ($candidate in $candidates) {
-        if (-not $candidate) { continue }
-        $root = $candidate.Trim('"')
-        if ((Test-Path -LiteralPath (Join-Path $root 'DeepSeek Harness.exe') -PathType Leaf) -and
-            (Test-Path -LiteralPath (Join-Path $root 'resources\app.asar') -PathType Leaf)) {
-            return $root
-        }
-    }
-    throw '找不到 DeepSeek Harness Desktop。请先安装 Desktop，或用 -DesktopInstallDir 指定软件安装目录。'
+    $roots = @(Resolve-DesktopCandidates $registered | Sort-Object -Unique)
+    if ($roots.Count -eq 1) { return $roots[0] }
+    if ($roots.Count -gt 1) { throw "检测到多套 Desktop：$($roots -join '；')。请用 -DesktopInstallDir 指定要使用的软件目录。" }
+    throw '找不到 DeepSeek Harness Desktop。若已安装到自定义位置，请用 -DesktopInstallDir 指定软件目录，不要指定 profile 目录。'
 }
 
 function Assert-DesktopClosed {
@@ -38,14 +84,14 @@ function Assert-DesktopClosed {
     }
 }
 
-function Get-DesktopPatchPath([string]$DshHome) {
+function Get-DesktopPatchPath([string]$DshHome, [switch]$ReadOnly) {
     $dir = Join-Path $DshHome 'profiles\desktop'
     $patch = Join-Path $dir 'cordis.patch.yml'
     if (-not (Test-Path -LiteralPath (Join-Path $dir 'package.json') -PathType Leaf) -or
         -not (Test-Path -LiteralPath $patch -PathType Leaf)) {
         throw 'Desktop 尚未初始化。请打开 Desktop 等主界面加载完，从右下角托盘彻底退出，再重跑脚本。'
     }
-    Assert-DesktopClosed
+    if (-not $ReadOnly) { Assert-DesktopClosed }
     return $patch
 }
 
@@ -53,12 +99,14 @@ function Invoke-DesktopPatch {
     param(
         [string]$DesktopRoot,
         [string]$Path,
-        [ValidateSet('Normalize', 'FindPlaywright', 'AddPlaywright')][string]$Action,
-        [System.Collections.IDictionary]$PlaywrightConfig
+        [ValidateSet('Normalize', 'FindPlaywright', 'InspectPlaywright', 'AddPlaywright', 'RepairPlaywright', 'ProbePlaywright')][string]$Action,
+        [System.Collections.IDictionary]$PlaywrightConfig,
+        [string]$HomePatchPath,
+        [string]$ExpectedRevision
     )
 
-    # The bundled standalone node.exe runs pnpm and MCP; only Desktop's Electron Node mode reads app.asar.
-    $inputJson = @{ action = $Action; config = $PlaywrightConfig } | ConvertTo-Json -Compress -Depth 5
+    # Only Desktop's Electron Node mode can resolve the packages inside app.asar.
+    $inputJson = @{ action = $Action; config = $PlaywrightConfig; home = $HomePatchPath; revision = $ExpectedRevision } | ConvertTo-Json -Compress -Depth 8
     $js = @'
 const fs = require('node:fs');
 const path = require('node:path');
@@ -67,8 +115,54 @@ const { pathToFileURL } = require('node:url');
 const load = createRequire(path.join(process.argv[2], 'package.json'));
 const file = process.argv[3];
 const { isDeepStrictEqual } = require('node:util');
+const { createHash } = require('node:crypto');
+const plugin = '@deepseek-ai/dsh-mcp-client';
+const serverId = 'mcp-playwright';
+// This fixed source is recognized in the persisted row, not read from user YAML and run here.
+const launcher = "for (const key of Object.keys(process.env)) if (/^PLAYWRIGHT_/i.test(key)) delete process.env[key]; require(process.argv[1]);";
 
 async function update() {
+  if (input.action === 'ProbePlaywright') {
+    const { Client } = load('@modelcontextprotocol/client');
+    const { StdioClientTransport } = load('@modelcontextprotocol/client/stdio');
+    const cfg = input.config;
+    // Exercise the same launcher as the persisted MCP row, including inherited Playwright overrides.
+    // The caller supplies only generated launch args pointing at a disposable browser data dir.
+    const args = ['-e', launcher, '--', ...cfg.args];
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+      !/^(NODE_|ELECTRON_|DSH_)/i.test(key) && !/KEY|PASSWORD|SECRET|TOKEN/i.test(key)));
+    const transport = new StdioClientTransport({ command: cfg.command, args,
+      cwd: cfg.cwd, env, stderr: 'pipe' });
+    transport.stderr.resume();
+    const client = new Client({ name: 'dsh-office-playwright-check', version: '1.0.0' },
+      { capabilities: {}, versionNegotiation: { mode: 'auto' } });
+    const options = { signal: AbortSignal.timeout(45_000) };
+    const title = 'DSH Office Browser Check';
+    let stage = 'initialize';
+    try {
+      await client.connect(transport, options);
+      stage = 'tools/list';
+      const list = await client.request({ method: 'tools/list' }, options);
+      if (!list.tools.some(tool => tool.name === 'browser_navigate') ||
+          !list.tools.some(tool => tool.name === 'browser_close')) throw new Error('Missing browser tools');
+      stage = 'headless browser navigation';
+      const result = await client.request({ method: 'tools/call', params: {
+        name: 'browser_navigate', arguments: { url: 'data:text/html,' + encodeURIComponent(`<title>${title}</title><h1>${title}</h1>`) },
+      } }, options);
+      if (result.isError || !result.content?.some(item => item.type === 'text' && item.text.includes(title))) {
+        throw new Error('Unexpected browser response');
+      }
+      stage = 'browser close';
+      const closed = await client.request({ method: 'tools/call', params: { name: 'browser_close', arguments: {} } }, options);
+      if (closed.isError) throw new Error('Browser close failed');
+      return 'verified';
+    } catch {
+      // A child error can contain proxy URLs or credentials. Keep only the failed stage.
+      throw new Error(`Playwright MCP verification failed at ${stage}`);
+    } finally {
+      await client.close();
+    }
+  }
   const yaml = load('yaml');
   function parse(text) {
     const doc = yaml.parseDocument(text, {
@@ -81,21 +175,128 @@ async function update() {
     }
     return doc;
   }
+  function resolve(node, doc) { return yaml.isAlias(node) ? node.resolve(doc) : node; }
   function findPlaywright(doc) {
-    let found;
+    const rows = new Set();
     yaml.visit(doc, { Map(_key, node) {
-      const config = node.get('config', true);
-      const mapping = yaml.isAlias(config) ? config.resolve(doc) : config;
-      if (node.get('id') === 'mcp-playwright' ||
-          (node.get('name') === '@deepseek-ai/dsh-mcp-client' && mapping?.get?.('serverName') === 'playwright')) {
-        found = node;
-        return yaml.visit.BREAK;
+      const id = node.get('id');
+      const name = node.get('name');
+      const cfg = resolve(node.get('config', true), doc);
+      const namespace = resolve(cfg?.get?.('serverName', true), doc);
+      const manager = id === 'mcp-manager' || name === '@deepseek-ai/dsh-mcp-manager';
+      const servers = resolve(cfg?.get?.('servers', true), doc);
+      const disabled = resolve(node.get('disabled', true), doc);
+      const serverRow = name === plugin || name === '@deepseek-ai/dsh-mcp-manager/server';
+      if (id === serverId || id === 'mcp-server-playwright' || namespace?.value === 'playwright' || namespace?.tag ||
+          (serverRow && (!yaml.isMap(cfg) || !yaml.isScalar(namespace) || cfg.has('<<') || cfg.has('__jsExpr'))) ||
+          (manager && (disabled?.value === true || disabled?.tag || servers?.has?.('playwright') ||
+            (yaml.isMap(servers) && servers.has('<<')) || (servers && !yaml.isMap(servers)) || (cfg && !yaml.isMap(cfg)))) ||
+          name === 'cordis:include' || name === '@deepseek-ai/cordis-plugin-include') {
+        rows.add(node);
       }
     } });
-    return found;
+    return [...rows];
   }
-  if (input.action === 'FindPlaywright') {
-    return findPlaywright(parse(fs.readFileSync(file, 'utf8'))) ? 'present' : 'missing';
+  function localRows(doc) {
+    return doc.contents.items.flatMap(patch => {
+      const rows = patch.get('insert', true);
+      return !patch.has('id') && yaml.isSeq(rows) ? rows.items : [];
+    });
+  }
+  const key = value => typeof value === 'string' && /^[A-Za-z]:[\\/]/.test(value)
+    ? path.win32.normalize(value).toLowerCase() : '';
+  function managedRow(doc, row) {
+    if (!localRows(doc).includes(row) || row.items.length !== 3 || row.get('id') !== serverId || row.get('name') !== plugin) return;
+    const config = row.get('config', true);
+    if (!yaml.isMap(config)) return;
+    let plain = true;
+    yaml.visit(row, { Node(_key, node) { if (node.tag || node.anchor || yaml.isAlias(node)) plain = false; } });
+    if (!plain) return;
+    const cfg = config.toJSON();
+    const dshHome = path.dirname(path.dirname(path.dirname(file)));
+    const tool = path.join(dshHome, 'tools', 'playwright-mcp');
+    const wrapped = cfg.args?.[0] === '-e' && cfg.args[1] === launcher && cfg.args[2] === '--';
+    const args = wrapped ? cfg.args.slice(3) : cfg.args;
+    const channel = args?.[2];
+    const runtimeNode = /\\(?:primary-runtime|dsh-primary-runtime)\\dependencies\\node\\bin\\node\.exe$/;
+    if (!Array.isArray(args) || !['chrome', 'msedge'].includes(channel) || !runtimeNode.test(key(cfg.command)) ||
+        key(cfg.cwd) !== key(tool) || key(args[0]) !== key(path.join(tool, 'node_modules', '@playwright', 'mcp', 'cli.js')) ||
+        !key(args[4]).endsWith(`\\${channel}.exe`) ||
+        key(args[7]) !== key(path.join(dshHome, 'browser-profiles', 'playwright')) ||
+        key(args[9]) !== key(path.join(dshHome, 'artifacts', 'playwright'))) return;
+    if (!isDeepStrictEqual(cfg, { serverName: 'playwright', transport: 'stdio', command: cfg.command,
+      args: [...(wrapped ? ['-e', launcher, '--'] : []), args[0], '--browser', channel, '--executable-path', args[4],
+        '--headless', '--user-data-dir', args[7], '--output-dir', args[9], '--output-max-size', '104857600',
+        '--codegen', 'none', '--console-level', 'warning'],
+      cwd: cfg.cwd, startupTimeoutMs: 30000, toolCallTimeoutMs: 90000, closeTimeoutMs: 10000 })) return;
+    return { config: { ...cfg, args }, wrapped };
+  }
+  function selectedBundleRisk() {
+    // loadProfileDirectory rewrites retired selections; never invoke it for a check.
+    const read = p => fs.readFileSync(p, 'utf8');
+    const json = text => JSON.parse(text.replace(/^\uFEFF/, ''));
+    const fingerprints = [];
+    let reason;
+    try {
+      const manifest = read(path.join(path.dirname(file), 'package.json'));
+      fingerprints.push(manifest);
+      const selected = json(manifest).dsh?.profile?.bundles ?? [];
+      if (!Array.isArray(selected)) throw new Error('Invalid bundle list');
+      const anchors = [load, createRequire(path.join(path.dirname(file), 'package.json'))];
+      for (const name of selected) {
+        if (typeof name !== 'string' || !/^(?:@[\w.-]+\/)?[\w-][\w.-]*$/.test(name) || name.startsWith('node:')) {
+          throw new Error('Invalid bundle identity');
+        }
+        const paths = anchors.flatMap(anchor => anchor.resolve.paths(name) ?? []);
+        const base = paths.map(dir => path.join(dir, name)).find(dir => fs.existsSync(path.join(dir, 'package.json')));
+        if (!base) throw new Error('Missing bundle manifest');
+        const metadata = read(path.join(base, 'package.json'));
+        fingerprints.push(base, metadata);
+        const bundle = json(metadata);
+        const declared = bundle.dsh?.bundle?.patch;
+        // Connector bundles may register in their host code instead of declaring a server row.
+        // Do not import that code or claim its namespace is available.
+        if (name !== '@deepseek-ai/dsh-web-app' && name !== '@deepseek-ai/dsh-client-ui-connectors' &&
+            [bundle.dependencies, bundle.peerDependencies, bundle.optionalDependencies].some(deps => deps &&
+              ['@deepseek-ai/dsh-mcp-manager', '@deepseek-ai/dsh-mcp-account'].some(pkg => Object.hasOwn(deps, pkg)))) {
+          reason ??= 'bundle-unknown';
+        }
+        const patches = typeof declared === 'string' ? [declared] : declared;
+        if (!Array.isArray(patches) || !patches.length) throw new Error('Unknown bundle patches');
+        const realBase = fs.realpathSync(base);
+        const inside = p => { const relative = path.relative(realBase, p); return relative && !relative.startsWith('..') && !path.isAbsolute(relative); };
+        for (const patch of patches) {
+          if (typeof patch !== 'string' || !/\.ya?ml$|\.json$/i.test(patch)) throw new Error('Unknown patch path');
+          const target = path.resolve(realBase, patch);
+          if (!inside(target) || !inside(fs.realpathSync(target))) throw new Error('Patch outside bundle');
+          const text = read(target);
+          fingerprints.push(target, text);
+          if (findPlaywright(parse(text)).length) reason = 'bundle-patch';
+        }
+      }
+    } catch { reason = 'bundle-unknown'; }
+    return { reason, fingerprints };
+  }
+  function inspect(source, doc) {
+    let upper = null;
+    if (input.home) {
+      try { upper = fs.readFileSync(input.home, 'utf8'); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+    }
+    const rows = findPlaywright(doc);
+    const bundles = selectedBundleRisk();
+    const revision = createHash('sha256').update(JSON.stringify([source, upper, bundles.fingerprints])).digest('hex');
+    if (upper !== null && findPlaywright(parse(upper)).length) return { state: 'custom', reason: 'home-patch', revision };
+    if (bundles.reason) return { state: 'custom', reason: bundles.reason, revision };
+    if (!rows.length) return { state: 'missing', revision };
+    const owned = rows.length === 1 ? managedRow(doc, rows[0]) : null;
+    return owned ? { state: 'managed', ...owned, revision } :
+      { state: 'custom', reason: rows.length > 1 ? 'multiple' : 'user-or-disabled', revision };
+  }
+  if (input.action === 'FindPlaywright' || input.action === 'InspectPlaywright') {
+    const source = fs.readFileSync(file, 'utf8');
+    const result = inspect(source, parse(source));
+    return input.action === 'InspectPlaywright' ? JSON.stringify(result) : result.state === 'missing' ? 'missing' : 'present';
   }
 
   const { withFileLock, writeFileAtomic } = await import(pathToFileURL(load.resolve('@deepseek-ai/dsh-atomic-write')).href);
@@ -104,6 +305,12 @@ async function update() {
     const doc = parse(source);
     const root = doc.contents;
     const eol = source.includes('\r\n') ? '\r\n' : '\n';
+    if (input.action !== 'Normalize') {
+      const found = inspect(source, doc);
+      if (input.revision && found.revision !== input.revision) return 'changed';
+      if (input.action === 'AddPlaywright' && found.state !== 'missing') return 'present';
+      if (input.action === 'RepairPlaywright' && (found.state !== 'managed' || !input.revision)) return 'changed';
+    }
     let next;
     if (input.action === 'Normalize') {
       if (root.items.length) return 'unchanged';
@@ -118,9 +325,33 @@ async function update() {
         root.add(doc.createNode({ insert: [] }));
         next = doc.toString().replace(/\n/g, eol);
       }
+    } else if (input.action === 'RepairPlaywright') {
+      const row = findPlaywright(doc)[0];
+      const previous = row.get('config', true);
+      const old = managedRow(doc, row);
+      if (old.wrapped && isDeepStrictEqual(old.config, input.config)) return 'unchanged';
+      const prefix = ['-e', launcher, '--'];
+      const oldArgs = previous.get('args', true);
+      const replacements = [[previous.get('command', true), input.config.command],
+        [oldArgs.items[(old.wrapped ? prefix.length : 0) + 4], input.config.args[4]]]
+        .filter(([node, value]) => node.value !== value)
+        .map(([node, value]) => [node.range[0], node.range[1], "'" + value.replace(/'/g, "''") + "'"]);
+      if (!old.wrapped) {
+        const offset = oldArgs.range[0];
+        const quote = item => "'" + item.replace(/'/g, "''") + "'";
+        if (oldArgs.flow) replacements.push([offset + 1, offset + 1, prefix.map(quote).join(', ') + ', ']);
+        else {
+          const indent = ' '.repeat(offset - (source.lastIndexOf('\n', offset - 1) + 1));
+          replacements.push([offset, offset, prefix.map(item => '- ' + quote(item) + eol + indent).join('')]);
+        }
+      }
+      next = source;
+      for (const [start, end, value] of replacements.sort((a, b) => b[0] - a[0])) {
+        next = next.slice(0, start) + value + next.slice(end);
+      }
     } else {
-      if (findPlaywright(doc)) return 'present';
-      const row = { id: 'mcp-playwright', name: '@deepseek-ai/dsh-mcp-client', config: input.config };
+      const row = { id: serverId, name: plugin,
+        config: { ...input.config, args: ['-e', launcher, '--', ...input.config.args] } };
       const addition = new yaml.Document([{ insert: [row] }]);
       yaml.visit(addition, { Scalar(_key, scalar) {
         if (typeof scalar.value === 'string' && path.win32.isAbsolute(scalar.value)) {
@@ -150,11 +381,22 @@ async function update() {
         next = (before.endsWith('\n') ? before : before + eol) + block + eol + source.slice(offset);
       }
     }
-    next = next.replace(/^\uFEFF/, '');
+    if (source.startsWith('\uFEFF') && !next.startsWith('\uFEFF')) next = '\uFEFF' + next;
     const validated = parse(next);
-    if (input.action === 'AddPlaywright' &&
-        !isDeepStrictEqual(findPlaywright(validated)?.get('config', true)?.toJSON(), input.config)) {
-      throw new Error('Playwright config did not round-trip');
+    if (input.action === 'AddPlaywright' || input.action === 'RepairPlaywright') {
+      const candidate = inspect(next, validated);
+      if (candidate.state === 'custom') return 'changed';
+      if (candidate.state !== 'managed' || !candidate.wrapped || !isDeepStrictEqual(candidate.config, input.config)) {
+        throw new Error('Playwright config did not round-trip as a managed row');
+      }
+    }
+    if (fs.lstatSync(file).isSymbolicLink()) throw new Error('Profile patch is linked; refusing to replace it');
+    const original = fs.readFileSync(file);
+    if (!Buffer.from(source, 'utf8').equals(original)) throw new Error('Profile patch changed or is not UTF-8; please recheck');
+    const backup = `${file}.office-${Date.now()}-${require('node:crypto').randomUUID().slice(0, 8)}.bak`;
+    fs.writeFileSync(backup, original, { mode: 0o600, flag: 'wx' });
+    if (!fs.readFileSync(backup).equals(original) || !fs.readFileSync(file).equals(original)) {
+      throw new Error('Profile patch or local backup changed; refusing to replace it');
     }
     await writeFileAtomic(file, next, { mode: 0o600 });
     return 'updated';
@@ -171,6 +413,8 @@ update().then(status => console.log(status)).catch(error => {
     $start.FileName = Join-Path $DesktopRoot 'DeepSeek Harness.exe'
     $start.Arguments = '- "{0}" "{1}"' -f $asar, $Path
     $start.EnvironmentVariables['ELECTRON_RUN_AS_NODE'] = '1'
+    $start.EnvironmentVariables.Remove('NODE_OPTIONS')
+    $start.EnvironmentVariables.Remove('NODE_PATH')
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $start.RedirectStandardInput = $true
@@ -185,9 +429,12 @@ update().then(status => console.log(status)).catch(error => {
         $bytes = [Text.Encoding]::UTF8.GetBytes("const input = $inputJson;`n$js")
         $process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
         $process.StandardInput.Close()
-        $process.WaitForExit()
+        if (-not $process.WaitForExit(65000)) {
+            if (-not $process.HasExited) { $process.Kill() }
+            throw 'Desktop 的配置检查、写入或 Playwright 验证超时；请先用 -Check 核对当前状态。'
+        }
         if ($process.ExitCode -ne 0) {
-            throw "Desktop 的 YAML 检查或写入失败：$($stderr.GetAwaiter().GetResult().Trim())"
+            throw "Desktop 的配置检查、写入或 Playwright 验证失败：$($stderr.GetAwaiter().GetResult().Trim())"
         }
         return $stdout.GetAwaiter().GetResult().Trim()
     } finally {

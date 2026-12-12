@@ -90,23 +90,38 @@ export function formatGoalAwarenessContext(goal, { hasUpdateGoal = true } = {}) 
 export function apply(ctx) {
   const { agents, goals, systemPrompt, tools } = ctx;
   tools.guard(exec => goalGuard(goals, agents, exec));
-  systemPrompt.context({
-    name: 'harness-enhanced:goal-awareness',
-    order: 130,
-    required: false,
-    interpolate: false,
-    text: ({ agent, scope, toolSet } = {}) => {
-      if (!agent || agent.session.header.origin === 'subagent' || agents.get(agent.id) !== agent) return '';
-      let goal;
-      try {
-        goal = goals.get(agent);
-      } catch {
-        // A failed native goal projection must not block the ordinary chat turn.
-        return '';
-      }
-      if (!goal || goal.phase === 'complete') return '';
-      const hasUpdateGoal = tools.get('update_goal', scope, toolSet) !== undefined;
-      return formatGoalAwarenessContext(goal, { hasUpdateGoal });
-    },
+  const name = 'harness-enhanced:goal-awareness';
+  const admitted = new WeakMap();
+  function text({ agent, scope, toolSet, toolStep, signal } = {}) {
+    if (!agent || agent.session.header.origin === 'subagent' || agents.get(agent.id) !== agent) return '';
+    let goal;
+    try { goal = goals.get(agent); }
+    catch { return ''; } // A failed projection must not block an ordinary chat turn.
+    if (!goal || goal.phase === 'complete') return '';
+    // AgentLoop refreshes the accepted context with the same Agent and signal
+    // but omits toolStep. Never infer PTC bindings from run_code alone.
+    const sample = admitted.get(agent);
+    const step = toolStep ?? (signal && sample?.signal === signal ? sample.step : undefined);
+    const hasUpdateGoal = step ? step.agent === agent && ((sample?.step === step && sample.ptc)
+      || step.declarations.some(tool => tool.name === 'update_goal' && tools.get(tool.name, scope) === tool))
+      : tools.get('update_goal', scope, toolSet) !== undefined;
+    return formatGoalAwarenessContext(goal, { hasUpdateGoal });
+  }
+  systemPrompt.context({ name, order: 130, required: false, interpolate: false, text });
+  if (typeof tools.setRoot !== 'function') return;
+  // Modern PTC presents only run_code at the root. Its SDK is pinned separately
+  // for this step. This is presentation evidence only, never authority to execute.
+  // Request admission refreshes contexts without running this waterfall again.
+  ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
+    const view = await next();
+    const step = context.toolStep;
+    if (!step || step.agent !== context.agent || context.signal?.aborted) return view;
+    const sdk = step.declarations.some(tool => tool.name === 'run_code')
+      ? view.sections.find(section => section.name === 'tools:sdk' && !section.retire)?.text : undefined;
+    const args = sdk?.match(/^interface ToolArgsMap \{\n([\s\S]*?)^\}/mu)?.[1];
+    const outputs = sdk?.match(/^interface ToolOutputMap \{\n([\s\S]*?)^\}/mu)?.[1];
+    const ptc = Boolean(args && outputs && /^  update_goal:/mu.test(args) && /^  update_goal:/mu.test(outputs));
+    admitted.set(context.agent, { step, signal: context.signal, ptc });
+    return { ...view, contexts: view.contexts.map(row => row.name === name ? { ...row, text: text(context) } : row) };
   });
 }

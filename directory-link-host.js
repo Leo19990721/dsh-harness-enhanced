@@ -9,6 +9,17 @@ const noStore = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosnif
 const postOnly = { Allow: 'POST' };
 const forwardingHeaders = ['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-port', 'x-forwarded-proto', 'x-real-ip'];
 
+// With split authentication, even connection.admit() needs the nested service
+// injected at its call site. Both local routes must use the same dependencies.
+let desktopApply, scopeOf;
+try {
+  ({ apply: desktopApply } = await import('@deepseek-ai/dsh-host-authentication-desktop'));
+  ({ scopeOf } = await import('@deepseek-ai/dsh-scope'));
+} catch { /* Optional on hosts with the original shared browser Peer. */ }
+export const LOCAL_BROWSER_SERVICES = desktopApply
+  ? ['connection', 'webServer', 'connection.authentication']
+  : ['connection', 'webServer'];
+
 function loopback(address) {
   if (typeof address !== 'string') return false;
   const ip = address.toLowerCase();
@@ -27,7 +38,7 @@ export function localBrowser(req, connection, header = DIRECTORY_LINK_HEADER) {
   if (typeof host !== 'string' || !/^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::[1-9]\d{0,4})?$/i.test(host)
     || forwardingHeaders.some(name => headers[name] !== undefined)) return false;
   // Desktop's owned dsh-app bridge strips Origin and Sec-Fetch-Site and injects
-  // its authenticated browser cookie. A browser web POST must be same-origin;
+  // its private credential. A browser web POST must be same-origin;
   // both carriers need the custom header (not expressible by forms/navigation).
   const origin = headers.origin;
   const site = headers['sec-fetch-site'];
@@ -35,8 +46,28 @@ export function localBrowser(req, connection, header = DIRECTORY_LINK_HEADER) {
     || (origin !== undefined && origin !== `http://${host}` && origin !== `https://${host}`)
     || (site === 'same-origin' && origin === undefined)
     || headers[header] !== '1') return false;
-  const peer = connection.admit(req).peer;
-  return peer !== undefined && peer === connection.browserPeer && peer.principal?.kind === 'owner';
+  try {
+    const admission = connection.admit(req);
+    if ('rejection' in admission) return false;
+    const { peer } = admission;
+    if (peer?.principal?.kind !== 'owner' || peer.signal?.aborted) return false;
+    // Only legacy Connection authenticates network requests as its browserPeer.
+    const browser = connection.browserPeer;
+    if (!('authentication' in connection)) return peer === browser;
+
+    // Desktop mounts one verifier on the Host root. Match the admitted scope
+    // and its direct parent against this Host's live registration, not names,
+    // IDs, or a matching callback from another Cordis tree.
+    if (peer === browser || typeof desktopApply !== 'function' || typeof scopeOf !== 'function'
+      || peer.signal?.aborted !== false) return false;
+    const { ctx } = peer;
+    if (!ctx || scopeOf(ctx) !== peer) return false;
+    const provider = ctx.fiber.parent.fiber;
+    const runtime = browser.ctx.registry.get(desktopApply);
+    return runtime?.callback === desktopApply && provider.runtime === runtime
+      && provider.parent.fiber.runtime === null
+      && runtime.fibers.length === 1 && [...runtime.fibers][0] === provider;
+  } catch { return false; } // Missing injection, failed admission or inaccessible scope.
 }
 
 function readBody(req, signal) {
@@ -115,7 +146,7 @@ export async function openWindowsDirectory(path, signal, inspect, run = promisif
 
 export function registerDirectoryLinkHost(ctx, platform = process.platform, open = openWindowsDirectory) {
   if (platform !== 'win32') return;
-  ctx.inject(['connection', 'webServer'], scope => {
+  ctx.inject(LOCAL_BROWSER_SERVICES, scope => {
     const lifetime = new AbortController();
     let inFlight = 0;
     scope.effect(() => {

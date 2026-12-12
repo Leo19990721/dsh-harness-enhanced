@@ -84,6 +84,73 @@ export function upgradeActivity(get, on, warn) {
   const trees = new WeakMap();
   const external = new Map();
   let activeHolds;
+  let gate;
+  const paused = new Set();
+  const peer = (agent, rootId) => agent.id !== rootId && agent.session.header.origin === undefined && agent.status === 'running';
+  function releaseSteps(id = gate?.id) {
+    if (!gate || gate.id !== id) return;
+    const window = gate;
+    gate = undefined;
+    window.done.resolve();
+    window.off();
+    pulse();
+  }
+
+  async function beforeSelection(window, { agent, signal }) {
+    if (gate !== window || !window.targets.has(agent) || signal.aborted) return;
+    // The loop may have claimed steering between step/end and selection. Never
+    // park the first step, an in-flight tool or a second reader for this agent.
+    if (paused.has(agent)) return;
+    for (const event of ownEventsBackwards(agent.session)) {
+      if (event.type === 'agent/inbox/spliced') continue;
+      if (event.type !== 'step/end') return;
+      paused.add(agent);
+      pulse();
+      try { await observeUntil(window.done.promise, signal); }
+      finally { paused.delete(agent); pulse(); }
+      return;
+    }
+  }
+
+  function watchSelections(window) {
+    // agent/pre-step is too late: both the declarations and the executable
+    // registrations have already been captured. Use Cordis's read waterfall
+    // only on the loop's own tools reference; never replace the shared service.
+    return on('internal/get', (ctx, key, _error, next) => {
+      const tools = next();
+      if (key !== 'tools' || !ctx.fiber?.provisions || ![...ctx.fiber.provisions].some(row => row.name === 'agentLoop')) return tools;
+      return new Proxy(tools, {
+        get(target, prop) {
+          const value = Reflect.get(target, prop, target);
+          if (typeof value !== 'function') return value;
+          // Preserve Cordis's traced receiver for native and PTC dispatch.
+          if (prop !== 'resolve') return value.bind(target);
+          return async input => {
+            await beforeSelection(window, input);
+            input.signal.throwIfAborted();
+            return value.call(target, input);
+          };
+        },
+      });
+    });
+  }
+
+  function coordinate(batch, blockers) {
+    // Child completion, approvals and jobs may need a root to make progress.
+    // Do not freeze other tasks while waiting for one of those dependencies.
+    const ready = blockers.every(({ reason, sessionId }) => {
+      if (reason !== 'agent_busy' && reason !== 'inbox_next_turn' && reason !== 'inbox_next_step') return false;
+      const agent = get('agents').get(sessionId);
+      return agent && peer(agent, batch.rootId);
+    });
+    if (!ready) return releaseSteps(batch.id);
+    const targets = new Set(agents().filter(agent => peer(agent, batch.rootId)));
+    if (!targets.size) return releaseSteps(batch.id);
+    if (gate) { gate.targets = targets; return; }
+    const window = { id: batch.id, targets, done: Promise.withResolvers() };
+    window.off = watchSelections(window);
+    gate = window;
+  }
 
   on('agent/status', ({ status }) => { if (status === 'running') pulse(); }, { global: true });
   get('sessionProjections')?.onChanged?.((_session, key, value) => {
@@ -114,14 +181,15 @@ export function upgradeActivity(get, on, warn) {
     const archived = new Set(get('workspaceRegistry')?.archivedSessionIds);
     const projections = get('sessionProjections');
     for (const agent of roster) {
-      if (agent.status !== 'idle') add('agent_busy', agent.id);
+      const waiting = paused.has(agent);
+      if (!waiting && agent.status !== 'idle') add('agent_busy', agent.id);
       const parked = archived.size && [...ancestry(agent, get)].some(header => archived.has(header.id));
       if (!parked) {
         const { nextTurn, nextStep } = agent.inbox;
         const stopped = (nextTurn.length || nextStep.length) && agent.status === 'idle'
           && agent.session.header.origin === 'subagent' && stoppedWithInbox(agent.session);
-        if (!stopped && nextTurn.length) add('inbox_next_turn', agent.id);
-        if (!stopped && nextStep.length) add('inbox_next_step', agent.id);
+        if (!waiting && !stopped && nextTurn.length) add('inbox_next_turn', agent.id);
+        if (!waiting && !stopped && nextStep.length) add('inbox_next_step', agent.id);
         const questions = projections?.snapshot(agent.session, ['userQuestions']).values.userQuestions;
         if (questions?.active.some(question => question.state === 'continued')) add('question_continued', agent.id);
       }
@@ -221,11 +289,13 @@ export function upgradeActivity(get, on, warn) {
           // make the native subagent tree probe wait on us.
           const current = await sample(signal);
           if (signal.aborted || current.ticket !== ticket || current.active.length) return;
-          for (const agent of current.roster) if (!reserve(agent)) return;
+          // A parked continuation already owns its running phase; native
+          // runMaintenance is exclusively for agents between turns.
+          for (const agent of current.roster) if (!paused.has(agent) && !reserve(agent)) return;
           const latest = agents();
           const blockers = scan(latest, held);
           if (maintenance.aborted || signal.aborted || Date.now() >= deadline || ticket !== revision
-            || latest.length !== current.roster.length || latest.some(agent => !held.has(agent)) || blockers.length) return;
+            || latest.length !== current.roster.length || latest.some(agent => !held.has(agent) && !paused.has(agent)) || blockers.length) return;
           // No await after the final check. Only this roster is held: an
           // earlier HMR transaction may create an Agent and await its turn.
           activeHolds = held;
@@ -242,7 +312,7 @@ export function upgradeActivity(get, on, warn) {
     }
   }
 
-  return { sample, claim, active: () => scan(agents(), activeHolds) };
+  return { sample, claim, coordinate, releaseSteps, active: () => scan(agents(), activeHolds) };
 }
 
 export async function deliverUpgradeReport(batch, { get, freezeMessage, signal, waitMs, flushWaitMs, pollMs, mark }) {

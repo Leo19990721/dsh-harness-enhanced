@@ -109,6 +109,7 @@ async function setup(t, { install, previous = [], root = agent('root'), quiet = 
       async withFileLock(key, action, { waitMs = 2_000, signal } = {}) {
         const end = Date.now() + waitMs;
         while (locks.has(key)) {
+          hooks.contended = key;
           if (Date.now() >= end) throw new Error(`atomic-write: timed out waiting for the writer lock at ${key}.lock`);
           await delay(2, undefined, { signal });
         }
@@ -121,6 +122,20 @@ async function setup(t, { install, previous = [], root = agent('root'), quiet = 
     const stop = () => { owned.forEach(off => off()); engine.dispose(); };
     mounts.push({ ...engine, stop });
     return mounts.at(-1);
+  };
+  const loop = { fiber: { provisions: new Set() } };
+  loop.fiber.provisions.add({ name: 'agentLoop', ctx: loop });
+  const watching = () => [...listeners].some(listener => listener.name === 'internal/get');
+  const waitForWorker = () => until(watching, Boolean);
+  const registry = { resolve(input) { assert.equal(this, registry); return input; } };
+  function lookup(ctx = loop) {
+    const hooks = [...listeners].filter(listener => listener.name === 'internal/get');
+    const dispatch = () => hooks.length ? hooks.shift().fn(ctx, 'tools', undefined, dispatch) : registry;
+    return dispatch();
+  }
+  const step = (agent, signal = new AbortController().signal) => {
+    agent.log.push({ type: 'step/end', data: { turn: 1, step: 1 } });
+    return Promise.resolve(lookup().resolve({ agent, signal }));
   };
   const current = mount();
   t.after(async () => { for (const engine of mounts) engine.stop(); await Promise.all(mounts.map(engine => engine.settled())); await rm(dir, { recursive: true, force: true }); });
@@ -141,7 +156,8 @@ async function setup(t, { install, previous = [], root = agent('root'), quiet = 
   const queue = (paths, overrides, engine = current, caller = root) => engine.execute({ action: 'install_bundle', paths, ...overrides }, exec(caller));
   const status = (id, engine = current, caller = root) => engine.execute({ action: 'status', ...(id !== undefined && { id }), includeActive: true }, exec(caller));
   const settled = (id, engine = current) => until(() => status(id, engine), b => !!b.report && !['pending', 'sending'].includes(b.report.status) && b.report.reason !== 'flush_pending');
-  return { dir, dataDir, current, mount, root, live, bundles, calls, services, emit, pack, exec, queue, status, settled, jobs, pending, providers, archived, flushed, hooks };
+  return { dir, dataDir, current, mount, root, live, bundles, calls, services, emit, pack, exec, queue, status, settled,
+    jobs, pending, providers, archived, flushed, hooks, locks, watching, waitForWorker, lookup, registry, step };
 }
 
 test('checks the whole archive batch, reserves one batch during validation, and installs self last', async t => {
@@ -420,15 +436,148 @@ test('missing or isolated policy denies queue; foreign status/cancel see no batc
   assert.equal(stored.batches[batch.id].items[0].result.packageResult.output, 'private-output');
 });
 
+test('a worker awaiting the cross-process lease cannot pause a running peer', async t => {
+  const h = await setup(t);
+  const peer = agent('peer');
+  peer.status = 'running';
+  h.live.push(peer);
+  const key = join(h.dataDir, 'worker');
+  h.locks.add(key);
+  let batch;
+  try {
+    batch = await h.queue([await h.pack('one')]);
+    await until(() => h.hooks.contended, Boolean);
+    assert.equal(h.lookup(), h.registry);
+    assert.equal(h.watching(), false);
+    assert.equal((await h.step(peer)).agent, peer);
+    assert.equal(h.calls.length, 0);
+  } finally { h.locks.delete(key); }
+  await h.waitForWorker();
+  const next = h.step(peer);
+  assert.equal((await h.settled(batch.id)).status, 'completed');
+  assert.equal((await next).agent, peer);
+});
+
+test('peer steps wait through the batch, retain input and survive self replacement until native settlement', async t => {
+  const installs = [Promise.withResolvers(), Promise.withResolvers()];
+  const h = await setup(t, { install: () => installs[h.calls.length - 1].promise,
+    previous: [{ name: self, version: '1.0.0', installed: true, enabled: true }] });
+  const peer = agent('peer');
+  peer.status = 'running';
+  h.live.push(peer);
+  const batch = await h.queue([await h.pack(self, '2.0.0'), await h.pack('other')]);
+  await h.waitForWorker();
+  assert.equal(h.lookup({ fiber: { provisions: new Set() } }), h.registry, 'other service readers are untouched');
+  const first = { agent: peer, signal: new AbortController().signal };
+  assert.equal(await h.lookup().resolve(first), first, 'first selection is never paused');
+  let resumed = 0;
+  const step = h.step(peer).then(input => { resumed++; return input; });
+  peer.inbox.nextTurn.push(trigger);
+  try {
+    await until(() => h.calls.length || resumed, Boolean);
+    assert.equal(resumed, 0);
+    assert.equal(h.calls.length, 1);
+    assert.equal((await h.status(batch.id)).active.length, 0);
+    installs[0].resolve({ application: 'applied', stage: 'enable', changed: true });
+    await until(() => h.calls.length, count => count === 2);
+    h.current.stop();
+    h.bundles[0].version = '2.0.0';
+    const replacement = h.mount('2.0.0');
+    await h.status(batch.id, replacement);
+    assert.equal(resumed, 0, 'a self-reload must not release a parked step mid-install');
+    installs[1].resolve({ application: 'applied', stage: 'enable', changed: true });
+    assert.equal((await step).agent, peer);
+    assert.equal(resumed, 1);
+    assert.equal(h.lookup(), h.registry);
+    assert.equal((await h.settled(batch.id, replacement)).status, 'completed');
+    assert.deepEqual(peer.inbox.nextTurn, [trigger]);
+    assert.equal(peer.received.length, 0);
+  } finally { for (const i of installs) i.resolve({ application: 'failed' }); }
+});
+
+test('cancel, failed install and turn abort each free only their own cooperative wait', async t => {
+  const h = await setup(t, { quiet: 60, install: () => ({ application: 'failed', stage: 'install' }) });
+  const peer = agent('peer');
+  const path = await h.pack('one');
+  h.live.push(peer);
+  for (const action of ['cancel', 'abort', 'failed']) {
+    peer.status = 'running';
+    const batch = await h.queue([path]);
+    await h.waitForWorker();
+    const turn = new AbortController();
+    const waiting = h.step(peer, turn.signal);
+    await until(() => h.status(batch.id), row => !row.active.length);
+    if (action === 'abort') {
+      turn.abort();
+      await assert.rejects(waiting, { name: 'AbortError' });
+      peer.status = 'idle';
+    }
+    if (action !== 'failed') assert.equal((await h.current.execute({ action: 'cancel', id: batch.id }, h.exec())).status, 'cancelled');
+    assert.equal((await h.settled(batch.id)).status, action === 'failed' ? 'failed' : 'cancelled');
+    if (action !== 'abort') assert.equal((await waiting).agent, peer);
+    assert.equal(h.watching(), false);
+    h.root.inbox.nextTurn.length = 0;
+  }
+  assert.equal(h.calls.length, 1);
+});
+
+test('the initiator, child work, jobs and interactive input keep peers progressing instead of freezing them', async t => {
+  const h = await setup(t, { quiet: 60 });
+  const peer = agent('peer');
+  const child = agent('child', { header: { origin: 'subagent', parentSession: peer.id } });
+  peer.status = h.root.status = child.status = 'running';
+  h.live.push(peer, child);
+  const batch = await h.queue([await h.pack('one')]);
+  for (const target of [h.root, child, peer]) assert.equal((await h.step(target)).agent, target);
+  h.root.status = child.status = 'idle';
+  await h.waitForWorker();
+  const parked = h.step(peer);
+  await until(() => h.status(batch.id), row => !row.active.length);
+  h.jobs.push({ id: 'busy', status: 'running', owner: peer.id });
+  await until(h.watching, watching => !watching);
+  assert.equal((await parked).agent, peer);
+  assert.equal((await h.step(peer)).agent, peer);
+  h.pending.push({ event: 'approval/request' });
+  h.jobs.length = 0;
+  assert.equal((await h.step(peer)).agent, peer);
+  h.pending.length = 0;
+  peer.status = 'idle';
+  assert.equal((await h.settled(batch.id)).status, 'completed');
+});
+
+test('two peers stop independently and are both released at the batch deadline if a third stays busy', async t => {
+  const h = await setup(t);
+  const peers = [agent('one'), agent('two'), agent('slow')];
+  for (const peer of peers) peer.status = 'running';
+  h.live.push(...peers);
+  const batch = await h.queue([await h.pack('one')], { waitTimeoutMs: 350 });
+  await h.waitForWorker();
+  const resumed = [];
+  const waiting = peers.slice(0, 2).map(peer => h.step(peer).then(() => resumed.push(peer.id)));
+  await until(() => h.status(batch.id), row => row.active.some(item => item.reason === 'agent_busy'));
+  assert.deepEqual(resumed, []);
+  assert.equal((await h.settled(batch.id)).status, 'timed_out');
+  await Promise.all(waiting);
+  assert.deepEqual(resumed.sort(), ['one', 'two']);
+  assert.equal(h.watching(), false);
+  assert.equal(h.calls.length, 0);
+});
+
 test('native timeout releases maintenance but holds the lease until settlement', async t => {
   const native = Promise.withResolvers();
   const h = await setup(t, { installWaitMs: 40, install: () => native.promise });
   const cancels = [];
   h.services.pluginManager.cancelInstall = id => { cancels.push(id); return { status: 'too-late' }; };
   const path = await h.pack('one');
+  const peer = agent('peer');
+  peer.status = 'running';
+  h.live.push(peer);
   const batch = await h.queue([path, await h.pack('two')]);
+  await h.waitForWorker();
+  const step = h.step(peer);
   try {
     const timed = await until(() => h.status(batch.id), row => row.status === 'needs_review');
+    assert.equal((await step).agent, peer);
     assert.equal(timed.items[0].inFlight, true);
     assert.equal(timed.items[1].status, 'not_started');
     assert.equal(h.root.received.length, 0);

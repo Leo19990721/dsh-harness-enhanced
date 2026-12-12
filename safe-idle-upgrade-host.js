@@ -173,7 +173,7 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
       if (new Set(items.map(item => item.name)).size !== items.length) throw new Error('Each bundle name must be unique within the batch');
       items.sort((a, b) => Number(a.name === self.name) - Number(b.name === self.name));
       const granted = await approveEscalation({ requestedMode: 'danger-full-access', effectiveMode: policy.resolve({ session: agent.session }).mode, subject: 'plugin management operation',
-        justification: `${NAME} ${JSON.stringify({ action: 'install_bundle', enabled, items })}. Profile changes persist across sessions; installed Host code runs outside the workspace sandbox.`,
+        justification: `${NAME} ${JSON.stringify({ action: 'install_bundle', enabled, items })}. Other chats can pause between steps until installation finishes. Profile changes persist across sessions; installed Host code runs outside the workspace sandbox.`,
       }, { approver, agent, callId: exec.callId, toolName: NAME, signal: callSignal });
       if (granted !== 'danger-full-access') throw new Error('Native plugin management approval was not granted');
       const { active: blockers } = await activity.sample(callSignal);
@@ -218,7 +218,10 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
       await save();
       return 'cancelled';
     }, callSignal);
-    if (status === 'cancelled') start();
+    if (status === 'cancelled') {
+      activity.releaseSteps(args.id);
+      start();
+    }
     return { id: args.id, status };
   }
 
@@ -352,6 +355,7 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
         return;
       }
       const { active: busy, ticket } = await activity.sample(signal);
+      activity.coordinate(batch, busy);
       if (busy.length || ticket === undefined) {
         if (busy.length) blockers = busy;
         quietFrom = quietTicket = undefined;
@@ -498,7 +502,11 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
           const batch = store.batches[store.latestId];
           const unsent = Object.values(store.batches).find(needsReport);
           if (active(batch)) {
-            const work = await runBatch(batch.id);
+            // Keep peers parked across packages, including self-unload. The old
+            // worker still owns the native result until settlement or timeout.
+            let work;
+            try { work = await runBatch(batch.id); }
+            finally { activity.releaseSteps(batch.id); }
             if (!work?.pending) continue;
             // The worker can stop after its bounded observation, but the
             // lease must outlive it until the exact native request settles.
@@ -539,6 +547,7 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
     }).catch(error => {
       if (!signal.aborted) warn('safe idle upgrade: worker stopped', error);
     }).finally(() => {
+      activity.releaseSteps();
       worker = undefined;
       if (wake && !signal.aborted) start();
     });
@@ -565,7 +574,7 @@ export function registerSafeIdleUpgradeHost(ctx, timing) {
     scope.effect(() => () => engine.dispose(), 'harness-enhanced: stop safe idle upgrade worker');
     scope.tools.register(defineTool({
       name: NAME,
-      description: 'Queue approved local plugin bundles for installation when this profile is idle. Status is visible to the originating session and its root. Only the root can cancel. An upgrade receipt cannot queue another upgrade.',
+      description: 'Queue local plugin upgrades. Other chats pause between steps and resume automatically. Caller and root see status; only the root can cancel. Receipts cannot start upgrades.',
       parameters: {
         action: { type: 'string', required: true, enum: ['install_bundle', 'status', 'cancel'] },
         paths: { type: 'array', items: { type: 'string' }, description: 'Absolute paths to already-downloaded local .tgz files; required for install_bundle.' },

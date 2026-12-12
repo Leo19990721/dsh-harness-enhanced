@@ -4,7 +4,7 @@
 
 | 用途 | 参数 | 安装内容 |
 | --- | --- | --- |
-| **办公/领导推荐** | `-Profile office`（默认） | `dsh-toolbox-ui`、`dshmarket`；Harness Enhanced `0.1.17`、Toolbox Enhanced `0.1.8`、Windows MCP 增强版 `0.2.22`、Subscriptions Enhanced `0.4.37`。不安装手机远程。 |
+| **办公/领导推荐** | `-Profile office`（默认） | `dsh-toolbox-ui`、`dshmarket`；Harness Enhanced `0.1.18`、Toolbox Enhanced `0.1.8`、Windows MCP 增强版 `0.2.22`、Subscriptions Enhanced `0.4.37`。不安装手机远程。 |
 | **个人全量** | `-Profile full` | 办公 6 件套，再加 `ds-harness-remote` 和 Remote Enhanced `0.1.16`。 |
 
 **先打开 Desktop 一次，等主界面加载完，再从右下角托盘彻底退出。** 可先查看[安装脚本](docs/install-plugins.ps1)和[共用脚本](docs/desktop-deploy-common.ps1)。不克隆仓库，直接在 Windows 自带的 **Windows PowerShell 5.1** 粘贴运行：
@@ -20,7 +20,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 `-ExecutionPolicy Bypass` 只作用于这次子进程，便于运行刚下载的脚本，不改系统策略。去掉 `-Install` 只下载并校验 `.tgz`；包存放在 `%USERPROFILE%\.dsh\plugin-packages`，安装后请保留。浏览器配置、桌控初始化和验收见[办公部署手册](docs/office-setup.md)；已有办公环境请用[增量更新指南](docs/office-update.md)，避免降级。
 
-只装本仓库的 Harness Enhanced 时，从 [v0.1.17 Release](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/v0.1.17) 下载 `local-dsh-harness-enhanced-0.1.17.tgz`（不要选 Source code），在「插件 → 添加插件」粘贴该 `.tgz` 的绝对路径。适配基准为 DSH `0.2.2-rc.5`。
+只装本仓库的 Harness Enhanced 时，从 [v0.1.18 Release](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/v0.1.18) 下载 `local-dsh-harness-enhanced-0.1.18.tgz`（不要选 Source code），在「插件 → 添加插件」粘贴该 `.tgz` 的绝对路径。适配基准为 DSH `0.2.2-rc.5`。
 
 ## 代码块复制提示
 
@@ -78,11 +78,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 内置独立开关模块 `goal-awareness`（默认启用）。仅当当前会话存在未完成目标（进行中、受阻或已暂停）时，通过 DSH 原生运行时上下文向模型提示目标的 `id`、`revision`、状态与阻塞原因，方便模型在条件满足后主动调用 `update_goal` 收尾或提醒用户清理过时目标；没有未完成目标时不增加任何 token 开销。
 
-## 插件空闲升级
+## 插件升级时临时暂停其他会话
 
-`safe_idle_plugin_upgrade` 的 `install_bundle` 接收一批已下载的本地 `.tgz` 绝对路径。工具按当前会话的沙箱策略取得原生许可，锁定每个包的身份和内容，再返回批次 ID。每个 profile 同时只处理一批；每包安装前都须连续空闲至少 2 秒，包括未处理的可运行消息、审批、仍可回答的问题和后台任务。默认最多等待空闲 30 分钟；批次含 Harness Enhanced 时将它放到最后。
+从这个版本开始，用 `safe_idle_plugin_upgrade` 更新插件时，发起升级的会话先收尾。其他主会话做完当前步骤后暂停，安装结束就从同一轮继续。下一步会重新取得可用工具，能直接调用已生效的新版工具。期间发来的插话和排队消息仍由 DSH 按原投递方式处理。升级失败、取消或超时也会放行；你手动停止的任务保持停止。
 
-工具只为安装前已确认空闲的 Agent 占用原生维护位。期间发给这些 Agent 的消息留在收件箱，释放后由 DSH 正常处理；安装中新建的会话不追加维护锁。DSH `0.2.2-rc.5` 的后台作业和外部子代理只提供启动后的通知。工具在调用原生管理器前复查已知活跃任务；从原生管理器接单到安装结束期间，外部仍可启动新作业或外部子代理。
+`safe_idle_plugin_upgrade` 的 `install_bundle` 接收已下载的本地 `.tgz` 绝对路径，按原生权限核对整批安装包后返回批次 ID。每个 profile 同时只处理一批；Harness Enhanced 排在最后。每包安装前都要有连续 2 秒的安全窗口，默认最多等待 30 分钟。仍在执行的请求、工具、后台作业、子任务和待处理的审批或问题先正常收尾。遇到这些依赖时，暂时放行其他会话，等条件满足再尝试。
+
+空闲会话由 DSH 的维护机制保留消息。只有取得升级执行权后才会暂停任务；宿主没有可用的步骤边界时，等会话自然空闲。安装期间新建的会话不追加维护锁；DSH `0.2.2-rc.5` 的外部子代理和后台作业只提供启动后的通知，原生管理器接单后仍可能有新作业启动。
 
 发起会话及其根会话可用 `status`；`includeActive: true` 仅在本会话树内显示阻塞者身份。首包交给原生安装器前，只能由根会话用 `cancel` 取消。工具不卸载旧包、不重启；`enabled: false` 保留原有启用状态。`restart-required` 表示须重启；`needs_review` 表示须核对，若同时显示 `inFlight`，请等原生安装收尾，不要重试。
 
@@ -110,6 +112,6 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 以 DSH `0.2.2-rc.5` 的原生接口为适配基准。侧栏只接续同一个按钮、同一个分组且可见行确实增加的展开操作；未识别的界面保持原生行为。消息恢复使用 `conversation.chat.turnTail` 和 Connection 所有者专用的只读路由，复用 Session 历史的原生读取方式，向客户端最多返回匹配的一条文字。插件只检查 25 万个事件以内的日志。会话尚未载入内存时，仅查找已确认采用当前格式、磁盘文件不超过 8 MiB 的记录；实际解压由 DSH 处理。
 
-改完客户端源码后运行 `node build.mjs`。`pnpm test` 检查客户端生成结果和策略单测；Windows 上可运行 `pwsh -File tests/run-installed-compaction.ps1`，用已安装的 DSH 原生循环和热重载服务测试压缩及空闲升级，不调用模型服务、不改当前 profile。`build-compaction.mjs` 用同一版 DSH 的预设生成覆盖，只更换压缩后端一行。
+改完客户端源码后运行 `node build.mjs`。`pnpm test` 检查客户端生成结果和策略单测；Windows 上可运行 `pwsh -File tests/run-installed-compaction.ps1`，用已安装的 DSH 原生循环和热重载服务测试压缩、升级暂停和同轮恢复，不调用模型服务、不改当前 profile。`build-compaction.mjs` 用同一版 DSH 的预设生成覆盖，只更换压缩后端一行。
 
 用 `pnpm pack --pack-destination .local-install` 生成安装包，在 DSH「插件 → 添加插件」粘贴 `.tgz` 的绝对路径。替换已安装版本后，若管理器提示需要重启，等手头任务结束再退出并重新打开 DSH；用新会话验证。要回退但保留三项原有增强，添加 `.local-install/local-dsh-harness-enhanced-0.1.3.tgz`，然后重新打开 DSH。

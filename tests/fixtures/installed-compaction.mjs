@@ -80,9 +80,10 @@ class Adapter extends llm.LlmAdapter {
       this.failures--;
       throw new llm.LlmError('synthetic upstream failure', 'SERVER');
     }
-    const call = !auxiliary && this.ordinary.length <= this.toolSteps;
+    const step = this.toolSession ? this.ordinary.filter(row => row.sessionId === this.toolSession).length : this.ordinary.length;
+    const call = !auxiliary && (!this.toolSession || this.toolSession === request.sessionId) && step <= this.toolSteps;
     const block = call
-      ? { type: 'tool-call', id: llm.ToolCallId(`step-${this.ordinary.length}`), name: 'read_fixture', arguments: '{}' }
+      ? { type: 'tool-call', id: llm.ToolCallId(`step-${step}`), name: 'read_fixture', arguments: '{}' }
       : { type: 'text', text: auxiliary ? 'Fixture checkpoint' : 'OK' };
     yield { type: 'block-start', index: 0, blockType: block.type };
     yield { type: 'block-end', index: 0, block };
@@ -701,6 +702,152 @@ test('cold queued ledger mounted inside real HMR starts its install in a separat
   assert.equal((await eventually(() => h.status(agent, id), row => row.report?.status === 'reported')).status, 'completed');
   assert.equal(transactionEntered, 1);
   assert.equal(h.installs.length, 1);
+});
+
+// Release the first tool only when the worker owns its lease and is listening
+// for a step boundary. Queue acknowledgement by itself makes no such promise.
+function armed(ctx) {
+  const ready = Promise.withResolvers();
+  const stop = ctx.on('internal/listener', name => {
+    if (name === 'internal/get') { stop(); ready.resolve(); }
+  });
+  return ready.promise;
+}
+
+test('native upgrade resumes with the replacement tool on the very next step and keeps queued followups in order', async t => {
+  const toolStarted = Promise.withResolvers(), releaseTool = Promise.withResolvers();
+  const inInstall = Promise.withResolvers(), finishInstall = Promise.withResolvers();
+  const reads = [];
+  const h = await upgradeFixture(t, {
+    async install() {
+      unregister();
+      register(2);
+      inInstall.resolve();
+      await finishInstall.promise;
+    },
+  });
+  const root = await h.create();
+  const other = await h.create();
+  const register = version => h.ctx.tools.register(tools.defineTool({
+    name: 'read_fixture', description: `Read version ${version}`, parameters: {},
+    output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
+    async execute() {
+      if (version === 1) {
+        toolStarted.resolve();
+        await releaseTool.promise;
+      }
+      reads.push(version);
+      return `output ${version}`;
+    },
+  }), { when: ({ agent }) => agent === other });
+  const unregister = register(1);
+  h.adapter.toolSession = other.id;
+  h.adapter.toolSteps = 2;
+  const otherRequests = () => h.adapter.ordinary.filter(request => request.sessionId === other.id);
+  await h.mount();
+
+  const initial = user('run real tool before upgrade');
+  const steer = user('steering sent during install');
+  const follow1 = user('first queued follow-up during install');
+  const follow2 = user('second queued follow-up during install');
+  let queued;
+  try {
+    other.followup(initial);
+    await within(toolStarted.promise);
+    const listening = armed(h.ctx);
+    queued = await h.queue(root);
+    assert.equal(queued.status, 'queued');
+    await within(listening);
+    releaseTool.resolve();
+
+    await within(inInstall.promise, 5_000);
+    assert.deepEqual(reads, [1]);
+    assert.equal(events(other.session, 'tool/result').length, 1);
+    assert.equal(events(other.session, 'step/end').length, 1);
+    assert.equal(events(other.session, 'step/start').length, 1);
+    assert.equal(events(other.session, 'turn/end').length, 0);
+    assert.equal(otherRequests().length, 1);
+
+    other.followup(follow1);
+    other.steer(steer);
+    other.followup(follow2);
+    assert.deepEqual(other.inbox.nextStep.map(message => message.id), [steer.id]);
+    assert.deepEqual(other.inbox.nextTurn.map(message => message.id), [follow1.id, follow2.id]);
+    assert.equal(events(other.session, 'user/message').some(event => event.data.id === follow1.id || event.data.id === follow2.id), false);
+    assert.equal(otherRequests().length, 1);
+  } finally {
+    releaseTool.resolve();
+    finishInstall.resolve();
+  }
+
+  await within(other.whenIdle(), 5_000);
+  const done = await eventually(() => h.status(root, queued.id), row => row.report?.status === 'reported');
+  assert.equal(done.status, 'completed');
+  assert.equal(h.installs.length, 1);
+  await within(root.whenIdle(), 5_000);
+
+  assert.equal(codeOf(other.session), undefined);
+  const toolResults = events(other.session, 'tool/result');
+  assert.deepEqual(toolResults.map(row => [row.data.message.toolCallId, visible(row.data.message)]),
+    [['step-1', 'output 1'], ['step-2', 'output 2']]);
+  assert.deepEqual(reads, [1, 2]);
+  assert.equal(other.inbox.hasPending, false);
+  assert.deepEqual(
+    events(other.session, 'step/start').map(event => ({ turn: event.data.turn, step: event.data.step })),
+    [{ turn: 1, step: 1 }, { turn: 1, step: 2 }, { turn: 1, step: 3 }, { turn: 2, step: 1 }, { turn: 3, step: 1 }],
+  );
+  assert.deepEqual(
+    events(other.session, 'turn/end').map(event => ({ turn: event.data.turn, kind: event.data.reason.kind })),
+    [{ turn: 1, kind: 'completed' }, { turn: 2, kind: 'completed' }, { turn: 3, kind: 'completed' }],
+  );
+  const ids = [initial.id, steer.id, follow1.id, follow2.id];
+  for (const id of ids) assertAdmittedOnce(other, id);
+  assert.deepEqual(events(other.session, 'user/message').filter(event => event.data.source.kind === 'user').map(event => event.data.id), ids);
+  assert.equal(events(other.session, 'tool/call').length, 2);
+  assert.equal(other.session.deriveMessages().filter(message => message.role === 'tool').length, 2);
+
+  const requests = otherRequests();
+  const inputs = req => req.messages.filter(message => message.role === 'user' && message.source?.kind === 'user').map(message => message.id);
+  // Steering sent after the loop has claimed step 2 belongs to the next
+  // unclaimed step; ordinary followups still get individual turns.
+  assert.deepEqual(requests.map(inputs), [[initial.id], [initial.id], ids.slice(0, 2), ids.slice(0, 3), ids]);
+  assert.deepEqual(requests.map(req => req.messages.filter(message => message.role === 'tool').length), [0, 1, 2, 2, 2]);
+  assert.deepEqual(requests.slice(0, 2).map(req => req.tools.find(tool => tool.name === 'read_fixture')?.description),
+    ['Read version 1', 'Read version 2']);
+});
+
+test('stopping a parked native turn takes effect before install returns and does not replay its tool', async t => {
+  const start = Promise.withResolvers(), finish = Promise.withResolvers();
+  const installing = Promise.withResolvers(), release = Promise.withResolvers();
+  const h = await upgradeFixture(t, { async install() { installing.resolve(); await release.promise; } });
+  const root = await h.create(), other = await h.create();
+  await h.mount();
+  h.adapter.toolSession = other.id;
+  h.adapter.toolSteps = 2;
+  h.ctx.tools.register(tools.defineTool({
+    name: 'read_fixture', description: 'read before cancel', parameters: {},
+    output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
+    async execute() { start.resolve(); await finish.promise; return 'done'; },
+  }));
+  let batch;
+  try {
+    other.followup(user('stop during the upgrade'));
+    await within(start.promise);
+    const listening = armed(h.ctx);
+    batch = await h.queue(root);
+    await within(listening);
+    finish.resolve();
+    await within(installing.promise, 5_000);
+    assert.equal(events(other.session, 'turn/end').length, 0);
+    other.cancel({ kind: 'user' });
+    await within(other.whenIdle());
+    assert.deepEqual(events(other.session, 'turn/end').map(row => row.data.reason), [{ kind: 'aborted', reason: { kind: 'user' } }]);
+  } finally { finish.resolve(); release.resolve(); }
+  await eventually(() => h.status(root, batch.id), row => row.report?.status === 'reported');
+  assert.equal(other.status, 'idle');
+  assert.equal(events(other.session, 'turn/start').length, 1);
+  assert.equal(events(other.session, 'step/start').length, 1);
+  assert.equal(events(other.session, 'tool/result').length, 1);
 });
 
 async function collabFixture(t) {

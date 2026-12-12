@@ -23,6 +23,24 @@ window.__ModuleLoader__.load({
       if (anchor?.matches(rowRole)) return anchor;
     }
 
+    // The chat already renders both a real text layer and a decorative duplicate,
+    // and supplies a still SVG alongside its animated mask. Keep the live label.
+    function reduceChatMotion(document) {
+      const style = document.createElement('style');
+      style.dataset.pluginCss = '@local/dsh-harness-enhanced/chat-motion.css';
+      style.textContent = `
+        [data-chat-flow] [data-shimmer] > span[aria-hidden="true"][inert],
+        [data-chat-running] span[aria-hidden="true"] > span:has(+ svg[viewBox="0 0 16 16"]) {
+          display: none;
+        }
+        [data-chat-running] span[aria-hidden="true"] > span + svg[viewBox="0 0 16 16"] {
+          display: initial;
+        }
+      `;
+      document.head.append(style);
+      return () => style.remove();
+    }
+
     function attach(view) {
       const { document } = view;
       const expansion = createExpansion({
@@ -132,6 +150,7 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots'],
       apply(ctx) {
+        ctx.effect(() => reduceChatMotion(window.document), 'harness-enhanced: lightweight chat status');
         ctx.effect(() => attach(window), 'harness-enhanced: expand remaining sessions');
         ctx.effect(() => attachCopyTooltip(window), 'harness-enhanced: dismiss stale code copy tooltips');
         hideSidebarMore(ctx.slots);

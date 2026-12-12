@@ -4,7 +4,7 @@
 
 | 用途 | 参数 | 安装内容 |
 | --- | --- | --- |
-| **办公/领导推荐** | `-Profile office`（默认） | `dsh-toolbox-ui`、`dshmarket`；Harness Enhanced `0.1.20`、Toolbox Enhanced `0.1.9`、Windows MCP 增强版 `0.2.22`、Subscriptions Enhanced `0.4.39`。不安装手机远程。 |
+| **办公/领导推荐** | `-Profile office`（默认） | `dsh-toolbox-ui`、`dshmarket`；Harness Enhanced `0.1.21`、Toolbox Enhanced `0.1.9`、Windows MCP 增强版 `0.2.22`、Subscriptions Enhanced `0.4.39`。不安装手机远程。 |
 | **个人全量** | `-Profile full` | 办公 6 件套，再加 `ds-harness-remote` 和 Remote Enhanced `0.1.18`。 |
 
 **先打开 Desktop 一次，等主界面加载完，再从右下角托盘彻底退出。** 可先查看[安装脚本](docs/install-plugins.ps1)和[共用脚本](docs/desktop-deploy-common.ps1)。不克隆仓库，直接在 Windows 自带的 **Windows PowerShell 5.1** 粘贴运行：
@@ -20,7 +20,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 `-ExecutionPolicy Bypass` 只作用于这次子进程，便于运行刚下载的脚本，不改系统策略。去掉 `-Install` 只下载并校验 `.tgz`；包存放在 `%USERPROFILE%\.dsh\plugin-packages`，安装后请保留。浏览器配置、桌控初始化和验收见[办公部署手册](docs/office-setup.md)；已有办公环境请用[增量更新指南](docs/office-update.md)，避免降级。
 
-只装本仓库的 Harness Enhanced 时，从 [v0.1.20 Release](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/v0.1.20) 下载 `local-dsh-harness-enhanced-0.1.20.tgz`（不要选 Source code），在「插件 → 添加插件」粘贴该 `.tgz` 的绝对路径。适配基准为 DSH `0.2.2-rc.5`。
+只装本仓库的 Harness Enhanced 时，从 [v0.1.21 Release](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/v0.1.21) 下载 `local-dsh-harness-enhanced-0.1.21.tgz`（不要选 Source code），在「插件 → 添加插件」粘贴该 `.tgz` 的绝对路径。适配基准为 DSH `0.2.2-rc.5`。
+
+## 轻量显示
+
+启用插件后，聊天中的运行文字保留原文和实时计时，鲸尾使用静态图标。工具详情仍可展开。子智能体菜单收起时只统计直属任务，展开后才整理当前分支。已归档的分支有后代重新运行时会回到活动列表。停用插件可恢复原生动效。
 
 ## 代码块复制提示
 

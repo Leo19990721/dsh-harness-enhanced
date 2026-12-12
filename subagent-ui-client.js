@@ -1,4 +1,4 @@
-import { createSubagentArchiveStore, partitionSubagentEntries, resolveSubagentModelInfo } from './subagent-ui.js';
+import { createSubagentArchiveStore, partitionSubagentEntries, resolveSubagentModelInfo, selectSubagentBranch, sameSubagentBranch } from './subagent-ui.js';
 
 const HE_SUBAGENT_CHAT_ADDRESS = 'dsh-resource://subagentchat/session/';
 const HE_SUBAGENT_NS = 'harnessEnhanced.subagentUi';
@@ -730,34 +730,28 @@ export function registerSubagentUi(ctx, React, ReactDOM, primitives, view = wind
       renderFooter,
     } = props;
     const ancestorSwitcher = variant === 'switcher' && openTitle !== undefined;
-    const projections = useSessions(state => state.projectionsBySession);
-    const summaries = useSessions(state => state.byId);
-    const statuses = useSessionStatus(value => value);
+    const [open, setOpen] = useState(false);
+    const branch = useSessions(state => selectSubagentBranch(state, rootSessionId, open), sameSubagentBranch);
+    const { projections, summaries } = branch;
+    const running = useSessionStatus(
+      statuses => new Set(Object.keys(summaries).filter(id => statuses.get(id)?.running ?? summaries[id]?.running)),
+      (a, b) => a.size === b.size && [...a].every(id => b.has(id)),
+    );
     const modelCatalog = useSyncExternalStore(modelCatalogFace.subscribe, modelCatalogFace.getSnapshot);
     const archiveVersion = useSyncExternalStore(archiveStore.subscribe, archiveStore.getVersion);
-
-    const catalogs = useMemo(() => Object.fromEntries(
-      Object.entries(projections).map(([id, snapshot]) => {
-        const projected = snapshot.values.subagentCatalog;
-        return [id, {
-          state: snapshot.state === 'idle'
-            ? (projected === undefined ? 'idle' : 'ready')
-            : (snapshot.state === 'migration-required' && projected !== undefined ? 'ready' : snapshot.state),
-          error: snapshot.error,
-          entries: (projected ?? []).map(entry => ({
-            ...entry,
-            activity: (statuses.get(entry.id)?.running ?? summaries[entry.id]?.running) === true ? 'running' : 'inactive',
-          })),
-        }];
-      }),
-    ), [projections, summaries, statuses]);
-
+    const catalogs = useMemo(() => {
+      const result = Object.create(null);
+      for (const [id, row] of Object.entries(branch.catalogs)) {
+        result[id] = { ...row, entries: row.entries.map(entry => ({
+          ...entry, activity: running.has(entry.id) ? 'running' : 'inactive',
+        })) };
+      }
+      return result;
+    }, [branch, running]);
     const catalog = catalogs[rootSessionId];
     const prepareLevel = sessionId => {
       prepareCatalog(sessionId).catch(() => {});
     };
-
-    const [open, setOpen] = useState(false);
     const [expanded, setExpanded] = useState(() => new Set());
     const [historyOpen, setHistoryOpen] = useState(false);
     const rootRef = useRef(null);
@@ -779,9 +773,10 @@ export function registerSubagentUi(ctx, React, ReactDOM, primitives, view = wind
     const directChildren = catalog?.entries ?? [];
     const directCount = directChildren.length;
     const runningCount = directChildren.filter(entry => entry.activity === 'running').length;
-    const progress = heSubagentCatalogProgress(directChildren, summaries, t);
+    const progress = open && heSubagentCatalogProgress(directChildren, summaries, t);
 
     const partitioned = useMemo(() => {
+      if (!open) return;
       const prefs = archiveStore.get(rootSessionId);
       return partitionSubagentEntries(directChildren, {
         archivedIds: prefs.archivedIds,
@@ -789,7 +784,7 @@ export function registerSubagentUi(ctx, React, ReactDOM, primitives, view = wind
         currentSessionId,
         hasRunningDescendant: id => heSubagentHasRunningDescendant(id, catalogs),
       });
-    }, [directChildren, rootSessionId, currentSessionId, catalogs, archiveVersion]);
+    }, [open, directChildren, rootSessionId, currentSessionId, catalogs, archiveVersion]);
 
     const presentedCatalog = catalog ?? (variant === 'switcher' || hasBoardContent
       ? { entries: [], state: 'idle', error: null }
@@ -810,8 +805,10 @@ export function registerSubagentUi(ctx, React, ReactDOM, primitives, view = wind
       cancelHoverClose();
       if (next) {
         if (triggerRef.current === null) return;
-        setOpen(true);
-        prepareLevel(rootSessionId);
+        if (!open) {
+          setOpen(true);
+          prepareLevel(rootSessionId);
+        }
       } else {
         pinnedRef.current = false;
         setOpen(false);
@@ -919,10 +916,7 @@ export function registerSubagentUi(ctx, React, ReactDOM, primitives, view = wind
       ref: rootRef,
       className: `he-subagent-root${variant === 'switcher' ? ' he-subagent-switcherRoot' : ''}`,
       onPointerEnter: event => {
-        if (event.pointerType !== 'touch') {
-          prepareLevel(rootSessionId);
-          scheduleHoverOpen();
-        }
+        if (event.pointerType !== 'touch') scheduleHoverOpen();
       },
       onPointerLeave: scheduleHoverClose,
     },
@@ -1127,11 +1121,11 @@ export function registerSubagentUi(ctx, React, ReactDOM, primitives, view = wind
     },
     async prepareCatalog(parentSessionId) {
       await ctx.sessions.refreshProjections(parentSessionId);
-      const parent = ctx.sessions.list.getSnapshot().projectionsBySession[parentSessionId];
+      const state = ctx.sessions.list.getSnapshot();
+      const parent = state.projectionsBySession[parentSessionId];
       if (parent?.state !== 'ready') return;
       const targets = (parent.values.subagentCatalog ?? []).filter(entry => {
         if (entry.mode === 'external') return false;
-        const state = ctx.sessions.list.getSnapshot();
         return state.byId[entry.id]?.formatStatus !== 'migration-required'
           && state.projectionsBySession[entry.id]?.state !== 'migration-required'
           && state.projectionsBySession[entry.id]?.state !== 'error';
@@ -1231,9 +1225,8 @@ export function registerSubagentUi(ctx, React, ReactDOM, primitives, view = wind
     const address = useSession(session => session?.subagent?.address);
     const parentId = useSessions(state => {
       if (address?.childSessionId === lineageSessionId) return address.parentSessionId;
-      for (const [candidateParent, snapshot] of Object.entries(state.projectionsBySession)) {
-        if (snapshot.values.subagentCatalog?.some(entry => entry.id === lineageSessionId)) return candidateParent;
-      }
+      // The native list includes projection-only children. This slot is also
+      // mounted on ordinary roots and forks; a parent id alone isn't a subagent.
       const summary = state.byId[lineageSessionId];
       return summary?.origin === 'subagent' ? summary.parentId : undefined;
     });

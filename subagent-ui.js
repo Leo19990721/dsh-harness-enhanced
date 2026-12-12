@@ -2,6 +2,48 @@ export const SUBAGENT_ARCHIVE_STORAGE_KEY = 'dsh.harness-enhanced.subagent-archi
 export const DEFAULT_SUBAGENT_RECENT_LIMIT = 4;
 const SUBAGENT_MAX_STORED_PARENTS = 200;
 
+// Look up only the active family. A closed header only needs its direct children;
+// an open menu also needs folded descendants to protect running branches from archive.
+export function selectSubagentBranch(state, root, open) {
+  const projections = Object.create(null);
+  const summaries = Object.create(null);
+  const catalogs = Object.create(null);
+  const pending = new Set([root]);
+  for (const id of pending) {
+    const snapshot = state.projectionsBySession[id];
+    if (!snapshot) continue;
+    const entries = snapshot.values.subagentCatalog;
+    const ready = entries !== undefined && (snapshot.state === 'idle' || snapshot.state === 'migration-required');
+    catalogs[id] = { entries: entries ?? EMPTY_CHILDREN, state: ready ? 'ready' : snapshot.state, error: snapshot.error };
+    if (open) projections[id] = snapshot;
+    for (const child of catalogs[id].entries) {
+      summaries[child.id] = state.byId[child.id];
+      if (open && child.mode !== 'external') pending.add(child.id);
+    }
+  }
+  return { root, open, catalogs, projections, summaries };
+}
+
+const EMPTY_CHILDREN = Object.freeze([]);
+
+// Host rebuilds the list envelopes even when all the relevant projections are unchanged.
+export function sameSubagentBranch(a, b) {
+  if (a.root !== b.root || a.open !== b.open) return false;
+  for (const id of Object.keys(a.catalogs)) {
+    const prev = a.catalogs[id], next = b.catalogs[id];
+    if (prev.entries !== next?.entries || prev.state !== next.state || prev.error !== next.error) return false;
+  }
+  if (Object.keys(a.catalogs).length !== Object.keys(b.catalogs).length) return false;
+  for (const id of Object.keys(a.summaries)) {
+    const prev = a.summaries[id], next = b.summaries[id];
+    if (prev?.running !== next?.running) return false;
+    if (a.open && (prev?.title !== next?.title || prev?.formatStatus !== next?.formatStatus
+        || prev?.blank !== next?.blank || prev?.projectionValues !== next?.projectionValues
+        || a.projections[id]?.values.modelSelection !== b.projections[id]?.values.modelSelection)) return false;
+  }
+  return true;
+}
+
 function subagentUiNonEmpty(value) {
   return typeof value === 'string' && value.trim().length > 0;
 }

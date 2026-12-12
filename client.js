@@ -548,6 +548,48 @@ window.__ModuleLoader__.load({
     const DEFAULT_SUBAGENT_RECENT_LIMIT = 4;
     const SUBAGENT_MAX_STORED_PARENTS = 200;
 
+    // Look up only the active family. A closed header only needs its direct children;
+    // an open menu also needs folded descendants to protect running branches from archive.
+    function selectSubagentBranch(state, root, open) {
+      const projections = Object.create(null);
+      const summaries = Object.create(null);
+      const catalogs = Object.create(null);
+      const pending = new Set([root]);
+      for (const id of pending) {
+        const snapshot = state.projectionsBySession[id];
+        if (!snapshot) continue;
+        const entries = snapshot.values.subagentCatalog;
+        const ready = entries !== undefined && (snapshot.state === 'idle' || snapshot.state === 'migration-required');
+        catalogs[id] = { entries: entries ?? EMPTY_CHILDREN, state: ready ? 'ready' : snapshot.state, error: snapshot.error };
+        if (open) projections[id] = snapshot;
+        for (const child of catalogs[id].entries) {
+          summaries[child.id] = state.byId[child.id];
+          if (open && child.mode !== 'external') pending.add(child.id);
+        }
+      }
+      return { root, open, catalogs, projections, summaries };
+    }
+
+    const EMPTY_CHILDREN = Object.freeze([]);
+
+    // Host rebuilds the list envelopes even when all the relevant projections are unchanged.
+    function sameSubagentBranch(a, b) {
+      if (a.root !== b.root || a.open !== b.open) return false;
+      for (const id of Object.keys(a.catalogs)) {
+        const prev = a.catalogs[id], next = b.catalogs[id];
+        if (prev.entries !== next?.entries || prev.state !== next.state || prev.error !== next.error) return false;
+      }
+      if (Object.keys(a.catalogs).length !== Object.keys(b.catalogs).length) return false;
+      for (const id of Object.keys(a.summaries)) {
+        const prev = a.summaries[id], next = b.summaries[id];
+        if (prev?.running !== next?.running) return false;
+        if (a.open && (prev?.title !== next?.title || prev?.formatStatus !== next?.formatStatus
+            || prev?.blank !== next?.blank || prev?.projectionValues !== next?.projectionValues
+            || a.projections[id]?.values.modelSelection !== b.projections[id]?.values.modelSelection)) return false;
+      }
+      return true;
+    }
+
     function subagentUiNonEmpty(value) {
       return typeof value === 'string' && value.trim().length > 0;
     }
@@ -1559,34 +1601,28 @@ window.__ModuleLoader__.load({
           renderFooter,
         } = props;
         const ancestorSwitcher = variant === 'switcher' && openTitle !== undefined;
-        const projections = useSessions(state => state.projectionsBySession);
-        const summaries = useSessions(state => state.byId);
-        const statuses = useSessionStatus(value => value);
+        const [open, setOpen] = useState(false);
+        const branch = useSessions(state => selectSubagentBranch(state, rootSessionId, open), sameSubagentBranch);
+        const { projections, summaries } = branch;
+        const running = useSessionStatus(
+          statuses => new Set(Object.keys(summaries).filter(id => statuses.get(id)?.running ?? summaries[id]?.running)),
+          (a, b) => a.size === b.size && [...a].every(id => b.has(id)),
+        );
         const modelCatalog = useSyncExternalStore(modelCatalogFace.subscribe, modelCatalogFace.getSnapshot);
         const archiveVersion = useSyncExternalStore(archiveStore.subscribe, archiveStore.getVersion);
-
-        const catalogs = useMemo(() => Object.fromEntries(
-          Object.entries(projections).map(([id, snapshot]) => {
-            const projected = snapshot.values.subagentCatalog;
-            return [id, {
-              state: snapshot.state === 'idle'
-                ? (projected === undefined ? 'idle' : 'ready')
-                : (snapshot.state === 'migration-required' && projected !== undefined ? 'ready' : snapshot.state),
-              error: snapshot.error,
-              entries: (projected ?? []).map(entry => ({
-                ...entry,
-                activity: (statuses.get(entry.id)?.running ?? summaries[entry.id]?.running) === true ? 'running' : 'inactive',
-              })),
-            }];
-          }),
-        ), [projections, summaries, statuses]);
-
+        const catalogs = useMemo(() => {
+          const result = Object.create(null);
+          for (const [id, row] of Object.entries(branch.catalogs)) {
+            result[id] = { ...row, entries: row.entries.map(entry => ({
+              ...entry, activity: running.has(entry.id) ? 'running' : 'inactive',
+            })) };
+          }
+          return result;
+        }, [branch, running]);
         const catalog = catalogs[rootSessionId];
         const prepareLevel = sessionId => {
           prepareCatalog(sessionId).catch(() => {});
         };
-
-        const [open, setOpen] = useState(false);
         const [expanded, setExpanded] = useState(() => new Set());
         const [historyOpen, setHistoryOpen] = useState(false);
         const rootRef = useRef(null);
@@ -1608,9 +1644,10 @@ window.__ModuleLoader__.load({
         const directChildren = catalog?.entries ?? [];
         const directCount = directChildren.length;
         const runningCount = directChildren.filter(entry => entry.activity === 'running').length;
-        const progress = heSubagentCatalogProgress(directChildren, summaries, t);
+        const progress = open && heSubagentCatalogProgress(directChildren, summaries, t);
 
         const partitioned = useMemo(() => {
+          if (!open) return;
           const prefs = archiveStore.get(rootSessionId);
           return partitionSubagentEntries(directChildren, {
             archivedIds: prefs.archivedIds,
@@ -1618,7 +1655,7 @@ window.__ModuleLoader__.load({
             currentSessionId,
             hasRunningDescendant: id => heSubagentHasRunningDescendant(id, catalogs),
           });
-        }, [directChildren, rootSessionId, currentSessionId, catalogs, archiveVersion]);
+        }, [open, directChildren, rootSessionId, currentSessionId, catalogs, archiveVersion]);
 
         const presentedCatalog = catalog ?? (variant === 'switcher' || hasBoardContent
           ? { entries: [], state: 'idle', error: null }
@@ -1639,8 +1676,10 @@ window.__ModuleLoader__.load({
           cancelHoverClose();
           if (next) {
             if (triggerRef.current === null) return;
-            setOpen(true);
-            prepareLevel(rootSessionId);
+            if (!open) {
+              setOpen(true);
+              prepareLevel(rootSessionId);
+            }
           } else {
             pinnedRef.current = false;
             setOpen(false);
@@ -1748,10 +1787,7 @@ window.__ModuleLoader__.load({
           ref: rootRef,
           className: `he-subagent-root${variant === 'switcher' ? ' he-subagent-switcherRoot' : ''}`,
           onPointerEnter: event => {
-            if (event.pointerType !== 'touch') {
-              prepareLevel(rootSessionId);
-              scheduleHoverOpen();
-            }
+            if (event.pointerType !== 'touch') scheduleHoverOpen();
           },
           onPointerLeave: scheduleHoverClose,
         },
@@ -1956,11 +1992,11 @@ window.__ModuleLoader__.load({
         },
         async prepareCatalog(parentSessionId) {
           await ctx.sessions.refreshProjections(parentSessionId);
-          const parent = ctx.sessions.list.getSnapshot().projectionsBySession[parentSessionId];
+          const state = ctx.sessions.list.getSnapshot();
+          const parent = state.projectionsBySession[parentSessionId];
           if (parent?.state !== 'ready') return;
           const targets = (parent.values.subagentCatalog ?? []).filter(entry => {
             if (entry.mode === 'external') return false;
-            const state = ctx.sessions.list.getSnapshot();
             return state.byId[entry.id]?.formatStatus !== 'migration-required'
               && state.projectionsBySession[entry.id]?.state !== 'migration-required'
               && state.projectionsBySession[entry.id]?.state !== 'error';
@@ -2060,9 +2096,8 @@ window.__ModuleLoader__.load({
         const address = useSession(session => session?.subagent?.address);
         const parentId = useSessions(state => {
           if (address?.childSessionId === lineageSessionId) return address.parentSessionId;
-          for (const [candidateParent, snapshot] of Object.entries(state.projectionsBySession)) {
-            if (snapshot.values.subagentCatalog?.some(entry => entry.id === lineageSessionId)) return candidateParent;
-          }
+          // The native list includes projection-only children. This slot is also
+          // mounted on ordinary roots and forks; a parent id alone isn't a subagent.
           const summary = state.byId[lineageSessionId];
           return summary?.origin === 'subagent' ? summary.parentId : undefined;
         });
@@ -2461,6 +2496,24 @@ window.__ModuleLoader__.load({
       if (anchor?.matches(rowRole)) return anchor;
     }
 
+    // The chat already renders both a real text layer and a decorative duplicate,
+    // and supplies a still SVG alongside its animated mask. Keep the live label.
+    function reduceChatMotion(document) {
+      const style = document.createElement('style');
+      style.dataset.pluginCss = '@local/dsh-harness-enhanced/chat-motion.css';
+      style.textContent = `
+        [data-chat-flow] [data-shimmer] > span[aria-hidden="true"][inert],
+        [data-chat-running] span[aria-hidden="true"] > span:has(+ svg[viewBox="0 0 16 16"]) {
+          display: none;
+        }
+        [data-chat-running] span[aria-hidden="true"] > span + svg[viewBox="0 0 16 16"] {
+          display: initial;
+        }
+      `;
+      document.head.append(style);
+      return () => style.remove();
+    }
+
     function attach(view) {
       const { document } = view;
       const expansion = createExpansion({
@@ -2570,6 +2623,7 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots'],
       apply(ctx) {
+        ctx.effect(() => reduceChatMotion(window.document), 'harness-enhanced: lightweight chat status');
         ctx.effect(() => attach(window), 'harness-enhanced: expand remaining sessions');
         ctx.effect(() => attachCopyTooltip(window), 'harness-enhanced: dismiss stale code copy tooltips');
         hideSidebarMore(ctx.slots);

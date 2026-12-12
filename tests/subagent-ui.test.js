@@ -7,6 +7,8 @@ import {
   extractModelSelection,
   partitionSubagentEntries,
   resolveSubagentModelInfo,
+  selectSubagentBranch,
+  sameSubagentBranch,
 } from '../subagent-ui.js';
 import { registerSubagentUi } from '../subagent-ui-client.js';
 
@@ -178,7 +180,7 @@ test('createSubagentArchiveStore persists per-parent archive/unarchive preferenc
   assert.deepEqual([...store2.get('parent-other').archivedIds], []);
 });
 
-test('registerSubagentUi registers expected native replacement and model badge slots', () => {
+function setupSubagentSlots({ createElement = () => null, sessions } = {}) {
   const registered = [];
   const slots = {
     inject(name, factory) { factory(); },
@@ -191,7 +193,7 @@ test('registerSubagentUi registers expected native replacement and model badge s
   };
   const ctx = {
     slots,
-    sessions: {
+    sessions: sessions ?? {
       list: { getSnapshot: () => ({ byId: {}, projectionsBySession: {} }) },
       refreshProjections: async () => {},
     },
@@ -202,7 +204,7 @@ test('registerSubagentUi registers expected native replacement and model badge s
     inject() {},
   };
   const fakeReact = {
-    createElement: () => null,
+    createElement,
     Fragment: Symbol('Fragment'),
     useEffect() {},
     useId: () => 'id-1',
@@ -217,6 +219,69 @@ test('registerSubagentUi registers expected native replacement and model badge s
 
   registerSubagentUi(ctx, fakeReact, fakeReactDOM, fakePrimitives, fakeView);
 
+  return registered;
+}
+
+test('closed header reads only its own catalog; native parent lookup never scans unrelated sessions', () => {
+  let reads = 0;
+  const projectionsBySession = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [`s${i}`, {
+    state: 'ready', values: { get subagentCatalog() { reads++; return []; } },
+  }]));
+  const byId = { s0: { parentId: 'fork-source' }, child: { origin: 'subagent', parentId: 's0' } };
+  const props = {
+    sessionId: 's0', lineageSessionId: 'child', t: k => k,
+    useSession: select => select({}), useProjection: (_, select) => select(undefined),
+    useSessions: select => select({ projectionsBySession, byId }), useSessionStatus: select => select(new Map()),
+  };
+  const [header, lineage] = setupSubagentSlots({
+    createElement: (fn, args) => typeof fn === 'function' ? fn(args) : null,
+  });
+  assert.equal(header.component(props), null);
+  assert.equal(lineage.component({ ...props, lineageSessionId: 's0' }), null);
+  assert.equal(reads, 1);
+  reads = 0;
+  lineage.component(props);
+  assert.equal(reads, 1);
+});
+
+test('branch selection tracks nested activity, migration, model changes and reconnects without visiting peers', () => {
+  const state = {
+    projectionsBySession: {
+      root: { state: 'idle', values: { subagentCatalog: [{ id: 'child' }, { id: 'external', mode: 'external' }] } },
+      child: { state: 'migration-required', values: { subagentCatalog: [{ id: 'leaf' }] } },
+      leaf: { state: 'ready', values: { subagentCatalog: [{ id: 'root' }] } },
+      get external() { assert.fail('external tasks cannot expand'); },
+      get unrelated() { assert.fail('unrelated session read'); },
+    },
+    byId: { child: { running: false }, leaf: { running: true } },
+  };
+  const select = open => selectSubagentBranch(state, 'root', open);
+  const closed = select(false), opened = select(true);
+  assert.deepEqual(Object.keys(closed.catalogs), ['root']);
+  assert.deepEqual(Object.keys(opened.catalogs), ['root', 'child', 'leaf']);
+  assert.equal(opened.catalogs.child.state, 'ready');
+  assert.equal(opened.summaries.leaf.running, true);
+  assert.equal(sameSubagentBranch(closed, opened), false);
+  state.byId.child = { ...state.byId.child };
+  state.projectionsBySession.root = { ...state.projectionsBySession.root };
+  assert.equal(sameSubagentBranch(opened, select(true)), true);
+  state.byId.leaf = { running: false };
+  assert.equal(sameSubagentBranch(opened, select(true)), false);
+  assert.equal(sameSubagentBranch(closed, select(false)), true);
+  const stopped = select(true);
+  const child = state.projectionsBySession.child;
+  state.projectionsBySession.child = { ...child, values: { ...child.values, modelSelection: { next: 'new' } } };
+  assert.equal(sameSubagentBranch(stopped, select(true)), false);
+  delete state.projectionsBySession.child;
+  assert.equal(sameSubagentBranch(stopped, select(true)), false);
+  state.projectionsBySession.child = child;
+  assert.equal(sameSubagentBranch(stopped, select(true)), true);
+  state.byId.child = { running: true };
+  assert.equal(sameSubagentBranch(closed, select(false)), false);
+});
+
+test('registerSubagentUi registers expected native replacement and model badge slots', () => {
+  const registered = setupSubagentSlots();
   const byKey = registered.map(r => `${r.options.name}:${r.options.id ?? ''}:${r.options.priority ?? ''}`);
   assert.deepEqual(byKey, [
     'conversation.session.header.actions:subagent-catalog:-10',

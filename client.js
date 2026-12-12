@@ -2206,10 +2206,10 @@ window.__ModuleLoader__.load({
       let timer, notified;
       const post = headers => view.fetch(RESTART_PATH, { method: 'POST', redirect: 'error', cache: 'no-store',
         headers: { [RESTART_HEADER]: '1', ...headers }, signal: AbortSignal.any([stop.signal, AbortSignal.timeout(30_000)]) });
-      function clean() {
+      function clean(parked) {
         try {
           const editor = view.document.activeElement;
-          return Boolean(ctx.connection.generation.getSnapshot()) && clear()
+          return Boolean(ctx.connection.generation.getSnapshot()) && clear(parked)
             && !editor?.matches?.('textarea:focus, input:focus, [role="dialog"] *, [contenteditable="true"]:not([data-lexical-editor])');
         } catch { return false; }
       }
@@ -2222,13 +2222,16 @@ window.__ModuleLoader__.load({
             const probe = response.headers.get('x-dsh-probe');
             if (!probe) continue;
             const batch = response.headers.get('x-dsh-update');
-            const ready = clean();
+            // Only the first, reversible probe can name still-running local steps.
+            const ids = response.headers.get('x-dsh-parked');
+            const parked = ids ? new Set(JSON.parse(decodeURIComponent(ids))) : undefined;
+            const ready = clean(parked);
             if (batch && notified !== batch) {
               ctx.contextMenus.notify(ready ? '插件已更新。DSH 即将重启；如出现退出提示，请在 30 秒内确认。'
                 : '插件已更新。请先处理待发内容，DSH 将在空闲时重启。');
               notified = batch;
             }
-            await post({ 'x-dsh-probe': probe, 'x-dsh-draft': ready && clean() && batch ? 'clear' : 'busy' });
+            await post({ 'x-dsh-probe': probe, 'x-dsh-draft': ready && clean(parked) && batch ? 'clear' : 'busy' });
           } catch { break; }
         }
         if (!stop.signal.aborted) timer = view.setTimeout(listen, 2500);
@@ -2404,11 +2407,11 @@ window.__ModuleLoader__.load({
         }, 'harness-enhanced: draft attachment host watcher');
       });
 
-      function draftsClear() {
+      function draftsClear(parked) {
         const list = sessions.list.getSnapshot();
         if (disposed || inResolve || suppressRetain || list.phase !== 'ready') return false;
         for (const row of Object.values(list.byId)) {
-          if (row.running || (row.retainedBy.mainView && !tracked.has(sessions.binding(row.id)))) return false;
+          if ((row.running && !parked?.has(row.id)) || (row.retainedBy.mainView && !tracked.has(sessions.binding(row.id)))) return false;
         }
         for (const { binding, input } of tracked.values()) {
           const state = input.state.getSnapshot();

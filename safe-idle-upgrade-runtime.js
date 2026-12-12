@@ -100,7 +100,7 @@ export function upgradeActivity(get, on, warn) {
   const external = new Map();
   let activeHolds;
   let gate;
-  const paused = new Set();
+  const paused = new Map();
   const peer = (agent, rootId) => agent.id !== rootId && agent.session.header.origin === undefined && agent.status === 'running';
   function releaseSteps(id = gate?.id) {
     if (!gate || gate.id !== id) return;
@@ -117,9 +117,11 @@ export function upgradeActivity(get, on, warn) {
     // park the first step, an in-flight tool or a second reader for this agent.
     if (paused.has(agent)) return;
     for (const event of ownEventsBackwards(agent.session)) {
-      if (event.type === 'agent/inbox/spliced') continue;
+      if (!window.restart && event.type === 'agent/inbox/spliced') continue;
       if (event.type !== 'step/end') return;
-      paused.add(agent);
+      // Restart may end the turn. A splice after step/end can be an input
+      // already claimed by preStep, absent from both visible queues.
+      paused.set(agent, { seq: agent.session.seq, signal });
       pulse();
       try { await observeUntil(window.done.promise, signal); }
       finally { paused.delete(agent); pulse(); }
@@ -150,7 +152,7 @@ export function upgradeActivity(get, on, warn) {
     });
   }
 
-  function coordinate(batch, blockers) {
+  function coordinate(batch, blockers, restart = false) {
     // Child completion, approvals and jobs may need a root to make progress.
     // Do not freeze other tasks while waiting for one of those dependencies.
     const ready = blockers.every(({ reason, sessionId }) => {
@@ -159,10 +161,14 @@ export function upgradeActivity(get, on, warn) {
       return agent && peer(agent, batch.rootId);
     });
     if (!ready) return releaseSteps(batch.id);
-    const targets = new Set(agents().filter(agent => peer(agent, batch.rootId)));
-    if (!targets.size) return releaseSteps(batch.id);
+    const roster = agents();
+    const targets = new Set(roster.filter(agent => peer(agent, batch.rootId)));
+    if (!targets.size || (restart && (!safeRoster(roster) || [...targets].some(agent => !restart.eligible(agent))
+      || [...paused].some(([agent, held]) => !targets.has(agent) || held.signal.aborted || agent.session.seq !== held.seq)))) {
+      return releaseSteps(batch.id);
+    }
     if (gate) { gate.targets = targets; return; }
-    const window = { id: batch.id, targets, done: Promise.withResolvers() };
+    const window = { id: batch.id, targets, restart, done: Promise.withResolvers() };
     window.off = watchSelections(window);
     gate = window;
   }
@@ -336,20 +342,28 @@ export function upgradeActivity(get, on, warn) {
 
   // A parked step, archived inbox or a manually stopped child with pending
   // input is safe for an install, but not for closing the Desktop process.
-  function restartIdle(ticket) {
-    const roster = agents();
+  function safeRoster(roster) {
     const terminals = get('terminalController');
-    return ticket !== undefined && ticket === revision && !gate && !activeHolds && !paused.size && !management.size
-      && typeof get('jobs')?.list === 'function' && typeof terminals?.list === 'function'
+    return !activeHolds && !management.size && typeof get('jobs')?.list === 'function' && typeof terminals?.list === 'function'
       && typeof get('typertGateway')?.getPendingRemoteEvents === 'function'
-      && typeof get('subagents')?.waitForTreeWork === 'function'
-      && typeof get('sessionProjections')?.snapshot === 'function' && !scan(roster).length
-      && roster.every(agent => agent.status === 'idle' && confirmations.get(agent)?.state === 'idle'
-        && !agent.inbox.nextTurn.length && !agent.inbox.nextStep.length
+      && typeof get('subagents')?.waitForTreeWork === 'function' && typeof get('sessionProjections')?.snapshot === 'function'
+      && roster.every(agent => !agent.inbox.nextTurn.length && !agent.inbox.nextStep.length
         && !terminals.list(agent.id).some(terminal => terminal.state === 'running')
-        && !get('sessionProjections')?.snapshot(agent.session, ['userQuestions']).values.userQuestions?.active.some(q => q.state === 'continued'));
+        && !get('sessionProjections').snapshot(agent.session, ['userQuestions']).values.userQuestions?.active.some(q => q.state === 'continued'));
   }
-  return { sample, claim, coordinate, releaseSteps, restartIdle, active: () => scan(agents(), activeHolds) };
+  function restartSteps(ticket) {
+    if (ticket === undefined || ticket !== revision || (gate && !gate.restart)) return;
+    const roster = agents();
+    if (!safeRoster(roster) || scan(roster).length) return;
+    for (const agent of roster) {
+      const held = paused.get(agent);
+      if (held ? !gate?.targets.has(agent) || held.signal.aborted || agent.session.seq !== held.seq
+        : agent.status !== 'idle' || confirmations.get(agent)?.state !== 'idle') return;
+    }
+    return [...paused.keys()];
+  }
+  const restartIdle = ticket => !gate && !paused.size && restartSteps(ticket)?.length === 0;
+  return { sample, claim, coordinate, releaseSteps, restartSteps, restartIdle, active: () => scan(agents(), activeHolds) };
 }
 
 export async function deliverUpgradeReport(batch, { get, freezeMessage, signal, waitMs, flushWaitMs, pollMs, mark }) {
@@ -409,7 +423,7 @@ export async function deliverUpgradeReport(batch, { get, freezeMessage, signal, 
             const detail = safeCode(item.error?.code ?? item.result?.error?.code ?? item.result?.restartReason);
             return `- ${item.name}@${item.version}：${item.status}${detail ? ` (${detail})` : ''}`;
           }),
-          ...(batch.restart?.status === 'waiting' ? ['安装已保存。等任务和草稿处理完，Desktop 将请求重启一次。如有原生退出提示，请在 30 秒内确认；重开后用 status 核实生效情况。'] : []),
+          ...(batch.restart?.status === 'waiting' ? ['安装已保存，Desktop 需要重启一次。请先处理草稿、附件和待办确认。能安全续跑的长任务会在步骤结束时暂停，重开或取消后在原会话接着做。如有退出提示，请在 30 秒内确认；重开后用 status 核实生效情况。'] : []),
           ...(batch.blockers?.length ? [`等待原因：${[...new Set(batch.blockers.map(row => row.reason))].join(', ')}`] : [])];
         const message = freezeMessage({ id: reportMessageId, role: 'user', source: { kind: REPORT_SOURCE }, content: [{ type: 'text', text: lines.join('\n') }] });
         try { agent.followup(message); }

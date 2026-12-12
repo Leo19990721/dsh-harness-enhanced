@@ -1,9 +1,48 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import test from 'node:test';
-import { draftProbe } from '../desktop-restart.js';
+import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawn } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
+import { draftProbe, requestQuit } from '../desktop-restart.js';
 import { RESTART_HEADER, RESTART_PATH } from '../local-link-path.js';
 import { attachRestartReader } from '../restart-client.js';
+
+test('Windows: an empty exit 0 is not a quit; only a complete handshake survives the initiating process',
+  { skip: process.platform !== 'win32', timeout: 20_000 }, async t => {
+    // The isolated relay only sees a harmless fixture beside its own copy, never the Desktop script.
+    const dir = await mkdtemp(join(tmpdir(), 'dsh helper '));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const relay = join(dir, 'desktop-restart-relay.cjs');
+    await copyFile(new URL('../desktop-restart-relay.cjs', import.meta.url), relay);
+    const script = join(dir, 'desktop-restart.ps1');
+    await writeFile(script, 'param([int]$HostProcess)\nexit 0');
+    const signal = AbortSignal.timeout(12_000);
+    assert.equal(await requestQuit(async () => assert.fail(), signal, assert.fail, relay), 'helper_failed');
+    await writeFile(script, `param([int]$HostProcess)
+$ErrorActionPreference='Stop'
+$parent=Get-Process -Id $HostProcess
+$null=$parent.Handle
+if ($env:ELECTRON_RUN_AS_NODE -or $env:DSH_PROFILE_DIR) { throw 'environment leaked' }
+[Console]::Out.WriteLine('menu')
+if ([Console]::ReadLine() -cne 'go') { exit 2 }
+[Console]::Out.WriteLine('invoked')
+if ($parent.WaitForExit(5000) -and $parent.ExitCode -eq 0) { Set-Content (Join-Path $PSScriptRoot 'done') 'exited' }`);
+    assert.equal(await requestQuit(async () => false, signal, assert.fail, relay), 'cancelled');
+    const src = `import { requestQuit } from ${JSON.stringify(new URL('../desktop-restart.js', import.meta.url).href)};
+      await requestQuit(async () => true, AbortSignal.timeout(6000), () => process.exit(0), process.argv[1]);
+      process.exit(1);`;
+    const child = spawn(process.execPath, ['--input-type=module', '-e', src, relay], { windowsHide: true, stdio: 'inherit' });
+    const status = await new Promise((resolve, reject) => child.once('exit', resolve).once('error', reject));
+    assert.equal(status, 0);
+    for (;;) {
+      try { if ((await readFile(join(dir, 'done'), 'utf8')).trim() === 'exited') break; }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+      await delay(30, undefined, { signal });
+    }
+  });
 
 async function mount(t) {
   const probe = draftProbe(), browserPeer = { principal: { kind: 'owner' } };
@@ -53,7 +92,8 @@ test('a background Desktop receives a probe without a timer, checks again after 
     } };
   assert.equal(attachRestartReader(ctx, () => true, { ...view, location: new URL('http://127.0.0.1/') }), undefined);
   assert.equal(requests, 0);
-  const dispose = attachRestartReader(ctx, () => clean, view);
+  const seen = [];
+  const dispose = attachRestartReader(ctx, parked => { seen.push(parked && [...parked]); return clean; }, view);
   try {
     await listening.promise;
     const signal = AbortSignal.timeout(4000);
@@ -61,7 +101,10 @@ test('a background Desktop receives a probe without a timer, checks again after 
     clean = true; generation = undefined;
     assert.equal(await probe.ready('one', signal), false);
     generation = 2;
+    assert.equal(await probe.ready('one', signal, ['busy-1', 'busy-2']), true);
+    assert.deepEqual(seen.slice(-2), [['busy-1', 'busy-2'], ['busy-1', 'busy-2']]);
     assert.equal(await probe.ready('one', signal), true);
+    assert.deepEqual(seen.slice(-2), [undefined, undefined]);
     assert.equal(notices.length, 1);
   } finally { dispose(); }
 });

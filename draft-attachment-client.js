@@ -168,11 +168,11 @@ export function attachDraftAttachmentRetention(ctx, watchRestart) {
     }, 'harness-enhanced: draft attachment host watcher');
   });
 
-  function draftsClear() {
+  function draftsClear(parked) {
     const list = sessions.list.getSnapshot();
     if (disposed || inResolve || suppressRetain || list.phase !== 'ready') return false;
     for (const row of Object.values(list.byId)) {
-      if (row.running || (row.retainedBy.mainView && !tracked.has(sessions.binding(row.id)))) return false;
+      if ((row.running && !parked?.has(row.id)) || (row.retainedBy.mainView && !tracked.has(sessions.binding(row.id)))) return false;
     }
     for (const { binding, input } of tracked.values()) {
       const state = input.state.getSnapshot();

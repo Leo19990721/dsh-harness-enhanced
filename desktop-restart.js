@@ -1,11 +1,11 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { localBrowser } from './directory-link-host.js';
 import { RESTART_HEADER, RESTART_PATH } from './local-link-path.js';
 import { observeUntil } from './safe-idle-upgrade-runtime.js';
+import { scheduleClear } from './restart-continuation.js';
 
 // Renderer can only answer a short-lived challenge. Issuing a restart is a Host
 // decision, never a browser request. One challenge per check, never cached.
@@ -13,9 +13,9 @@ export function draftProbe() {
   let pending, listener;
   return {
     close() { listener?.(); pending?.resolve(false); },
-    async ready(id, signal) {
+    async ready(id, signal, parked) {
       if (pending) return false;
-      const current = pending = { id, code: randomUUID(), ...Promise.withResolvers() };
+      const current = pending = { id, parked, code: randomUUID(), ...Promise.withResolvers() };
       listener?.();
       try {
         return await observeUntil(current.promise, AbortSignal.any([signal, AbortSignal.timeout(4500)]));
@@ -38,7 +38,8 @@ export function draftProbe() {
         const wake = listener = () => {
           clearTimeout(timer);
           listener = undefined;
-          if (!res.destroyed) reply(204, pending && { 'x-dsh-probe': pending.code, 'x-dsh-update': pending.id });
+          if (!res.destroyed) reply(204, pending && { 'x-dsh-probe': pending.code, 'x-dsh-update': pending.id,
+            ...(pending.parked && { 'x-dsh-parked': encodeURIComponent(JSON.stringify(pending.parked)) }) });
         };
         const timer = setTimeout(wake, 20_000);
         res.once('close', () => { if (listener === wake) wake(); });
@@ -50,34 +51,52 @@ export function draftProbe() {
 
 // Ask the still-live Host again at the opened Quit menu. Desktop retains
 // control of any subsequent confirmation. EOF, timeout and unload mean stop.
-async function requestQuit(check, signal) {
-  const system = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  const file = fileURLToPath(new URL('./desktop-restart.ps1', import.meta.url));
+export async function requestQuit(check, signal, invoked, relay = fileURLToPath(new URL('./desktop-restart-relay.cjs', import.meta.url))) {
+  signal.throwIfAborted();
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:DSH_|ELECTRON_|NODE_|ORIGINAL_XDG_)|KEY|SECRET|TOKEN|PASSWORD/i.test(key)));
-  const child = spawn(system, ['-NoProfile', '-NonInteractive', '-File', file, '-HostProcess', String(process.pid)],
+  env.ELECTRON_RUN_AS_NODE = '1';
+  const child = spawn(process.execPath, [relay],
     { env, cwd: process.env.SystemRoot, stdio: ['pipe', 'pipe', 'ignore'], detached: true, windowsHide: true });
   const done = Promise.withResolvers();
-  child.on('error', () => done.resolve('helper_failed'));
-  child.on('exit', code => done.resolve(code === 0 ? 'requested' : code === 2 ? 'cancelled' : 'helper_failed'));
-  child.stdin.on('error', () => done.resolve('helper_failed'));
-  const stop = () => { child.stdin.destroy(); child.stdout.destroy(); child.unref(); done.resolve('interrupted'); };
+  let received = '', phase = 'start', deadline, acknowledgement;
+  function finish(status) {
+    clearTimeout(deadline);
+    child.stdin.destroy(); child.stdout.destroy(); child.unref();
+    done.resolve(status);
+  }
+  const stop = () => finish('interrupted');
+  const failed = () => finish('helper_failed');
+  child.on('error', failed);
+  child.on('close', code => finish(code === 2 ? 'cancelled' : 'helper_failed'));
+  child.stdin.on('error', failed);
+  child.stdout.on('error', failed);
   signal.addEventListener('abort', stop, { once: true });
   const timeout = setTimeout(stop, 50_000);
   try {
-    let received = '';
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', data => {
       received += data;
       if (!received.endsWith('\n')) return;
       const marker = received.trim(); received = '';
-      if (marker !== 'menu') return stop();
-      const deadline = setTimeout(stop, 5_000);
+      if (phase === 'go' && marker === 'invoked') {
+        phase = 'invoked';
+        acknowledgement = Promise.resolve().then(invoked).catch(failed);
+        return;
+      }
+      if (phase !== 'start' || marker !== 'menu') return failed();
+      phase = 'checking';
+      deadline = setTimeout(stop, 5_000);
       void check().then(ok => {
         clearTimeout(deadline);
-        if (!signal.aborted && !child.stdin.destroyed) child.stdin.end(ok ? 'go\n' : 'stop\n');
+        phase = ok ? 'go' : 'stop';
+        if (!signal.aborted && !child.stdin.destroyed) child.stdin.end(`${phase}\n`);
       }, stop);
     });
-    return await done.promise;
+    // On successful restart, THIS process exits before the helper. No child
+    // exit code seen by a surviving Host can confirm a successful relaunch.
+    const status = await done.promise;
+    await acknowledgement;
+    return status;
   } finally { clearTimeout(timeout); signal.removeEventListener('abort', stop); }
 }
 
@@ -91,22 +110,6 @@ export function attachDesktop(scope) {
     }, 'harness-enhanced: Desktop readiness');
   });
   return { ready: probe.ready, restart: requestQuit };
-}
-
-async function scheduleClear(get) {
-  // The listing is ordered by next occurrence. Leave time for the shell's own
-  // confirmation, process shutdown and the new Host startup check.
-  const schedule = get('schedule');
-  if (!schedule) return false;
-  let offset = 0;
-  for (;;) {
-    const page = await schedule.list({ active: true, offset });
-    if (!page.total) return page.total === 0;
-    if (!page.items.length || page.items.some(task => task.executionActive
-        || !(Date.parse(task.scheduledAt) > Date.now() + 120_000))) return false;
-    offset += page.items.length;
-    if (offset >= page.total) return true;
-  }
 }
 
 // The market and built-in UI both delegate to the native manager. Its settled
@@ -141,11 +144,13 @@ export function watchNativeUpdates({ on, get, shared, dispatch, signal, managed,
   }, { global: true });
 }
 
-export async function waitForDesktop({ desktop, activity, get, id, signal, valid, confirmed, commit, idleQuietMs, pollMs }) {
-  let quietFrom, ticket;
-  const current = () => !signal.aborted && valid() && activity.restartIdle(ticket);
+export async function waitForDesktop({ desktop, activity, continuation, get, id, rootId, signal, valid,
+  confirmed, commit, invoked, idleQuietMs, pollMs }) {
+  let quietFrom, ticket, rows = [];
+  const current = () => !signal.aborted && valid() && activity.restartIdle(ticket)
+    && (!confirmed || confirmed()) && continuation.stopped(rows);
   const check = async () => {
-    if (!current() || !await scheduleClear(get) || !await desktop.ready(id, signal)) return false;
+    if (!current() || !await scheduleClear(get, rows) || !await desktop.ready(id, signal)) return false;
     const latest = await activity.sample(signal);
     return latest.ticket === ticket && current();
   };
@@ -155,28 +160,59 @@ export async function waitForDesktop({ desktop, activity, get, id, signal, valid
     const results = await observeUntil(Promise.all(writes), AbortSignal.any([signal, AbortSignal.timeout(5000)]));
     return results.every(ok => ok === true);
   }
-  while (valid()) {
-    signal.throwIfAborted();
-    const sample = await activity.sample(signal);
-    if (sample.ticket !== ticket || !activity.restartIdle(sample.ticket)) {
-      ticket = sample.ticket; quietFrom = undefined;
-    } else if (quietFrom === undefined) quietFrom = performance.now();
-    else if (performance.now() - quietFrom >= idleQuietMs) {
-      quietFrom = undefined;
-      if (confirmed && !confirmed()) return 'unconfirmed';
-      if (await check()) {
-        // Leave a quiet window after notification, without reserving any chat.
-        await delay(idleQuietMs, undefined, { signal });
-        if (!current()) continue;
-        if (!await flush()) return 'unconfirmed';
-        if (await check()) {
-          if (!await commit()) return 'cancelled';
+  try {
+    while (valid()) {
+      signal.throwIfAborted();
+      const sample = await activity.sample(signal);
+      activity.coordinate({ id, rootId }, sample.active, continuation);
+      const steps = activity.restartSteps(sample.ticket);
+      if (!steps || sample.ticket !== ticket) {
+        ticket = sample.ticket; quietFrom = undefined;
+      } else if (quietFrom === undefined) quietFrom = performance.now();
+      else if (performance.now() - quietFrom >= idleQuietMs) {
+        quietFrom = undefined;
+        if (confirmed && !confirmed()) return 'unconfirmed';
+        if (steps.length) {
+          const planned = continuation.plan(steps);
+          const unchanged = () => !signal.aborted && valid() && (!confirmed || confirmed())
+            && activity.restartSteps(ticket)?.length === steps.length;
+          if (!planned || !await scheduleClear(get, planned, true)
+              || !await desktop.ready(id, signal, steps.map(agent => agent.id)) || !unchanged()) {
+            activity.releaseSteps(id);
+            continue;
+          }
+          // Flush before ending the old turns and again with the exact hook
+          // closers. Once anyone stops, abandon a lost window rather than loop.
+          if (!await flush()) return 'unconfirmed';
+          if ((await activity.sample(signal)).ticket !== ticket || !unchanged()) return 'interrupted';
+          if (!await continuation.park(id, planned, unchanged)) return 'interrupted';
+          rows = planned;
+          activity.releaseSteps(id);
+          ticket = (await activity.sample(signal)).ticket;
+          // Give the client the same quiet window to observe the new idle
+          // statuses. From here on, no running row is exempt from the probe.
           if (!current()) return 'interrupted';
-          return desktop.restart(check, signal);
+        } else if (!await check()) continue;
+        await delay(idleQuietMs, undefined, { signal });
+        if (current()) {
+          if (!await flush()) return 'unconfirmed';
+          if (await check()) {
+            if (!await commit()) return 'cancelled';
+            if (!current()) return 'interrupted';
+            let acknowledged = false;
+            const status = await desktop.restart(check, signal, async () => {
+              await invoked?.(); acknowledged = true;
+            });
+            return status === 'requested' && !acknowledged ? 'helper_failed' : status;
+          }
         }
+        if (rows.length) return 'interrupted';
       }
+      await delay(pollMs, undefined, { signal });
     }
-    await delay(pollMs, undefined, { signal });
+    return 'expired';
+  } finally {
+    activity.releaseSteps(id);
+    await continuation.release(id);
   }
-  return 'expired';
 }

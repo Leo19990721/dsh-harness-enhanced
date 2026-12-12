@@ -404,7 +404,7 @@ test('Desktop waits for a persisted receipt, resumed work, a clean composer and 
   let clear = false;
   const desktop = {
     async ready() { return clear; },
-    async restart(check) { if (await check()) calls.push('quit'); return 'requested'; },
+    async restart(check, signal, invoked) { if (await check()) { await invoked(); calls.push('quit'); } return 'requested'; },
   };
   const h = await setup(t, { desktop, install: (_, { expected }) => ({ changed: true, target: expected.name,
     application: expected.name === 'hot' ? 'applied' : 'restart-required', stage: 'enable' }) });
@@ -443,6 +443,184 @@ test('Desktop waits for a persisted receipt, resumed work, a clean composer and 
   h.current.stop(); const next = h.mount(); await next.settled();
   assert.deepEqual(calls, ['quit']);
   assert.equal(h.root.received.length, 1);
+});
+
+async function restartPeer(t, { restart, ready = async () => true, native = false, scheduled = false, flush } = {}) {
+  const h = await setup(t, { quiet: 12, desktop: { ready, restart }, flush,
+    previous: [{ name: 'cold', enabled: true, installed: true, version: '0.5.0' }],
+    install: () => ({ application: 'restart-required', changed: true }) });
+  const peer = agent('busy', { header: { createdAt: 12345, cwd: h.dir } });
+  const abort = new AbortController();
+  peer.log[0].data = { turn: 1 };
+  peer.log[1] = { type: 'user/message', surfaceOp: 'append', data: { ...trigger, source: scheduled ? { kind: 'schedule' } : { kind: 'user', rpcId: 'owner' } } };
+  peer.model = { current: () => ({ provider: 'ordinary', model: 'demo' }) };
+  peer.cancel = (cause, opts) => {
+    assert.equal(opts.keepInbox, true);
+    if (abort.signal.aborted) return;
+    abort.abort(cause);
+    peer.log.push({ type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted', reason: cause } } });
+    peer.status = 'idle';
+  };
+  h.services.sessionController = { resolveAgent: async () => ({ agent: peer }) };
+  h.services.workspaceRegistry.list = () => [{ id: 'ws', sessionIds: [peer.id] }];
+  const delivery = { id: 'task', status: 'active', scheduledAt: new Date(Date.now() + 600_000).toISOString(),
+    updatedAt: new Date().toISOString(), target: { kind: 'session', sessionId: peer.id },
+    lastDelivery: { targetSessionId: peer.id, messageId: trigger.id }, get executionActive() { return peer.status === 'running'; } };
+  h.services.schedule = { list: async () => ({ total: scheduled ? 1 : 0, items: scheduled ? [delivery] : [] }) };
+  let batch;
+  if (!native) {
+    batch = await h.queue([await h.pack('cold')], { waitTimeoutMs: 4500 });
+    await h.settled(batch.id);
+  } else await h.current.settled();
+  h.live.push(peer); peer.status = 'running';
+  if (native) {
+    h.bundles[0].version = '1.0.0';
+    await h.emit('plugin-manager/operation', { id: randomUUID(), phase: 'settled', reason: 'install', target: 'cold',
+      version: '1.0.0', application: 'restart-required', changed: true });
+  } else await finishReport(h);
+  return { h, peer, batch, abort, delivery };
+}
+
+test('Desktop parks only clean steps, confirms actual Invoke and resumes once after cancellation', async t => {
+  let clean = false;
+  const stages = [];
+  const { h, peer, batch, abort } = await restartPeer(t, { ready: async () => clean,
+    async restart(check, signal, invoked) {
+      assert.equal(peer.status, 'idle'); assert.ok(h.flushed.includes(peer.id));
+      assert.equal(await check(), true);
+      stages.push((await h.status(batch.id)).restart.status);
+      await invoked(); stages.push((await h.status(batch.id)).restart.status);
+      return 'cancelled';
+    } });
+  await h.waitForWorker();
+  await h.step(peer, abort.signal); // an unfinished draft releases the original step
+  assert.equal(peer.status, 'running'); clean = true;
+  await h.waitForWorker();
+  await assert.rejects(h.step(peer, abort.signal), reason => reason.kind === 'hook');
+  await h.current.settled();
+  assert.deepEqual(stages, ['starting', 'requested']);
+  const saved = await h.status(batch.id);
+  assert.equal(saved.restart.status, 'cancelled');
+  assert.deepEqual(saved.continuation, { persisted: 1, needsReview: 0 });
+  assert.equal(peer.received.length, 1);
+  assert.equal(peer.received[0].source.kind, 'plugin:harness-restart');
+  assert.doesNotMatch(await readFile(join(h.dataDir, 'ledger.json'), 'utf8'), /private prompt/);
+  h.current.stop(); await h.mount().settled(); assert.equal(peer.received.length, 1);
+});
+
+test('market restart uses the committed schedule delivery, does not manufacture a reminder and releases after helper failure', async t => {
+  const { h, peer, abort, delivery } = await restartPeer(t, { scheduled: true, native: true, restart: async () => 'helper_failed' });
+  await h.waitForWorker();
+  await assert.rejects(h.step(peer, abort.signal), reason => reason.kind === 'hook');
+  await until(() => peer.received.length, n => n === 1);
+  assert.equal(delivery.lastDelivery.messageId, trigger.id);
+  assert.equal(peer.received[0].source.kind, 'plugin:harness-restart');
+  assert.notEqual(peer.received[0].id, trigger.id);
+});
+
+test('a steering claim, a manual stop, a new turn or archival wins over a restart continuation', async t => {
+  for (const action of ['claimed', 'stop', 'turn', 'archive']) {
+    let attempts = 0;
+    const { h, peer, batch, abort } = await restartPeer(t, { async restart() {
+      attempts++;
+      if (action === 'turn') peer.log.push({ type: 'turn/start', data: { turn: 2 } });
+      if (action === 'archive') h.archived.push(peer.id);
+      return 'cancelled';
+    } });
+    await h.waitForWorker();
+    if (action === 'claimed') {
+      peer.log.push({ type: 'step/end', data: { turn: 1, step: 1 } },
+        { type: 'agent/inbox/spliced', data: { target: 'next-step', removedCount: 1, inserted: [] } });
+      await h.lookup().resolve({ agent: peer, signal: abort.signal });
+      assert.equal(peer.status, 'running');
+      await h.current.execute({ action: 'cancel', id: batch.id }, h.exec());
+    } else {
+      const check = assert.rejects(h.step(peer, abort.signal), reason => reason.kind === (action === 'stop' ? 'user' : 'hook'));
+      if (action === 'stop') {
+        peer.cancel({ kind: 'user' }, { keepInbox: true });
+        await h.current.execute({ action: 'cancel', id: batch.id }, h.exec());
+      }
+      await check;
+    }
+    await h.current.settled();
+    assert.equal(attempts, ['claimed', 'stop'].includes(action) ? 0 : 1);
+    assert.equal(peer.received.length, 0);
+  }
+});
+
+test('Desktop rechecks provenance, late input, schedule identity and durability before stopping or resuming', async t => {
+  for (const action of ['foreign', 'collaboration', 'inbox', 'preflush', 'postflush', 'due', 'revision', 'late', 'ambiguous', 'resolve_failed']) {
+    let calls = 0;
+    const scheduled = ['due', 'revision'].includes(action);
+    const { h, peer, batch, abort, delivery } = await restartPeer(t, { scheduled,
+      async restart(check) {
+        calls++;
+        if (action === 'revision') delivery.updatedAt = new Date(Date.now() + 1_000).toISOString();
+        if (action === 'late') peer.inbox.nextTurn.push(trigger);
+        if (action === 'ambiguous') {
+          peer.followup = message => { peer.received.push(message); throw new Error('lost acknowledgement'); };
+        }
+        if (action === 'resolve_failed') {
+          h.live.splice(h.live.indexOf(peer), 1);
+          h.services.sessionController.resolveAgent = async () => ({ error: new Error('cold session unavailable') });
+        }
+        return await check() ? 'requested' : 'interrupted';
+      } });
+    await h.waitForWorker();
+    if (action === 'collaboration') peer.log[1].data.source.rpcId = 'local-op:approval_from_peer';
+    if (action === 'foreign') peer.log[1].data.source.principal = { kind: 'remote' };
+    if (action === 'inbox') h.hooks.beforeLedgerWrite = store => {
+      if (store.checkpoint && !peer.inbox.nextTurn.length) peer.inbox.nextTurn.push(trigger);
+    };
+    if (action === 'due') delivery.scheduledAt = new Date(Date.now() - 1000).toISOString();
+    if (action.endsWith('flush')) h.services.sessions.flush = async session => session !== peer.session
+      || (action === 'postflush' && peer.status === 'running');
+    if (['foreign', 'collaboration', 'inbox', 'preflush', 'due'].includes(action)) {
+      await h.step(peer, abort.signal);
+      assert.equal(abort.signal.aborted, false);
+      if (['foreign', 'collaboration', 'due'].includes(action)) await h.current.execute({ action: 'cancel', id: batch.id }, h.exec());
+    } else await assert.rejects(h.step(peer, abort.signal), reason => reason.kind === 'hook');
+    await h.current.settled();
+    if (action === 'inbox' || action === 'late') assert.deepEqual(peer.inbox.nextTurn, [trigger]);
+    const { restart } = await h.status(batch.id);
+    if (['revision', 'late', 'resolve_failed'].includes(action)) assert.equal(restart.status, 'interrupted', action);
+    if (action === 'ambiguous') assert.equal(restart.status, 'helper_failed');
+    if (action.endsWith('flush')) assert.equal(restart.status, 'unconfirmed');
+    assert.equal(calls, ['revision', 'late', 'ambiguous', 'resolve_failed'].includes(action) ? 1 : 0, action);
+    const { checkpoint, batches } = JSON.parse(await readFile(join(h.dataDir, 'ledger.json'), 'utf8'));
+    assert.equal(checkpoint, undefined, action);
+    if (['postflush', 'ambiguous', 'resolve_failed'].includes(action)) assert.equal(batches[batch.id].continuation.needsReview, 1, action);
+    h.current.stop(); await h.mount('1.0.0', 'next').settled();
+    assert.equal(peer.received.length, ['postflush', 'ambiguous'].includes(action) ? 1 : 0, action);
+  }
+});
+
+test('Desktop releases a changed boundary, lets idle propagate, and hands off across a remount exactly once', async t => {
+  let attempts = 0, next;
+  const { h, peer, abort, batch } = await restartPeer(t, { async restart(check, signal, invoked) {
+    attempts++;
+    assert.equal(await check(), true);
+    await invoked();
+    h.current.stop();
+    next = h.mount();
+    return 'interrupted';
+  } });
+  await h.waitForWorker();
+  const changed = h.step(peer, abort.signal);
+  // This is not a clean step any more, even though there is no input pending.
+  peer.log.push({ type: 'model/selection', data: {} });
+  await changed;
+  assert.equal((await h.status(batch.id)).restart.status, 'waiting');
+  assert.equal(peer.status, 'running');
+  await h.waitForWorker();
+  await assert.rejects(h.step(peer, abort.signal), reason => reason.kind === 'hook');
+  await h.current.settled();
+  assert.equal(attempts, 1);
+  await next.settled();
+  assert.equal((await h.status(batch.id, next)).restart.status, 'requested');
+  assert.equal(peer.received.length, 1);
+  next.stop(); await h.mount('1.0.0', 'new-process').settled();
+  assert.equal(attempts, 1); assert.equal(peer.received.length, 1);
 });
 
 test('Desktop does not exit for hot, failed, unconfirmed or cancelled restarts', async t => {
@@ -511,8 +689,8 @@ test('a queued install observed through the native manager never gets a second r
 test('native manager and market updates share an idle restart, never on a new install or an override', async t => {
   let approvals = 0;
   const previous = ['cold', 'hot', 'second'].map(name => ({ name, installed: true, enabled: true, version: '1.0.0' }));
-  const h = await setup(t, { previous, desktop: { ready: async () => true, async restart(check) {
-    if (await check()) approvals++;
+  const h = await setup(t, { previous, desktop: { ready: async () => true, async restart(check, signal, invoked) {
+    if (await check()) { await invoked(); approvals++; }
     return 'requested';
   } } });
   h.services.schedule = { list: async () => ({ total: 0 }) };

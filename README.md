@@ -4,8 +4,8 @@
 
 | 用途 | 参数 | 安装内容 |
 | --- | --- | --- |
-| **办公/领导推荐** | `-Profile office`（默认） | `dsh-toolbox-ui`、`dshmarket`；Harness Enhanced `0.1.19`、Toolbox Enhanced `0.1.9`、Windows MCP 增强版 `0.2.22`、Subscriptions Enhanced `0.4.38`。不安装手机远程。 |
-| **个人全量** | `-Profile full` | 办公 6 件套，再加 `ds-harness-remote` 和 Remote Enhanced `0.1.17`。 |
+| **办公/领导推荐** | `-Profile office`（默认） | `dsh-toolbox-ui`、`dshmarket`；Harness Enhanced `0.1.20`、Toolbox Enhanced `0.1.9`、Windows MCP 增强版 `0.2.22`、Subscriptions Enhanced `0.4.39`。不安装手机远程。 |
+| **个人全量** | `-Profile full` | 办公 6 件套，再加 `ds-harness-remote` 和 Remote Enhanced `0.1.18`。 |
 
 **先打开 Desktop 一次，等主界面加载完，再从右下角托盘彻底退出。** 可先查看[安装脚本](docs/install-plugins.ps1)和[共用脚本](docs/desktop-deploy-common.ps1)。不克隆仓库，直接在 Windows 自带的 **Windows PowerShell 5.1** 粘贴运行：
 
@@ -20,7 +20,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 `-ExecutionPolicy Bypass` 只作用于这次子进程，便于运行刚下载的脚本，不改系统策略。去掉 `-Install` 只下载并校验 `.tgz`；包存放在 `%USERPROFILE%\.dsh\plugin-packages`，安装后请保留。浏览器配置、桌控初始化和验收见[办公部署手册](docs/office-setup.md)；已有办公环境请用[增量更新指南](docs/office-update.md)，避免降级。
 
-只装本仓库的 Harness Enhanced 时，从 [v0.1.19 Release](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/v0.1.19) 下载 `local-dsh-harness-enhanced-0.1.19.tgz`（不要选 Source code），在「插件 → 添加插件」粘贴该 `.tgz` 的绝对路径。适配基准为 DSH `0.2.2-rc.5`。
+只装本仓库的 Harness Enhanced 时，从 [v0.1.20 Release](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/v0.1.20) 下载 `local-dsh-harness-enhanced-0.1.20.tgz`（不要选 Source code），在「插件 → 添加插件」粘贴该 `.tgz` 的绝对路径。适配基准为 DSH `0.2.2-rc.5`。
 
 ## 代码块复制提示
 
@@ -64,7 +64,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 长任务执行中，保留本轮用户消息（含插话和附件）、当前步骤注入的上下文、最近一批尚未读过的工具结果。可以在两条指令之间单独总结已完成的工作；每次选择完整的工具调用和结果，不拆开工具对。
 
-切出 Antigravity 等大窗口路由时，只有旧历史超过目标阈值才请原模型先压缩。跨服务商预压缩失败时由目标模型接手。原模型或目标模型一次放不下时，按历史长度和摘要窗口分段，逐段保留进度；达到预算要求就停止，超过 8 段的长历史也能在当轮继续；多条“已压缩”是分段成功记录。已超预算的目标请求遇到临时网络中断，按服务商策略仅补试失败段一次；仍失败时提示摘要故障，不重发已超预算的普通请求。Windows 用户请配合 Subscriptions Enhanced `0.4.38` 使用，恢复 Gemini 辅助会话的启动和完整文本交接。
+切出 Antigravity 等大窗口路由时，只有旧历史超过目标阈值才请原模型先压缩。跨服务商预压缩失败时由目标模型接手。原模型或目标模型一次放不下时，按历史长度和摘要窗口分段，逐段保留进度；达到预算要求就停止，超过 8 段的长历史也能在当轮继续；多条“已压缩”是分段成功记录。已超预算的目标请求遇到临时网络中断，按服务商策略仅补试失败段一次；仍失败时提示摘要故障，不重发已超预算的普通请求。Windows 用户请配合 Subscriptions Enhanced `0.4.39` 使用，恢复 Gemini 辅助会话的启动和完整文本交接。
 
 同服务商切换预压缩失败仍保留 rc.5 的发送前检查及「复制原文 / 放回输入框」恢复凭证。Antigravity 常规对话和切入仍由 CLI 自管历史。`/compact` 仍走原生命令和原有设置；`read`、终端和结果溢写仍用 DSH 的现有上限。
 
@@ -92,15 +92,19 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 ## 需要重启时怎么办
 
-能热更新的包直接生效。整批保存成功、有启用的包确实需要重启时，Windows Desktop 会先提示你。请处理未发文字、附件和终端，等回执、任务、排队消息、审批都结束。插件会避开即将触发的计划任务，再通过当前实例的托盘请求退出。有定时任务时，即使下次执行还很远，Desktop 也可能弹出原生确认框。请确认没有新任务在运行，再于 30 秒内点「退出」，助手会在旧进程正常退出后重开一次。点「取消」或超过 30 秒，助手就停止等待；若提示仍在，请点「取消」，等方便时自行重开。未取得本机草稿状态时，插件会等到本批超时。
+能热更新的包直接生效。整批保存成功、有启用的包确实需要重启时，Windows Desktop 会先提示你。请处理未发文字、附件、排队消息、审批和终端。收到提示后先别发起新工作。若 Desktop 弹出原生确认框，请在 30 秒内选「退出」或「取消」。选择退出后，助手会等旧进程正常结束再重开一次。超时后若提示仍在，请点「取消」。
 
-重开后用原会话查 `status`。`restart.status: verified` 表示已核对包版本、启用状态和运行条目；`items[].result` 仍保留安装当时的原生结论。`partial` 表示同批只有部分操作成功。升级旧版 Harness 时，旧安装器可能还没有重启能力。
+其他主会话里的长任务可以在完整工具步骤结束后暂停。插件先核对收件箱和草稿，再保存步骤、结束当前轮，最后确认所有会话已经空闲。重开后或退出取消、失败时，原会话会收到一条插件续跑消息，带着已保存的工具结果开新一轮。换了任务、手动停止或归档后不会补发。原生定时任务须能核对投递记录，下一次执行还要在两分钟以外。已到期的提醒、未完成目标、无法确认插件唤醒权限的 Antigravity 会话等仍需等到安全时机。超时不强退。
+
+重开后用原会话查 `status`。`restart.status` 中，`starting` 表示准备调用助手，`requested` 表示已调用托盘退出，`verified` 表示新宿主已核对包版本、启用状态和运行条目。`items[].result` 保留安装当时的原生结论。`continuation.persisted` 统计已保存的续跑消息，`needsReview` 表示还需核实的条数。遇到这类情况，先查原会话进度，避免重复执行。`partial` 表示同批只有部分操作成功。旧版首次升级如未接管，请在任务安全收尾后从托盘退出再打开。
 
 批次收尾后，只向原根会话发一次纯文本回执。`reported` 表示回执已入队并通过保存检查；`enqueued` 表示已入队但未确认保存；这两种情况都不会补发。回执触发的回合不能再排升级。安装器只读取私有副本；仍被 profile 依赖引用的副本保留，其余自有暂存文件在原生操作结束后回收。
 
 ## 同机跨会话协作
 
-内置独立开关模块 `local-sessions`（默认启用），注册 7 个对标远程协作语义的本机跨会话工具：`local_list_sessions`、`local_read_session`、`local_create_session`、`local_send_message`、`local_wait_sessions`、`local_interrupt_session`、`local_get_operation`。所有工具均采用严格 JSON Schema 校验，并返回完整 JSON 文本以便全路由无损读取。
+用 `local_send_message` 给同机的另一个主会话发协作提醒：它忙时会在下一步读到，空闲时会被唤醒。同机协作消息带发送会话标记；`accepted` 表示已入收件箱，不是已读。你在输入框选择的排队方式照旧。
+
+内置模块 `local-sessions`（默认启用）提供 7 个本机跨会话工具：`local_list_sessions`、`local_read_session`、`local_create_session`、`local_send_message`、`local_wait_sessions`、`local_interrupt_session`、`local_get_operation`。所有工具均采用严格 JSON Schema 校验，并返回完整 JSON 文本以便全路由无损读取。
 
 变更类操作默认仅限根会话调用，禁止在插件升级回执回合执行，且严格校验工作区归属、拒绝自发自等、拒绝直接触达子智能体（引导改走原生 `send_message`）及已归档会话。审批策略对齐 DSH 原生沙箱语义：`danger-full-access` 直接放行，`workspace-write` / `read-only` 须经 `approval.request` 逐次放行，缺失策略或审批拒绝一律阻断。每次变更按 profile 级 HMR 存活账本维护 `operationId` 指纹幂等（账本不保存消息正文；`pending` 保留，满额时超过 24 小时的 `unknown` 可能被清理），发送消息时透传确定性 `requestId = "local-op:" + operationId` 复用原生日志幂等并自动唤醒冷会话。
 

@@ -31,11 +31,11 @@ $requiredCommunity = @('dsh-toolbox-ui')
 $bundles = @(
     @{
         Repo = 'dsh-harness-enhanced'
-        Version = '0.1.19'
-        Asset = 'local-dsh-harness-enhanced-0.1.19.tgz'
+        Version = '0.1.20'
+        Asset = 'local-dsh-harness-enhanced-0.1.20.tgz'
         Name = '@local/dsh-harness-enhanced'
-        ExpectedSize = 130738
-        ExpectedHash = '55445c6a519e3db79b408f1570cda43c4f7a194d89853639ac9e09d44ea30abb'
+        ExpectedSize = 136929
+        ExpectedHash = 'debfc686eb8943fe3a5b1bb47b87d3e9a1a517b479b39d737d6b17ce15312c0d'
     }
     @{ Repo = 'dsh-toolbox-enhanced'; Version = '0.1.9'; Asset = 'dsh-toolbox-enhanced-0.1.9.tgz'; Name = '@local/dsh-toolbox-enhanced' }
     @{
@@ -48,8 +48,8 @@ $bundles = @(
     }
     @{
         Repo = 'dsh-plugin-subscriptions-enhanced'
-        Version = '0.4.38'
-        Asset = 'dsh-subscriptions-enhanced-0.4.38.tgz'
+        Version = '0.4.39'
+        Asset = 'dsh-subscriptions-enhanced-0.4.39.tgz'
         Name = 'dsh-subscriptions-enhanced'
     }
 )
@@ -58,11 +58,11 @@ if ($Profile -eq 'full') {
     $requiredCommunity += 'ds-harness-remote'
     $bundles += @{
         Repo = 'dsh-remote-enhanced'
-        Version = '0.1.17'
-        Asset = 'dsh-remote-enhanced-0.1.17.tgz'
+        Version = '0.1.18'
+        Asset = 'dsh-remote-enhanced-0.1.18.tgz'
         Name = '@local/dsh-remote-enhanced'
-        ExpectedSize = 87011
-        ExpectedHash = '8b803320e2d27b845ddb2181d94c1c1b382ec2791d443fe39850c54c769d437d'
+        ExpectedSize = 87575
+        ExpectedHash = 'e6711186756a984338984bc8c7caec05187d28035fc57f2baaf5b0c0a148402b'
     }
 }
 

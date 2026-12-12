@@ -447,7 +447,7 @@ test('M7 + guardrails: blocks dead/subagent/self/archived/upgrade-receipt AND sc
 
   // M7: schedule, goal, and webhook automated turns blocked with AUTOMATED_TURN_FORBIDDEN even in danger-full-access
   let turnNum = 2;
-  for (const kind of ['schedule', 'goal', 'webhook']) {
+  for (const kind of ['schedule', 'goal', 'webhook', 'plugin:harness-restart']) {
     caller.session.append('turn/start', { turn: turnNum });
     caller.session.append('user/message', { id: `auto-${kind}`, role: 'user', source: { kind }, content: [{ type: 'text', text: 'auto' }] });
     await assert.rejects(

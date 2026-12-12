@@ -6,6 +6,7 @@ import { isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import manifest from './package.json' with { type: 'json' };
 import { attachDesktop, waitForDesktop, watchNativeUpdates } from './desktop-restart.js';
+import { restartContinuation } from './restart-continuation.js';
 import { completedReport, deliverUpgradeReport, isReportTurn, observeUntil, REPORT_SOURCE, rootOf, safeCode, upgradeActivity } from './safe-idle-upgrade-runtime.js';
 import { cleanUpgradeArchives, inspectUpgradeArchive, prepareUpgradeDirectory, readInstallWitness, stageUpgradeArchive, upgradeLedger } from './safe-idle-upgrade-storage.js';
 
@@ -102,6 +103,7 @@ function projectBatch(batch, redact) {
   return { id, status, deadline, enabled, reportMessageId, report: {
     status: report.status, ...(safeCode(report.reason) && { reason: report.reason }), ...(safeCode(report.code) && { code: report.code }),
   }, ...(batch.restart && { restart: { status: safeCode(batch.restart.status) } }),
+  ...(batch.continuation && { continuation: { persisted: batch.continuation.persisted, needsReview: batch.continuation.needsReview } }),
   ...(blockers && { blockers: redact(blockers) }), items: items.map(item => {
     const result = projectResult(item.result), error = safeCode(item.error?.code);
     return { ...archiveFacts(item), status: item.status, ...(result && { result }), ...(error && { error: { code: error } }),
@@ -136,6 +138,7 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
   profileWorkers.set(filename, shared);
   const ledger = upgradeLedger(filename, withFileLock, writeFileAtomic, shared);
   const activity = upgradeActivity(get, on, warn);
+  const continuation = desktop && restartContinuation({ get, ledger, shared, freezeMessage, signal, warn, pollMs });
   const sleep = ms => delay(ms, undefined, { signal, ref: false });
   let worker, wake = false;
   const receiptTurns = shared.receiptTurns ??= new WeakMap();
@@ -145,14 +148,14 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
       const store = await ledger.read();
       const batch = store.batches[store.latestId];
       return shared.enqueuing || active(batch) || needsReport(batch)
-        || (shouldRestart(batch) && ['waiting', 'requested'].includes(batch.restart?.status));
+        || (shouldRestart(batch) && ['waiting', 'starting', 'requested'].includes(batch.restart?.status));
     },
     async run(id, saved) {
       const deadline = Date.now() + waitTimeout();
       nativeRestart = id;
       try {
         const valid = () => saved.size > 0 && !signal.aborted && Date.now() < deadline;
-        const status = await waitForDesktop({ desktop, activity, get, id, signal, valid, idleQuietMs, pollMs,
+        const status = await waitForDesktop({ desktop, activity, continuation, get, id, signal, valid, idleQuietMs, pollMs,
           commit: async () => {
             const rows = await get('pluginManager').listBundles();
             return valid() && !shared.enqueuing && rows.some(row => row.installed && row.enabled && !row.error
@@ -177,16 +180,21 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
     };
     let status;
     try {
-      status = await waitForDesktop({ desktop, activity, get, id: batch.id, signal, valid, confirmed, idleQuietMs, pollMs,
+      status = await waitForDesktop({ desktop, activity, continuation, get, id: batch.id, rootId: batch.rootId, signal, valid, confirmed, idleQuietMs, pollMs,
         commit: () => ledger.change(async (store, save) => {
           const live = store.batches[batch.id];
           if (!valid() || store.latestId !== batch.id || live.restart?.status !== 'waiting'
               || live.report.status !== 'reported' || !shouldRestart(live)) return false;
-          // No retry after this point, even if Desktop exits before acknowledging.
-          live.restart.status = 'requested';
+          // The one-shot intent is not evidence that Quit actually ran.
+          live.restart.status = 'starting';
           await save();
           return true;
         }, signal),
+        invoked: () => update(batch.id, async (live, save) => {
+          if (live.restart.status !== 'starting') return;
+          live.restart.status = 'requested';
+          await save();
+        }),
       });
     } catch (error) {
       signal.throwIfAborted();
@@ -263,7 +271,7 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
     const callSignal = exec.signal ? AbortSignal.any([exec.signal, signal]) : signal;
     const available = store => {
       const latest = store.batches[store.latestId];
-      if (active(latest) || (shouldRestart(latest) && ['waiting', 'requested'].includes(latest.restart?.status))) {
+      if (active(latest) || (shouldRestart(latest) && ['waiting', 'starting', 'requested'].includes(latest.restart?.status))) {
         throw new Error('An upgrade batch is already active in this profile');
       }
     };
@@ -277,7 +285,7 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
       if (new Set(items.map(item => item.name)).size !== items.length) throw new Error('Each bundle name must be unique within the batch');
       items.sort((a, b) => Number(a.name === self.name) - Number(b.name === self.name));
       const granted = await approveEscalation({ requestedMode: 'danger-full-access', effectiveMode: policy.resolve({ session: agent.session }).mode, subject: 'plugin management operation',
-        justification: `${NAME} ${JSON.stringify({ action: 'install_bundle', enabled, items })}. Other chats can pause between steps until installation finishes. If required, Windows Desktop restarts once after the receipt, idle check and draft check. Profile changes persist across sessions; installed Host code runs outside the workspace sandbox.`,
+        justification: `${NAME} ${JSON.stringify({ action: 'install_bundle', enabled, items })}. Other chats can pause between steps. If needed, Windows Desktop requests one restart after the receipt and draft check. Eligible tasks resume in their original sessions via a plugin follow-up after restart or cancellation. Profile changes persist across sessions; installed Host code runs outside the workspace sandbox.`,
       }, { approver, agent, callId: exec.callId, toolName: NAME, signal: callSignal });
       if (granted !== 'danger-full-access') throw new Error('Native plugin management approval was not granted');
       const { active: blockers } = await activity.sample(callSignal);
@@ -674,12 +682,15 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
       do {
         wake = false;
         // A never-used tool has no ledger or worker-lock directory.
-        if ((await ledger.read()).latestId !== null) await drain();
+        const store = await ledger.read();
+        if (continuation && store.checkpoint && (!shared.parking || shared.parking.signal.aborted)) await continuation.recover(store.checkpoint);
+        if (store.latestId !== null) await drain();
       } while (wake);
     }).catch(error => {
       if (!signal.aborted) warn('safe idle upgrade: worker stopped', error);
     }).finally(() => {
-      activity.releaseSteps();
+      // runBatch and waitForDesktop release their own gates. A startup scan
+      // must not release an independent native update's live selection.
       worker = undefined;
       if (wake && !signal.aborted) start();
     });
@@ -706,7 +717,7 @@ export function registerSafeIdleUpgradeHost(ctx, timing) {
     scope.effect(() => () => engine.dispose(), 'harness-enhanced: stop safe idle upgrade worker');
     scope.tools.register(defineTool({
       name: NAME,
-      description: 'Queue local plugin upgrades. Other chats pause between steps and resume. If required, Windows Desktop requests one restart after all work and drafts clear. Only the root can cancel a queued batch or a waiting restart. Receipts cannot start upgrades.',
+      description: 'Queue local plugin upgrades. Other chats pause between steps and resume. If required, Windows Desktop checkpoints eligible tasks and requests one safe restart after drafts and other work clear. Only the root can cancel a queued batch or a waiting restart. Receipts cannot start upgrades.',
       parameters: {
         action: { type: 'string', required: true, enum: ['install_bundle', 'status', 'cancel'] },
         paths: { type: 'array', items: { type: 'string' }, description: 'Absolute paths to already-downloaded local .tgz files; required for install_bundle.' },

@@ -612,7 +612,7 @@ test('Desktop handoff waits for the native receipt turn to finish and native dur
   let attempts = 0;
   const h = await upgradeFixture(t, { hmr: true, desktop: {
     async ready() { return true; },
-    async restart(check) { attempts++; handoff.resolve(await check()); return 'requested'; },
+    async restart(check, signal, invoked) { attempts++; const ready = await check(); if (ready) await invoked(); handoff.resolve(ready); return 'requested'; },
   } });
   await h.ctx.plugin((await fromDsh('dsh-jobs-local')).default);
   h.ctx.provide('schedule', { list: async () => ({ total: 0, items: [] }) });
@@ -910,11 +910,11 @@ test('stopping a parked native turn takes effect before install returns and does
   assert.equal(events(other.session, 'tool/result').length, 1);
 });
 
-async function collabFixture(t) {
-  const dir = await mkdtemp(join(await realpath(tmpdir()), 'dsh-installed-collab-'));
+async function collabFixture(t, previous) {
+  const dir = previous ?? await mkdtemp(join(await realpath(tmpdir()), 'dsh-installed-collab-'));
   const wsDir = join(dir, 'workspace-a');
   await mkdir(wsDir, { recursive: true });
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  if (!previous) t.after(() => rm(dir, { recursive: true, force: true }));
 
   const { ctx, adapter } = await harness(t);
   const [storage, storageJson, storageDomain, persistenceJsonl, sessionQuery, workspace,
@@ -972,6 +972,138 @@ async function collabFixture(t) {
     setApproval: value => { approvalAnswer = value; },
   };
 }
+
+test('Desktop: cold native SessionController takes the next step once from JSONL, including a committed scheduler turn', async t => {
+  const { createSafeIdleUpgrade } = await import('../../safe-idle-upgrade-host.js');
+  const { withFileLock, writeFileAtomic } = await fromDsh('dsh-atomic-write');
+  const dir = await mkdtemp(join(await realpath(tmpdir()), 'dsh-restart-fixture-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dataDir = join(dir, 'data');
+  const starts = [], deliveries = [], calls = [];
+  async function mount(h, desktop) {
+    const { ctx } = h;
+    await ctx.plugin((await fromDsh('dsh-jobs-local')).default);
+    await ctx.plugin((await fromDsh('dsh-schedule')).default);
+    const bundle = { name: 'fixture', version: '1.0.0', installed: true, enabled: true };
+    const services = { pluginManager: { listBundles: async () => [{ ...bundle }] },
+      terminalController: { list: () => [] }, subagents: { waitForTreeWork: async () => false } };
+    const engine = createSafeIdleUpgrade({ get: key => services[key] ?? ctx.get(key), on: ctx.on.bind(ctx),
+      desktop, profileDir: dir, dataDir, self: { name: 'test' }, idleQuietMs: 15, pollMs: 5,
+      freezeMessage: llm.freezeMessage, withFileLock, writeFileAtomic });
+    return { engine, bundle };
+  }
+  await t.test('close only after native tools and scheduler receipt commit', async t => {
+    const h = await collabFixture(t, dir), { ctx, adapter } = h;
+    const input = user('original owner input'), release = Promise.withResolvers(), working = Promise.withResolvers();
+    const handed = Promise.withResolvers();
+    const { engine, bundle } = await mount(h, { ready: async () => true, async restart(check, signal, invoked) {
+      assert.equal(await check(), true);
+      await invoked(); engine.dispose(); handed.resolve(); return 'interrupted';
+    } });
+    t.after(() => engine.dispose());
+    await engine.settled();
+    const created = await ctx.sessionController.create({ workspaceId: h.ws.id, agentPreset: 'fixture' });
+    const agent = ctx.agents.get(created.sessionId);
+    starts.push(agent.id);
+    await send(ctx, agent, 'owner');
+    const task = await ctx.schedule.create({ title: 'Fixture', prompt: 'start a tool', timing: { kind: 'after', after_seconds: 3600 },
+      target: { kind: 'session', sessionId: agent.id } }, agent.id);
+    ctx.tools.register(tools.defineTool({ name: 'read_fixture', description: 'first step', parameters: {},
+      output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
+      async execute() { calls.push(1); working.resolve(); await release.promise; return 'original tool output'; },
+    }));
+    adapter.toolSession = agent.id; adapter.toolSteps = 3;
+    try {
+      const delivery = await ctx.schedule.run({ id: task.id });
+      assert.ok(delivery.executionActive);
+      deliveries.push(delivery.lastDelivery.messageId);
+      await within(working.promise);
+      // A real steering claim must execute before the checkpoint, even when
+      // the native inbox appears empty during tools.resolve.
+      agent.steer(input);
+      const listening = armed(ctx);
+      bundle.version = '2.0.0';
+      ctx.emit('plugin-manager/operation', { id: randomUUID(), phase: 'settled', reason: 'install', changed: true,
+        application: 'restart-required', version: bundle.version, target: bundle.name });
+      // The queued input prevents a restart gate from arming until consumed.
+      adapter.onOrdinary = async () => { adapter.onOrdinary = undefined; await within(listening, 3000); };
+      release.resolve();
+      await within(handed.promise, 8000);
+      await agent.whenIdle();
+      assertAdmittedOnce(agent, input.id);
+      assertAdmittedOnce(agent, deliveries[0]);
+      assert.equal(events(agent.session, 'turn/end').at(-1).data.reason.reason.kind, 'hook');
+      assert.equal(JSON.parse(await readFile(join(dataDir, 'ledger.json'), 'utf8')).checkpoint.rows.length, 1);
+      assert.deepEqual(calls, [1, 1]);
+    } finally { release.resolve(); }
+  });
+  if (!starts.length || calls.length !== 2) return;
+  await t.test('fresh native workspace and scheduler restore without replaying either call', async t => {
+    const h = await collabFixture(t, dir);
+    assert.equal(h.ctx.agents.get(starts[0]), undefined);
+    const { engine } = await mount(h, { ready: assert.fail, restart: assert.fail });
+    t.after(() => engine.dispose());
+    await within(engine.settled(), 6000);
+    const agent = h.ctx.agents.get(starts[0]);
+    assert.ok(agent);
+    await within(agent.whenIdle());
+    assert.equal(h.adapter.ordinary.length, 1);
+    const messages = h.adapter.ordinary[0].messages;
+    assert.equal(messages.filter(m => m.role === 'tool' && visible(m) === 'original tool output').length, 2);
+    assert.equal(messages.filter(m => m.source?.kind === 'plugin:harness-restart').length, 1);
+    assertAdmittedOnce(agent, deliveries[0]);
+    assert.equal((await h.ctx.schedule.catalog())[0].lastDelivery.messageId, deliveries[0]);
+    assert.equal(events(agent.session, 'turn/end').at(-1).data.reason.kind, 'completed');
+    assert.equal(JSON.parse(await readFile(join(dataDir, 'ledger.json'), 'utf8')).checkpoint, undefined);
+  });
+});
+
+test('local_send_message reaches the busy peer’s next model step once, ahead of queued human input', async t => {
+  const { ctx, ws, adapter } = await collabFixture(t);
+  const create = async () => ctx.agents.get((await ctx.sessionController.create({ workspaceId: ws.id, agentPreset: 'fixture' })).sessionId);
+  const caller = await create(), peer = await create();
+  const entered = Promise.withResolvers(), release = Promise.withResolvers(), sent = Promise.withResolvers();
+  const queued = user('later human task');
+  const op = { workspaceId: ws.id, sessionId: peer.id, operationId: 'busy_peer_steer_0001', message: 'hold the shared edit' };
+  const deliver = () => ctx.tools.get('local_send_message').execute(op, {
+    agent: caller, callId: llm.ToolCallId('coordinate'), signal: new AbortController().signal });
+  let calls = 0;
+  ctx.tools.register(tools.defineTool({ name: 'read_fixture', description: 'held peer tool', parameters: {},
+    output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
+    async execute() { calls++; entered.resolve(); await release.promise; return 'tool finished'; },
+  }));
+  adapter.toolSession = peer.id; adapter.toolSteps = 1;
+  adapter.onOrdinary = async request => {
+    if (request.sessionId !== caller.id) return;
+    try {
+      const result = await deliver();
+      assert.deepEqual(await deliver(), result);
+      sent.resolve(result);
+    } catch (error) { sent.reject(error); }
+  };
+  peer.followup(user('long task'));
+  let result;
+  try {
+    await within(entered.promise);
+    peer.followup(queued);
+    await send(ctx, caller, 'coordinate');
+    result = await within(sent.promise);
+    assert.equal(result.status, 'accepted');
+    assert.equal(peer.status, 'running');
+    assert.deepEqual(peer.inbox.nextTurn.map(m => m.id), [queued.id]);
+    assert.deepEqual(peer.inbox.nextStep.map(m => m.source.rpcId), [result.requestId]);
+  } finally { release.resolve(); await within(peer.whenIdle()); }
+  const steps = adapter.ordinary.filter(request => request.sessionId === peer.id);
+  assert.equal(calls, 1);
+  assert.equal(steps.length, 3);
+  const notice = steps[1].messages.find(m => m.source?.rpcId === result.requestId);
+  assert.ok(notice && visible(notice).includes(caller.id) && visible(notice).includes(op.message));
+  assert.ok(steps[1].messages.some(m => m.role === 'tool' && visible(m) === 'tool finished'));
+  assert.ok(!steps[1].messages.some(m => m.id === queued.id));
+  assert.deepEqual(events(peer.session, 'step/start').map(e => e.data.turn), [1, 1, 2]);
+  assertAdmittedOnce(peer, notice.id);
+  assertAdmittedOnce(peer, queued.id);
+});
 
 test('native DSH 0.2.2-rc.5: local_* tools pass schema validation, guardrails, approval, real SessionController prompt & idempotency', async t => {
   const h = await collabFixture(t);

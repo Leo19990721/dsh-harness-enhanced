@@ -413,7 +413,14 @@ test('Desktop restart checks materialized composers, retained screenshots, outgo
   h.openSession('sess-a');
   const shell = h.shellOf('sess-a');
   assert.equal(clear(), true);
-  shell.setDraft(' '); assert.equal(clear(), false);
+  const active = h.sessions.list.getSnapshot().byId['sess-a'];
+  active.running = true;
+  assert.equal(clear(), false);
+  assert.equal(clear(new Set(['another'])), false);
+  assert.equal(clear(new Set(['sess-a'])), true);
+  shell.setDraft(' '); assert.equal(clear(new Set(['sess-a'])), false);
+  active.running = false;
+  assert.equal(clear(), false);
   shell.setDraft('');
   const image = shell.addAttachment({ uploading: true });
   h.openSession('sess-b');

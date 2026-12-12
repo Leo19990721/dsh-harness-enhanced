@@ -46,8 +46,15 @@ $owned = [Windows.Automation.PropertyCondition]::new($au::ProcessIdProperty, [in
 $item = [Windows.Automation.PropertyCondition]::new($au::ControlTypeProperty, [Windows.Automation.ControlType]::MenuItem)
 function Get-Windows { $au::RootElement.FindAll([Windows.Automation.TreeScope]::Children,$owned) }
 $helper = Get-CimInstance Win32_Process -Filter "ProcessId = $PID"
-if (!$Inspect -and ($helper.ParentProcessId -ne $node.Id -or $env:ELECTRON_RUN_AS_NODE -or
-    $node.SessionId -ne (Get-Process -Id $PID).SessionId)) { throw 'not the Desktop Host helper' }
+if (!$Inspect) {
+    $relay = Get-CimInstance Win32_Process -Filter "ProcessId = $($helper.ParentProcessId)"
+    $script = Join-Path $PSScriptRoot 'desktop-restart-relay.cjs'
+    if ($relay.ParentProcessId -ne $node.Id -or $relay.ExecutablePath -ne $exe -or
+        !$relay.CommandLine.TrimEnd('"').EndsWith($script, [StringComparison]::OrdinalIgnoreCase) -or
+        $env:ELECTRON_RUN_AS_NODE -or $node.SessionId -ne $helper.SessionId -or $node.SessionId -ne $relay.SessionId) {
+        throw 'not the Desktop Host helper'
+    }
+}
 # Both Windows PowerShell 5.1 and PS7 must read this package without a BOM.
 $zh = '{"open":"\u6253\u5f00 DeepSeek Harness","exit":"\u9000\u51fa DeepSeek Harness"}' | ConvertFrom-Json
 $en = @{open='Open DeepSeek Harness'; exit='Quit DeepSeek Harness'}
@@ -94,6 +101,7 @@ try {
     if ($items[1].Current.Name -cne $labels.exit) { exit 2 }
     $quit.Invoke()
     $popup = $null
+    [Console]::Out.WriteLine('invoked')
 } finally {
     if ($popup) { [DshTray]::Dismiss($popup,$desktop.Id) }
 }

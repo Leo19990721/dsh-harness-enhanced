@@ -1,11 +1,335 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { observeUntil, REPORT_SOURCE } from './safe-idle-upgrade-runtime.js';
+import { isPassiveInboxMessage, observeUntil, ownEventsBackwards, REPORT_SOURCE, rootOf } from './safe-idle-upgrade-runtime.js';
 import { isDirectOwnerInput, isForeignSource, isLocalCollaboration } from './turn-source.js';
 
 const SOURCE = 'plugin:harness-restart';
 const reasonFor = row => `harness-restart:${row.messageId}`;
 const empty = agent => !agent.inbox.nextTurn.length && !agent.inbox.nextStep.length;
+
+function benignTailEvent(event, { restarted = false, allowQueueEdit = false } = {}) {
+  if (!event) return false;
+  if (event.type === 'session/end-seed' && !event.data?.inherited) return true;
+  if (event.type === 'agent/inbox/spliced') {
+    const inserted = event.data?.inserted ?? [];
+    if (allowQueueEdit) return inserted.every(msg => !isForeignSource(msg?.source));
+    if (inserted.length > 0) return !event.data?.removedCount && inserted.every(isPassiveInboxMessage);
+    // Desktop teardown clears ready agents' inboxes with outcome: 'canceled'.
+    // Same-process cancellations indicate manual user edits and are not benign.
+    return restarted && event.data?.outcome === 'canceled';
+  }
+  return false;
+}
+
+function replayUnsettledClaims(session) {
+  // Fast path: O(1) when no non-canceled inbox claim occurred since the latest
+  // step/start or turn/end boundary.
+  let sawClaim = false;
+  for (let i = session.seq - 1; i >= session.inheritedEventCount; i--) {
+    const ev = session.eventAt(i);
+    if (!ev) continue;
+    if (ev.type === 'step/start' || ev.type === 'turn/end') break;
+    if (ev.type === 'agent/inbox/spliced' && (ev.data?.removedCount ?? 0) > 0 && ev.data?.outcome !== 'canceled') {
+      sawClaim = true;
+      break;
+    }
+  }
+  if (!sawClaim) return [];
+  const queues = { 'next-turn': [], 'next-step': [] };
+  let pending = [];
+  for (let i = session.inheritedEventCount; i < session.seq; i++) {
+    const ev = session.eventAt(i);
+    if (!ev) continue;
+    if (ev.type === 'agent/inbox/spliced') {
+      const { target, start = 0, removedCount = 0, inserted = [], outcome } = ev.data ?? {};
+      const q = queues[target];
+      if (!q) continue;
+      const clamped = Math.max(0, Math.min(start, q.length));
+      const removed = q.splice(clamped, removedCount, ...inserted);
+      if (removed.length) {
+        if (outcome !== 'canceled') {
+          for (const msg of removed) pending.push({ msg, target });
+        } else {
+          const discarded = new Set(removed.map(m => m?.id));
+          for (const m of inserted) discarded.delete(m?.id);
+          pending = pending.filter(item => !discarded.has(item.msg?.id));
+        }
+      }
+    } else if (ev.type === 'step/start' || ev.type === 'turn/end' || (ev.type === 'session/end-seed' && ev.data?.inherited)) {
+      pending = [];
+    }
+  }
+  return pending;
+}
+
+function currentOpenTurnSeq(session) {
+  for (let i = session.seq - 1; i >= session.inheritedEventCount; i--) {
+    const ev = session.eventAt(i);
+    if (!ev) continue;
+    if (ev.type === 'turn/end') return undefined;
+    if (ev.type === 'turn/start') return i;
+  }
+  return undefined;
+}
+
+function collectClaimedNextStepIds(session) {
+  return replayUnsettledClaims(session)
+    .filter(c => c.target === 'next-step' && c.msg?.id && (isDirectOwnerInput(c.msg.source) || isLocalCollaboration(c.msg.source)))
+    .map(c => c.msg.id);
+}
+
+function newTurnOwnerMessage(session, turnStartSeq) {
+  if (!Number.isSafeInteger(turnStartSeq)) return { isOwner: false };
+  for (let i = turnStartSeq; i < session.seq; i++) {
+    const ev = session.eventAt(i);
+    if (ev?.type === 'user/message' && (ev.surfaceOp === undefined || ev.surfaceOp === 'append')
+        && isDirectOwnerInput(ev.data?.source)) {
+      return { isOwner: true, id: ev.data?.id };
+    }
+  }
+  for (const claim of replayUnsettledClaims(session)) {
+    if (isDirectOwnerInput(claim.msg?.source)) {
+      return { isOwner: true, id: claim.msg?.id };
+    }
+  }
+  return { isOwner: false };
+}
+
+function goalPauseTiming(session, row) {
+  const target = reasonFor(row);
+  let hookEndSeq = -1;
+  let turnStartSeq = session.inheritedEventCount;
+  for (let i = session.seq - 1; i >= session.inheritedEventCount; i--) {
+    const ev = session.eventAt(i);
+    if (!ev) continue;
+    if (hookEndSeq < 0) {
+      if (ev.type === 'turn/start') return { before: false, after: false };
+      if (ev.type === 'turn/end') {
+        const reason = ev.data?.reason;
+        if (reason?.kind === 'aborted' && reason.reason?.kind === 'hook' && reason.reason.reason === target) {
+          hookEndSeq = i;
+        } else {
+          return { before: false, after: false };
+        }
+      }
+    } else if (ev.type === 'turn/start') {
+      turnStartSeq = i;
+      break;
+    }
+  }
+  if (hookEndSeq < 0) return { before: false, after: false };
+  let before = false, after = false;
+  for (let i = turnStartSeq; i < hookEndSeq; i++) {
+    const ev = session.eventAt(i);
+    if (ev?.type === 'goal/change' && ev.data?.operation === 'pause') before = true;
+  }
+  for (let i = hookEndSeq + 1; i < session.seq; i++) {
+    const ev = session.eventAt(i);
+    if (ev?.type === 'goal/change' && ev.data?.operation === 'pause') after = true;
+  }
+  return { before, after };
+}
+
+function isActiveGoalTurn(agent) {
+  for (const ev of ownEventsBackwards(agent.session)) {
+    if (ev.type === 'turn/end') return false;
+    if (ev.type === 'turn/start') break;
+    if (ev.type === 'user/message' && (ev.surfaceOp === undefined || ev.surfaceOp === 'append')
+        && ev.data?.source?.kind === 'goal') return true;
+  }
+  return replayUnsettledClaims(agent.session).some(({ msg }) => msg?.source?.kind === 'goal');
+}
+
+function inUncommittedStepStart(session) {
+  let stepStartSeq = -1;
+  for (let i = session.seq - 1; i >= session.inheritedEventCount; i--) {
+    const event = session.eventAt(i);
+    if (!event) continue;
+    if (['step/end', 'turn/end', 'user/message', 'request/header', 'assistant/message', 'tool/call', 'tool/result'].includes(event.type)) {
+      return false;
+    }
+    if (event.type === 'step/start') {
+      stepStartSeq = i;
+      break;
+    }
+  }
+  if (stepStartSeq < 0) return false;
+  for (let i = stepStartSeq - 1; i >= session.inheritedEventCount; i--) {
+    const event = session.eventAt(i);
+    if (!event) continue;
+    if (event.type === 'step/end' || event.type === 'turn/start' || event.type === 'turn/end') return false;
+    if (event.type === 'agent/inbox/spliced' && (event.data?.removedCount ?? 0) > 0 && event.data?.outcome !== 'canceled') {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasHookAbort(session, row) {
+  const target = reasonFor(row);
+  for (const event of ownEventsBackwards(session)) {
+    if (event.type === 'turn/start') return false;
+    if (event.type === 'turn/end') {
+      const { reason } = event.data ?? {};
+      return reason?.kind === 'aborted' && reason.reason?.kind === 'hook' && reason.reason.reason === target;
+    }
+  }
+  return false;
+}
+
+function hasForeignOrReportTurn(session) {
+  let sawEnd = false;
+  for (const event of ownEventsBackwards(session)) {
+    if (event.type === 'turn/end') {
+      if (sawEnd) return false;
+      sawEnd = true;
+      continue;
+    }
+    if (event.type === 'turn/start') return false;
+    if (event.type === 'user/message' && (event.surfaceOp === undefined || event.surfaceOp === 'append')) {
+      const source = event.data?.source;
+      if (isForeignSource(source) || source?.kind === REPORT_SOURCE) return true;
+    }
+  }
+  return false;
+}
+
+function hasForeignOrReportInput(agent) {
+  if (hasForeignOrReportTurn(agent.session)) return true;
+  const pending = [...(agent.inbox?.nextTurn ?? []), ...(agent.inbox?.nextStep ?? []), ...replayUnsettledClaims(agent.session).map(c => c.msg)];
+  return pending.some(message => isForeignSource(message?.source) || message?.source?.kind === REPORT_SOURCE);
+}
+
+function hasOwnOwnerInput(agent) {
+  for (const event of ownEventsBackwards(agent.session)) {
+    if (event.type === 'user/message' && (event.surfaceOp === undefined || event.surfaceOp === 'append')
+        && isDirectOwnerInput(event.data?.source)) return true;
+  }
+  const pending = [...(agent.inbox?.nextTurn ?? []), ...(agent.inbox?.nextStep ?? []), ...replayUnsettledClaims(agent.session).map(c => c.msg)];
+  return pending.some(message => isDirectOwnerInput(message?.source));
+}
+
+function isScheduledDeliveryMessage(msg) {
+  return msg?.source?.kind === 'schedule' && !isPassiveInboxMessage(msg);
+}
+
+function parseBatchScheduleIds(msg) {
+  const text = (msg?.content ?? [])
+    .filter(block => block?.type === 'text' && typeof block.text === 'string')
+    .map(block => block.text)
+    .join('\n');
+  if (!text.startsWith('[SCHEDULE REMINDER BATCH]\n')) return null;
+  const line = text.split('\n').find(item => item.startsWith('reminders_json: '));
+  if (!line) return false;
+  try {
+    const parsed = JSON.parse(line.slice('reminders_json: '.length));
+    if (!Array.isArray(parsed) || !parsed.length) return false;
+    const ids = [];
+    for (const item of parsed) {
+      if (typeof item?.schedule_id !== 'string' || !item.schedule_id) return false;
+      ids.push(item.schedule_id);
+    }
+    return ids;
+  } catch {
+    return false;
+  }
+}
+
+async function scheduleDeliverySnapshot(get) {
+  const service = get('schedule');
+  if (!service) return null;
+  try {
+    let tasks;
+    if (typeof service.catalog === 'function') {
+      tasks = await service.catalog();
+    } else if (typeof service.list === 'function') {
+      tasks = [];
+      for (;;) {
+        const page = await service.list({ offset: tasks.length });
+        if (!page?.items?.length) break;
+        tasks.push(...page.items);
+        if (tasks.length >= page.total) break;
+      }
+    } else {
+      return null;
+    }
+    const validByKey = new Map();
+    const invalidMessageIds = new Set();
+    for (const task of tasks ?? []) {
+      const receipt = task?.lastDelivery;
+      if (!receipt?.messageId) continue;
+      const taskId = task?.id ?? task?.record?.id;
+      if ((task.status !== 'active' && task.status !== 'ended') || !receipt.targetSessionId || !taskId) {
+        invalidMessageIds.add(receipt.messageId);
+        continue;
+      }
+      const key = `${receipt.targetSessionId}\0${receipt.messageId}`;
+      let set = validByKey.get(key);
+      if (!set) { set = new Set(); validByKey.set(key, set); }
+      set.add(taskId);
+    }
+    return { validByKey, invalidMessageIds, failed: false };
+  } catch {
+    return { validByKey: new Map(), invalidMessageIds: new Set(), failed: true };
+  }
+}
+
+function isVerifiedScheduleDelivery(msg, agentId, snapshot) {
+  if (!isScheduledDeliveryMessage(msg)) return false;
+  if (snapshot === null) return true;
+  if (snapshot.failed || snapshot.invalidMessageIds.has(msg.id)) return false;
+  const validTaskIds = snapshot.validByKey.get(`${agentId}\0${msg.id}`);
+  if (!validTaskIds?.size) return false;
+  const batchIds = parseBatchScheduleIds(msg);
+  if (batchIds === false) return false;
+  if (Array.isArray(batchIds)) {
+    return batchIds.every(taskId => validTaskIds.has(taskId));
+  }
+  return true;
+}
+
+function snapshotOwnerInboxPointers(agent, scheduleSnapshot = null) {
+  const buckets = [
+    ['next-step', agent.inbox?.nextStep ?? []],
+    ['next-turn', agent.inbox?.nextTurn ?? []],
+  ];
+  const pointers = [];
+  const seen = new Set();
+  for (const [target, queue] of buckets) {
+    for (const msg of queue) {
+      if (!msg?.id || seen.has(msg.id)) continue;
+      const scheduled = isScheduledDeliveryMessage(msg);
+      if (scheduled) {
+        if (!isVerifiedScheduleDelivery(msg, agent.id, scheduleSnapshot)) continue;
+      } else if (!isDirectOwnerInput(msg.source) && !isLocalCollaboration(msg.source)) {
+        continue;
+      }
+      for (let seq = agent.session.seq - 1; seq >= agent.session.inheritedEventCount; seq--) {
+        const event = agent.session.eventAt(seq);
+        if (event?.type === 'agent/inbox/spliced' && Array.isArray(event.data?.inserted)
+            && event.data.inserted.some(item => item?.id === msg.id)) {
+          pointers.push({
+            seq,
+            id: msg.id,
+            target,
+            ...(scheduled && { kind: 'schedule', ...(scheduleSnapshot !== null && { scheduleVerified: true }) }),
+          });
+          seen.add(msg.id);
+          break;
+        }
+      }
+    }
+  }
+  return pointers;
+}
+
+function turnHadCommittedStep(session) {
+  for (const event of ownEventsBackwards(session)) {
+    if (event.type === 'turn/start') return false;
+    if (event.type === 'step/start' || event.type === 'user/message') return true;
+  }
+  return false;
+}
 
 // Only an admitted prompt in this session's own open turn can authorize a
 // continuation. A scheduled delivery must also match the scheduler's receipt.
@@ -36,13 +360,41 @@ function origin(session, seq) {
   }
 }
 
-// A restored session may only have acquired the native lifecycle separator.
-// Any later input (including a later claim or withdrawal), turn or other edit
-// supersedes this intent. A generic crash/disposal is never a resume request.
-function stoppedHere(agent, row) {
+// A restored session may only have acquired the native lifecycle separator
+// (or passive notices / Desktop teardown inbox clear on restart). Any later
+// user input, turn, goal edit or manual stop supersedes this intent.
+function stoppedHere(agent, row, { restarted = false, allowQueueEdit = false, restoredSeqs } = {}) {
   const { session } = agent;
-  if (agent.status !== 'idle' || !empty(agent) || session.header.createdAt !== row.createdAt
-      || row.seq <= session.inheritedEventCount || row.seq >= session.seq) return false;
+  if (agent.status !== 'idle' || session.header.createdAt !== row.createdAt) return false;
+  if (row.mode === 'interrupt') {
+    if (Number.isSafeInteger(row.stopSeq)) {
+      if (row.stopSeq < session.inheritedEventCount || row.stopSeq > session.seq) return false;
+      if ((row.wasRunning || row.hadHookAbort) && !hasHookAbort(session, row)) return false;
+      const exitBoundary = restarted && Number.isSafeInteger(row.exitSeq) && row.exitSeq >= row.stopSeq && row.exitSeq <= session.seq
+        ? row.exitSeq : row.stopSeq;
+      for (let i = row.stopSeq; i < exitBoundary; i++) {
+        if (!benignTailEvent(session.eventAt(i), { restarted: false, allowQueueEdit: true })) return false;
+      }
+      for (let i = exitBoundary; i < session.seq; i++) {
+        if (restoredSeqs?.has(i)) continue;
+        if (!benignTailEvent(session.eventAt(i), { restarted, allowQueueEdit })) return false;
+      }
+      return true;
+    }
+    // Recovery after a mid-stop crash before stopSeq was written: require exact
+    // proof that our own hook aborted the latest turn and nothing followed it.
+    if (!hasHookAbort(session, row)) return false;
+    const target = reasonFor(row);
+    for (let i = session.seq - 1; i >= session.inheritedEventCount; i--) {
+      if (restoredSeqs?.has(i)) continue;
+      const event = session.eventAt(i);
+      if (event.type === 'turn/end' && event.data?.reason?.kind === 'aborted'
+          && event.data.reason.reason?.kind === 'hook' && event.data.reason.reason.reason === target) return true;
+      if (!benignTailEvent(event, { restarted, allowQueueEdit })) return false;
+    }
+    return false;
+  }
+  if (!empty(agent) || row.seq <= session.inheritedEventCount || row.seq >= session.seq) return false;
   const step = session.eventAt(row.seq - 1), end = session.eventAt(row.seq);
   const reason = end.data.reason;
   if (step.type !== 'step/end' || step.data.step !== row.step || step.data.turn !== row.turn
@@ -111,6 +463,16 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
       && (!goal || goal.phase === 'complete') && empty(agent)
       && (agent.ctx?.get('llm') ?? get('llm'))?.listProviders().some(row => row.id === route.provider);
   }
+  function eligibleForce(agent) {
+    if (!agent || typeof agent.cancel !== 'function') return false;
+    const { id, session } = agent;
+    const route = agent.model?.current?.();
+    if (session.header.origin === 'subagent' || session.header.id !== id || !Number.isSafeInteger(session.header.createdAt)) return false;
+    if (!workspace(id) || !route?.model || !route.provider) return false;
+    if (hasForeignOrReportInput(agent)) return false;
+    if (route.provider === 'antigravity' && !hasOwnOwnerInput(agent)) return false;
+    return Boolean((agent.ctx?.get('llm') ?? get('llm'))?.listProviders().some(row => row.id === route.provider));
+  }
   function plan(agents) {
     const rows = [];
     for (const agent of agents) {
@@ -123,8 +485,11 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
     return rows;
   }
   function matching(agent, row) {
-    if (!agent || agent.id !== row.id || get('agents').get(row.id) !== agent || !eligible(agent)
+    if (!agent || agent.id !== row.id || get('agents').get(row.id) !== agent
         || workspace(row.id) !== row.workspaceId || agent.session.header.createdAt !== row.createdAt) return false;
+    if (row.mode === 'interrupt') {
+      if (!eligibleForce(agent)) return false;
+    } else if (!eligible(agent)) return false;
     const route = agent.model.current();
     return route.provider === row.provider && route.model === row.model;
   }
@@ -132,6 +497,490 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
     const agent = get('agents').get(row.id);
     return matching(agent, row) && stoppedHere(agent, row);
   });
+
+  function snapshotActiveWork(activity) {
+    const agents = get('agents');
+    const roster = agents.list();
+    const snapJobs = activity.liveJobs?.() ?? [];
+    const snapExternal = activity.externalRuns?.() ?? [];
+    const snapSubagents = roster.filter(agent => agent.session.header.origin === 'subagent' && agent.status !== 'idle');
+    const snapRoots = roster.filter(agent => agent.session.header.origin !== 'subagent' && agent.status !== 'idle');
+    const active = new Map();
+    const mark = (root, flag) => {
+      if (!root || root.session.header.origin === 'subagent') return;
+      const entry = active.get(root) ?? { wasRunning: false, hadSubagents: false, hadJobs: false };
+      entry[flag] = true;
+      active.set(root, entry);
+    };
+    for (const root of snapRoots) mark(root, 'wasRunning');
+    for (const child of snapSubagents) {
+      try { mark(agents.get(rootOf(child, get)), 'hadSubagents'); }
+      catch { /* Unresolvable child still gets cancelled below. */ }
+    }
+    for (const ext of snapExternal) {
+      if (ext?.owner) mark(ext.owner, 'hadSubagents');
+    }
+    for (const job of snapJobs) {
+      if (!job.owner) continue;
+      const owner = agents.get(job.owner);
+      if (!owner) continue;
+      try { mark(agents.get(rootOf(owner, get)), 'hadJobs'); }
+      catch { /* Still killed below. */ }
+    }
+    return { active, snapJobs, snapExternal, snapSubagents, snapRoots };
+  }
+
+  async function flushAll() {
+    const sessions = get('sessions');
+    if (typeof sessions?.flush !== 'function') return true;
+    const writes = get('agents').list().map(agent => Promise.resolve().then(() => sessions.flush(agent.session)));
+    try {
+      const results = await observeUntil(Promise.all(writes), AbortSignal.any([signal, AbortSignal.timeout(5000)]));
+      return results.every(ok => ok === true);
+    } catch (error) {
+      signal.throwIfAborted();
+      warn('safe idle upgrade: session flush failed or timed out', error);
+      return false;
+    }
+  }
+
+  async function parkAll(id, { activity, stopTimeoutMs = 15_000, valid = () => true }) {
+    if (shared.parking && !shared.parking.signal.aborted && shared.parking.id !== id) return { ok: false, rows: [] };
+    const store = await ledger.read();
+    if (store.checkpoint && store.checkpoint.id !== id) throw new Error('Previous restart checkpoint still pending');
+    const token = store.checkpoint?.id === id ? store.checkpoint.token
+      : (shared.parking?.id === id && shared.parking.signal === signal ? shared.parking.token : randomUUID());
+    shared.parking = { id, token, signal };
+    const rowsById = new Map((store.checkpoint?.id === id ? store.checkpoint.rows : []).map(row => [row.id, { ...row }]));
+
+    function releaseEmptyParking() {
+      if (!rowsById.size && !preservedById.size && shared.parking?.token === token) delete shared.parking;
+    }
+
+    const preservedById = new Map((store.checkpoint?.id === id ? (store.checkpoint.preservedInboxes ?? []) : []).map(item => [item.id, { ...item }]));
+    const trackedTurns = new Map();
+    const queueIdSet = agent => new Set([...(agent.inbox?.nextTurn ?? []), ...(agent.inbox?.nextStep ?? [])].map(m => m?.id).filter(Boolean));
+
+    async function persistRows() {
+      const rows = [...rowsById.values()];
+      const preservedInboxes = [...preservedById.values()];
+      await ledger.change(async (live, save) => {
+        if (live.checkpoint && live.checkpoint.id !== id) throw new Error('Previous restart checkpoint still pending');
+        if (rows.length || preservedInboxes.length) {
+          live.checkpoint = {
+            id, token, mode: 'interrupt', rows,
+            ...(preservedInboxes.length && { preservedInboxes }),
+          };
+        } else if (live.checkpoint?.id === id && live.checkpoint.token === token) delete live.checkpoint;
+        await save();
+      }, signal);
+    }
+
+    async function syncCheckpoint(activeMap, snapTurnState) {
+      let dirty = false;
+      let takeover = false;
+      const takeoverRoots = new Set();
+      for (const [agent, flags] of activeMap) {
+        const existing = rowsById.get(agent.id);
+        if (existing) {
+          // Finalized stopSeq is immutable: if a previously stopped root has
+          // started a brand-new user turn meanwhile, treat it as user takeover,
+          // drop the superseded row, and do NOT interrupt the user's new turn.
+          if (Number.isSafeInteger(existing.stopSeq)) {
+            if (!stoppedHere(agent, existing, { allowQueueEdit: true })) {
+              rowsById.delete(agent.id);
+              trackedTurns.delete(agent.id);
+              dirty = true;
+              takeover = true;
+              takeoverRoots.add(agent);
+            }
+            continue;
+          }
+          if (flags.wasRunning && !trackedTurns.has(agent.id)) {
+            const snap = snapTurnState.get(agent.id);
+            if (snap) {
+              // If resuming from a prior unfinalized row and a newer turn started
+              // at or after initialSeq, mark expected turn as superseded (-1).
+              const superseded = existing.wasRunning && Number.isSafeInteger(existing.initialSeq)
+                && Number.isSafeInteger(snap.turnSeq) && snap.turnSeq >= existing.initialSeq;
+              trackedTurns.set(agent.id, superseded ? { turnSeq: -1, preQueuedIds: new Set() } : snap);
+            }
+          }
+          if ((flags.wasRunning && !existing.wasRunning) || (flags.hadSubagents && !existing.hadSubagents) || (flags.hadJobs && !existing.hadJobs)) {
+            existing.wasRunning ||= flags.wasRunning;
+            existing.hadSubagents ||= flags.hadSubagents;
+            existing.hadJobs ||= flags.hadJobs;
+            dirty = true;
+          }
+          continue;
+        }
+        if (!eligibleForce(agent)) continue;
+        const route = agent.model.current();
+        const goal = get('goals')?.get?.(agent);
+        const claimedNextStepIds = collectClaimedNextStepIds(agent.session);
+        if (flags.wasRunning && snapTurnState.has(agent.id)) {
+          trackedTurns.set(agent.id, snapTurnState.get(agent.id));
+        }
+        rowsById.set(agent.id, {
+          id: agent.id,
+          createdAt: agent.session.header.createdAt,
+          workspaceId: workspace(agent.id),
+          provider: route.provider,
+          model: route.model,
+          messageId: randomUUID(),
+          mode: 'interrupt',
+          initialSeq: agent.session.seq,
+          wasRunning: flags.wasRunning,
+          hadSubagents: flags.hadSubagents,
+          hadJobs: flags.hadJobs,
+          ...(claimedNextStepIds.length && { claimedNextStepIds }),
+          ...(goal?.phase === 'active' && goal.activation === 'armed' && {
+            goalCandidate: { id: goal.id, beforeRevision: goal.revision, wasGoalRound: isActiveGoalTurn(agent) },
+          }),
+        });
+        dirty = true;
+      }
+      if (dirty) await persistRows();
+      return { takeover, takeoverRoots };
+    }
+
+    function rootHasLiveWork(rootId) {
+      const agents = get('agents');
+      for (const agent of agents.list()) {
+        if (agent.status === 'idle') continue;
+        if (agent.id === rootId) return true;
+        if (agent.session.header.origin === 'subagent') {
+          try { if (rootOf(agent, get) === rootId) return true; } catch { /* ignore */ }
+        }
+      }
+      for (const ext of activity.externalRuns?.() ?? []) {
+        if (ext?.owner?.id === rootId) return true;
+      }
+      for (const job of activity.liveJobs?.() ?? []) {
+        if (!job.owner) continue;
+        if (job.owner === rootId) return true;
+        const owner = agents.get(job.owner);
+        if (owner) {
+          try { if (rootOf(owner, get) === rootId) return true; } catch { /* ignore */ }
+        }
+      }
+      return false;
+    }
+
+    async function finalizeSettledRows() {
+      if (!rowsById.size) return;
+      const agents = get('agents');
+      let changed = false;
+      for (const [agentId, row] of [...rowsById.entries()]) {
+        if (Number.isSafeInteger(row.stopSeq)) continue; // Preserve earlier finalized stopSeq!
+        const agent = agents.get(agentId);
+        if (!agent) {
+          rowsById.delete(agentId);
+          trackedTurns.delete(agentId);
+          changed = true;
+          continue;
+        }
+        if (agent.status !== 'idle' || rootHasLiveWork(agentId)) continue;
+        if (!eligibleForce(agent)) {
+          rowsById.delete(agentId);
+          trackedTurns.delete(agentId);
+          changed = true;
+          continue;
+        }
+        const hookAborted = hasHookAbort(agent.session, row);
+        if (row.wasRunning && !hookAborted) {
+          // User stopped manually or turn completed naturally before our hook.
+          rowsById.delete(agentId);
+          trackedTurns.delete(agentId);
+          changed = true;
+          continue;
+        }
+        if (!row.wasRunning && !hookAborted) {
+          // Idle root whose child/job was stopped: reject if user started a turn or manually stopped meanwhile.
+          let userIntervened = false;
+          const from = Number.isSafeInteger(row.initialSeq) ? row.initialSeq : agent.session.inheritedEventCount;
+          for (let i = from; i < agent.session.seq; i++) {
+            const ev = agent.session.eventAt(i);
+            if (ev?.type === 'turn/start' || (ev?.type === 'turn/end' && ev.data?.reason?.kind === 'aborted' && ev.data.reason.reason?.kind === 'user')) {
+              userIntervened = true;
+              break;
+            }
+          }
+          if (userIntervened) {
+            rowsById.delete(agentId);
+            trackedTurns.delete(agentId);
+            changed = true;
+            continue;
+          }
+        }
+        // If a preStep next-step steer was returned into next-turn by returnClaims(),
+        // restore it to the HEAD of next-step (preserving FIFO order ahead of any
+        // later next-step messages!) BEFORE recording stopSeq.
+        if (row.claimedNextStepIds?.length && typeof agent.inbox?.remove === 'function') {
+          const wanted = new Set(row.claimedNextStepIds);
+          const restored = [];
+          for (const msg of [...agent.inbox.nextTurn]) {
+            if (wanted.has(msg?.id)) {
+              try {
+                agent.inbox.remove(msg.id);
+                restored.push(msg);
+              } catch { /* Best-effort restore. */ }
+            }
+          }
+          if (restored.length) {
+            const laterSteps = [...(agent.inbox.nextStep ?? [])];
+            for (const later of laterSteps) {
+              try { agent.inbox.remove(later.id); } catch { /* Best-effort reorder. */ }
+            }
+            for (const msg of [...restored, ...laterSteps]) {
+              try { appendQuietly(agent, 'next-step', msg); } catch { /* Best-effort restore. */ }
+            }
+          }
+          delete row.claimedNextStepIds;
+        }
+        if (row.goalCandidate) {
+          const afterGoal = get('goals')?.get?.(agent);
+          const { id: goalId, beforeRevision, wasGoalRound } = row.goalCandidate;
+          const timing = hookAborted ? goalPauseTiming(agent.session, row) : { before: false, after: false };
+          if (timing.before) {
+            // An explicit external pause occurred BEFORE our hook turn/end settled:
+            // treat as user explicit stop/pause — drop row (neither rearm nor wrap).
+            rowsById.delete(agentId);
+            trackedTurns.delete(agentId);
+            changed = true;
+            continue;
+          }
+          const driverDisarmed = afterGoal?.id === goalId && afterGoal.phase === 'active'
+            && afterGoal.activation !== 'armed' && afterGoal.revision === beforeRevision;
+          const driverPaused = wasGoalRound && timing.after && afterGoal?.id === goalId && afterGoal.phase === 'paused'
+            && afterGoal.revision === beforeRevision + 1;
+          if (driverDisarmed || driverPaused) {
+            row.goal = { id: afterGoal.id, revision: afterGoal.revision, armed: true };
+          }
+          delete row.goalCandidate;
+        }
+        row.stopSeq = agent.session.seq;
+        row.hadHookAbort = hookAborted;
+        row.hadCommittedStep = hookAborted ? turnHadCommittedStep(agent.session) : true;
+        delete row.initialSeq;
+        trackedTurns.delete(agentId);
+        changed = true;
+      }
+      if (changed) await persistRows();
+    }
+
+    const deadline = Date.now() + Math.max(200, stopTimeoutMs);
+    let ok = false;
+    try {
+      for (;;) {
+        signal.throwIfAborted();
+        if (!valid()) return { ok: false, rows: [...rowsById.values()], token };
+        // Snapshot exact active work BEFORE persisting checkpoint, and cancel
+        // ONLY the snapshotted items so work starting mid-write is captured
+        // on the next loop iteration rather than silently dropped.
+        const { active: activeMap, snapJobs, snapExternal, snapSubagents, snapRoots } = snapshotActiveWork(activity);
+        const snapTurnState = new Map(snapRoots.map(agent => [
+          agent.id,
+          { turnSeq: currentOpenTurnSeq(agent.session), preQueuedIds: queueIdSet(agent) },
+        ]));
+        const { takeover, takeoverRoots } = await syncCheckpoint(activeMap, snapTurnState);
+        if (takeover) return { ok: false, takeover: true, rows: [...rowsById.values()], token };
+        if (!valid()) return { ok: false, rows: [...rowsById.values()], token };
+        // Check snapRoots for a mid-save turn switch BEFORE cancelling any work:
+        // if an old turn finished while ledger.save() awaited disk I/O and the
+        // user started a brand-new turn, drop the stale row and yield takeover;
+        // if an internal wakeup (subagent bounce/goal/pre-queued) opened a new
+        // turn, refresh row tracking before cancelling on the next tick.
+        let deferredForPrepare = false;
+        let turnSwitched = false;
+        for (const agent of snapRoots) {
+          if (agent.status === 'idle' || takeoverRoots.has(agent)) continue;
+          const tracked = trackedTurns.get(agent.id) ?? snapTurnState.get(agent.id);
+          const expectedTurn = tracked?.turnSeq;
+          const nowTurn = currentOpenTurnSeq(agent.session);
+          if (expectedTurn === undefined || nowTurn === expectedTurn) continue;
+          if (nowTurn === undefined) {
+            turnSwitched = true;
+            continue;
+          }
+          if (inUncommittedStepStart(agent.session)) {
+            deferredForPrepare = true;
+            continue;
+          }
+          const newTurn = newTurnOwnerMessage(agent.session, nowTurn);
+          const isNewUserTakeover = newTurn.isOwner && (!newTurn.id || !tracked?.preQueuedIds?.has(newTurn.id));
+          if (isNewUserTakeover) {
+            rowsById.delete(agent.id);
+            trackedTurns.delete(agent.id);
+            await persistRows();
+            return { ok: false, takeover: true, rows: [...rowsById.values()], token };
+          }
+          trackedTurns.set(agent.id, { turnSeq: nowTurn, preQueuedIds: queueIdSet(agent) });
+          const row = rowsById.get(agent.id);
+          if (row && !Number.isSafeInteger(row.stopSeq)) {
+            row.initialSeq = nowTurn;
+            delete row.claimedNextStepIds;
+            const goal = get('goals')?.get?.(agent);
+            if (goal?.phase === 'active' && goal.activation === 'armed') {
+              row.goalCandidate = { id: goal.id, beforeRevision: goal.revision, wasGoalRound: isActiveGoalTurn(agent) };
+            } else {
+              delete row.goalCandidate;
+            }
+            await persistRows();
+          }
+          turnSwitched = true;
+        }
+        if (deferredForPrepare) {
+          const stepWait = Math.min(15, Math.max(1, deadline - Date.now()));
+          if (Date.now() >= deadline) return { ok: false, rows: [...rowsById.values()], token };
+          await delay(stepWait, undefined, { signal });
+          continue;
+        }
+        if (turnSwitched) continue;
+        const jobs = get('jobs');
+        if (typeof jobs?.kill === 'function') {
+          for (const job of snapJobs) {
+            if (job.status === 'running') {
+              try { jobs.kill(job.id, job.owner, 'plugin-upgrade'); }
+              catch (error) { warn('safe idle upgrade: failed to kill job', error); }
+            }
+          }
+        }
+        const subagents = get('subagents');
+        if (typeof subagents?.interrupt === 'function') {
+          for (const ext of snapExternal) {
+            if (ext?.id) {
+              try { subagents.interrupt(ext.id, { kind: 'user' }); }
+              catch (error) { warn('safe idle upgrade: failed to interrupt external subagent', error); }
+            }
+          }
+        }
+        const waiters = [];
+        for (const agent of snapSubagents) {
+          if (agent.status !== 'idle') {
+            try {
+              if (typeof agent.cancel === 'function') agent.cancel({ kind: 'hook', reason: `harness-upgrade:${id}` }, { keepInbox: true });
+              else subagents?.interrupt?.(agent.id, { kind: 'user' });
+            } catch (error) { warn('safe idle upgrade: failed to cancel subagent', error); }
+            if (typeof agent.whenIdle === 'function') waiters.push(agent.whenIdle());
+          }
+        }
+        for (const agent of snapRoots) {
+          if (agent.status !== 'idle' && !takeoverRoots.has(agent)) {
+            if (inUncommittedStepStart(agent.session)) {
+              // Wait for prepareRequest to append user/message before cancelling
+              // so claimed human input is never lost after step/start cleared claim.
+              deferredForPrepare = true;
+              continue;
+            }
+            const row = rowsById.get(agent.id);
+            if (row && !Number.isSafeInteger(row.stopSeq)) {
+              // Re-sample any next-step steering claimed while ledger.save()
+              // awaited disk I/O, synchronously right before cancel().
+              const freshClaims = collectClaimedNextStepIds(agent.session);
+              if (freshClaims.length) {
+                row.claimedNextStepIds = [...new Set([...(row.claimedNextStepIds ?? []), ...freshClaims])];
+              }
+            }
+            const reason = row && !Number.isSafeInteger(row.stopSeq) ? reasonFor(row) : `harness-upgrade:${id}`;
+            try { agent.cancel?.({ kind: 'hook', reason }, { keepInbox: true }); }
+            catch (error) { warn('safe idle upgrade: failed to cancel root session', error); }
+            if (typeof agent.whenIdle === 'function') waiters.push(agent.whenIdle());
+          }
+        }
+        if (deferredForPrepare) {
+          const stepWait = Math.min(15, Math.max(1, deadline - Date.now()));
+          if (Date.now() >= deadline) return { ok: false, rows: [...rowsById.values()], token };
+          await delay(stepWait, undefined, { signal });
+          continue;
+        }
+        if (waiters.length) {
+          const waitCap = Math.min(250, Math.max(10, deadline - Date.now()));
+          const guard = AbortSignal.any([signal, AbortSignal.timeout(waitCap)]);
+          await Promise.race([Promise.allSettled(waiters), delay(waitCap, undefined, { signal: guard }).catch(() => {})]);
+        }
+        // Finalize each root as soon as it individually settles (so a cancel or
+        // timeout caused by one stubborn peer never drops already-stopped roots!).
+        await finalizeSettledRows();
+        const sample = await activity.sample(signal, { force: true });
+        if (!sample.active.length && sample.ticket !== undefined) {
+          await finalizeSettledRows();
+          const flushed = await flushAll();
+          if (!flushed) return { ok: false, unconfirmed: true, rows: [...rowsById.values()], token };
+          const after = await activity.sample(signal, { force: true });
+          if (!after.active.length && after.ticket !== undefined) {
+            ok = true;
+            return { ok: true, rows: [...rowsById.values()], token, ticket: after.ticket };
+          }
+          continue;
+        }
+        if (Date.now() >= deadline) return { ok: false, rows: [...rowsById.values()], token };
+        await delay(Math.min(pollMs, Math.max(1, deadline - Date.now())), undefined, { signal });
+      }
+    } finally {
+      if (!signal.aborted && !ok) {
+        try { await finalizeSettledRows(); } catch { /* Best-effort on cancel/timeout. */ }
+      }
+      if (signal.aborted && shared.parking?.token === token) delete shared.parking;
+      else if (!ok || (!rowsById.size && !preservedById.size)) releaseEmptyParking();
+    }
+  }
+
+  async function snapshotPreQuitInboxes(id) {
+    const initialAgents = get('agents').list();
+    const hasPendingSchedule = initialAgents.some(a =>
+      a.session.header.origin !== 'subagent'
+      && [...(a.inbox?.nextTurn ?? []), ...(a.inbox?.nextStep ?? [])].some(isScheduledDeliveryMessage));
+    const scheduleSnapshot = hasPendingSchedule ? await scheduleDeliverySnapshot(get) : null;
+    const agents = get('agents').list();
+    const preserved = [];
+    const rowExitSeqs = new Map();
+    for (const agent of agents) {
+      if (agent.session.header.origin === 'subagent') continue;
+      rowExitSeqs.set(agent.id, agent.session.seq);
+      const wsId = workspace(agent.id);
+      if (!wsId || !Number.isSafeInteger(agent.session.header.createdAt)) continue;
+      // Filter message-by-message inside snapshotOwnerInboxPointers so an owner
+      // prompt or receipt-verified scheduled delivery sharing a queue with a
+      // foreign message is still preserved safely.
+      const items = snapshotOwnerInboxPointers(agent, scheduleSnapshot);
+      if (!items.length) continue;
+      preserved.push({
+        id: agent.id,
+        createdAt: agent.session.header.createdAt,
+        workspaceId: wsId,
+        exitSeq: agent.session.seq,
+        items,
+      });
+    }
+    await ledger.change(async (store, save) => {
+      const live = store.checkpoint;
+      if (live && live.id !== id) return;
+      if (!live && !preserved.length) return;
+      const token = live?.token ?? shared.parking?.token ?? randomUUID();
+      const rows = (live?.rows ?? []).map(row => {
+        const agent = get('agents').get(row.id);
+        const snapSeq = rowExitSeqs.get(row.id);
+        if (row.mode === 'interrupt' && agent && Number.isSafeInteger(snapSeq)
+            && agent.session.seq === snapSeq && stoppedHere(agent, row, { allowQueueEdit: true })) {
+          return { ...row, exitSeq: snapSeq };
+        }
+        return row;
+      });
+      if (!rows.length && !preserved.length) {
+        if (live?.id === id) delete store.checkpoint;
+      } else {
+        store.checkpoint = {
+          id,
+          token,
+          mode: live?.mode ?? 'interrupt',
+          rows,
+          ...(preserved.length && { preservedInboxes: preserved }),
+        };
+      }
+      await save();
+    }, signal);
+  }
 
   async function park(id, rows, current) {
     // Commit the exact cause BEFORE stopping anyone. Neither a lost intent nor
@@ -160,20 +1009,22 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
     }
   }
 
-  async function resolve(row) {
+  async function resolve(row, options) {
     const guard = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
     for (;;) {
       guard.throwIfAborted();
       const controller = get('sessionController');
-      if (controller && get('workspaceRegistry') && get('sessions') && get('llm') && (!row.scheduled || get('schedule'))) {
+      const liveAgent = get('agents').get(row.id);
+      const readyServices = (liveAgent || controller) && get('workspaceRegistry') && get('sessions') && get('llm') && (!row.scheduled || get('schedule'));
+      if (readyServices) {
         if (workspace(row.id) !== row.workspaceId) return;
-        let agent = get('agents').get(row.id);
+        let agent = liveAgent;
         if (!agent) {
           const resolved = await observeUntil(controller.resolveAgent(row.id), guard);
           if (resolved.error) throw resolved.error;
           agent = resolved.agent;
         }
-        if (!stoppedHere(agent, row)) return;
+        if (!stoppedHere(agent, row, options)) return;
         if ((agent.ctx?.get('llm') ?? get('llm')).listProviders().some(entry => entry.id === row.provider)) {
           await observeUntil(agent.whenIdle(), guard);
           if (row.scheduled) {
@@ -187,11 +1038,149 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
     }
   }
 
-  async function recover(checkpoint) {
+  function buildContinuationText(row, { outcome, restarted }) {
+    if (row.mode !== 'interrupt') {
+      return `插件升级时，原任务已暂停在第 ${row.turn} 轮第 ${row.step} 步之后。请根据原会话中已保存的工具结果，从下一步继续未完成的工作。不要重放已完成的操作或重复执行定时提醒；结果不明的操作先核实。原有授权范围不变。`;
+    }
+    const parts = [];
+    if (row.wasRunning) parts.push('本会话');
+    if (row.hadSubagents) parts.push('运行中的子代理');
+    if (row.hadJobs) parts.push('后台作业');
+    const scope = parts.length ? parts.join('及') : '此前任务';
+    const header = restarted
+      ? '插件升级并重启已完成'
+      : outcome === 'completed'
+        ? '插件升级已完成'
+        : `插件升级流程已结束（${outcome ?? '已恢复'}）`;
+    return `${header}，升级期间已暂停${scope}。请核对当前现场与已有结果，继续推进未完成的工作。`;
+  }
+
+  function readRestorableOwnerMessages(agent, items, scheduleSnapshot = null) {
+    if (!Array.isArray(items) || !items.length) return [];
+    const existingIds = new Set([...(agent.inbox?.nextTurn ?? []), ...(agent.inbox?.nextStep ?? [])].map(m => m?.id));
+    const admittedIds = new Set();
+    for (const ev of ownEventsBackwards(agent.session)) {
+      if (ev?.type === 'user/message' && ev.data?.id) admittedIds.add(ev.data.id);
+    }
+    const restored = [];
+    for (const ptr of items) {
+      if (!ptr || !Number.isSafeInteger(ptr.seq) || typeof ptr.id !== 'string') continue;
+      if (existingIds.has(ptr.id) || admittedIds.has(ptr.id)) continue;
+      if (ptr.seq < agent.session.inheritedEventCount || ptr.seq >= agent.session.seq) continue;
+      const ev = agent.session.eventAt(ptr.seq);
+      if (ev?.type !== 'agent/inbox/spliced' || !Array.isArray(ev.data?.inserted)) continue;
+      const msg = ev.data.inserted.find(item => item?.id === ptr.id);
+      if (!msg || isForeignSource(msg.source)) continue;
+      if (isScheduledDeliveryMessage(msg)) {
+        if (!isVerifiedScheduleDelivery(msg, agent.id, scheduleSnapshot)) continue;
+      } else if (!isDirectOwnerInput(msg.source) && !isLocalCollaboration(msg.source)) {
+        continue;
+      }
+      restored.push({ msg, target: ptr.target === 'next-step' ? 'next-step' : 'next-turn' });
+      existingIds.add(ptr.id);
+    }
+    return restored;
+  }
+
+  function appendQuietly(agent, target, message) {
+    const frozen = freezeMessage(message);
+    if (typeof agent.inbox?.append === 'function') {
+      agent.inbox.append(target, frozen);
+      return true;
+    }
+    if (target === 'next-step' && typeof agent.inject === 'function') {
+      agent.inject(frozen);
+      return true;
+    }
+    if (target === 'next-turn' && typeof agent.queueTurn === 'function') {
+      agent.queueTurn(frozen);
+      return true;
+    }
+    return false;
+  }
+
+  async function resolvePreserved(entry) {
+    const guard = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
+    const needsSchedule = entry.items?.some(item => item?.scheduleVerified);
+    for (;;) {
+      guard.throwIfAborted();
+      const controller = get('sessionController');
+      const liveAgent = get('agents').get(entry.id);
+      if ((liveAgent || controller) && get('workspaceRegistry') && get('sessions') && (!needsSchedule || get('schedule'))) {
+        if (workspace(entry.id) !== entry.workspaceId) return;
+        let agent = liveAgent;
+        if (!agent) {
+          const resolved = await observeUntil(controller.resolveAgent(entry.id), guard);
+          if (resolved.error) throw resolved.error;
+          agent = resolved.agent;
+        }
+        if (agent.status !== 'idle' || agent.session.header.createdAt !== entry.createdAt) return;
+        if (!Number.isSafeInteger(entry.exitSeq) || entry.exitSeq < agent.session.inheritedEventCount || entry.exitSeq > agent.session.seq) return;
+        for (let i = entry.exitSeq; i < agent.session.seq; i++) {
+          if (!benignTailEvent(agent.session.eventAt(i), { restarted: true })) return;
+        }
+        await observeUntil(agent.whenIdle(), guard);
+        return agent;
+      }
+      await delay(pollMs, undefined, { signal: guard });
+    }
+  }
+
+  async function recoverPreservedInboxes(checkpoint, restarted) {
+    const restoredSeqsByAgent = new Map();
+    const preserved = checkpoint.preservedInboxes ?? [];
+    if (!preserved.length) return restoredSeqsByAgent;
+    for (const entry of preserved) {
+      let agent;
+      if (restarted) {
+        try { agent = await resolvePreserved(entry); }
+        catch (error) {
+          signal.throwIfAborted();
+          warn('Desktop restart: could not resolve session for inbox preservation', error);
+        }
+      }
+      const claimed = await ledger.change(async (store, save) => {
+        const live = store.checkpoint;
+        if (live?.token !== checkpoint.token || !Array.isArray(live.preservedInboxes)
+            || !live.preservedInboxes.some(item => item.id === entry.id)) return false;
+        live.preservedInboxes = live.preservedInboxes.filter(item => item.id !== entry.id);
+        if (!live.preservedInboxes.length) delete live.preservedInboxes;
+        if (!live.rows?.length && !live.preservedInboxes?.length) delete store.checkpoint;
+        await save();
+        return true;
+      }, signal);
+      if (!claimed || !restarted || !agent) continue;
+      try {
+        const needsScheduleLookup = entry.items?.some(item => item?.kind === 'schedule');
+        const scheduleSnapshot = needsScheduleLookup ? await scheduleDeliverySnapshot(get) : null;
+        const items = readRestorableOwnerMessages(agent, entry.items, scheduleSnapshot);
+        if (!items.length) continue;
+        // Restore into the exact original target ('next-step' or 'next-turn') in
+        // exact FIFO order WITHOUT waking the agent (so idle manually-stopped
+        // roots stay idle, and resumed roots see next-step steering first!).
+        const seqs = restoredSeqsByAgent.get(agent.id) ?? new Set();
+        restoredSeqsByAgent.set(agent.id, seqs);
+        for (const { msg, target } of items) {
+          const before = agent.session.seq;
+          appendQuietly(agent, target, msg);
+          for (let s = before; s < agent.session.seq; s++) seqs.add(s);
+        }
+        await observeUntil(get('sessions').flush(agent.session), AbortSignal.any([signal, AbortSignal.timeout(5000)]));
+      } catch (error) {
+        signal.throwIfAborted();
+        warn('Desktop restart: could not restore preserved inbox', error);
+      }
+    }
+    return restoredSeqsByAgent;
+  }
+
+  async function recover(checkpoint, { outcome, restarted = false } = {}) {
     if (!checkpoint) return;
-    for (const row of checkpoint.rows) {
+    const restoredSeqsByAgent = await recoverPreservedInboxes(checkpoint, restarted);
+    for (const row of checkpoint.rows ?? []) {
+      const restoredSeqs = restoredSeqsByAgent.get(row.id);
       let agent, unavailable = false;
-      try { agent = await resolve(row); }
+      try { agent = await resolve(row, { restarted, restoredSeqs }); }
       catch (error) {
         signal.throwIfAborted();
         unavailable = true;
@@ -203,7 +1192,7 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
         const live = store.checkpoint;
         if (live?.token !== checkpoint.token || !live.rows.some(item => item.messageId === row.messageId)) return false;
         live.rows = live.rows.filter(item => item.messageId !== row.messageId);
-        if (!live.rows.length) delete store.checkpoint;
+        if (!live.rows.length && !live.preservedInboxes?.length) delete store.checkpoint;
         const batch = store.batches[checkpoint.id];
         if (batch && (agent || unavailable)) {
           const result = batch.continuation ??= { persisted: 0, needsReview: 0 };
@@ -225,12 +1214,103 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
       try {
         const tasks = row.scheduled ? await observeUntil(schedules(get), AbortSignal.any([signal, AbortSignal.timeout(5000)])) : undefined;
         signal.throwIfAborted();
-        if (!matching(agent, row) || !stoppedHere(agent, row) || (row.scheduled && (!tasks || !deliveryMatches(tasks, row, false)))) {
+        if (!matching(agent, row) || !stoppedHere(agent, row, { restarted, restoredSeqs })
+            || (row.scheduled && (!tasks || !deliveryMatches(tasks, row, false)))) {
           await settled(false);
           continue;
         }
-        agent.followup(freezeMessage({ id: row.messageId, role: 'user', source: { kind: SOURCE }, content: [{ type: 'text',
-          text: `插件升级时，原任务已暂停在第 ${row.turn} 轮第 ${row.step} 步之后。请根据原会话中已保存的工具结果，从下一步继续未完成的工作。不要重放已完成的操作或重复执行定时提醒；结果不明的操作先核实。原有授权范围不变。` }] }));
+        if (typeof agent.inbox?.remove === 'function') {
+          // Drop stale claimed goal rounds so goal-round-driver does not reject
+          // the resumed step; goals.resume() schedules a fresh round below.
+          for (const pending of [...agent.inbox.nextTurn, ...agent.inbox.nextStep]) {
+            if (pending?.source?.kind === 'goal') {
+              try { agent.inbox.remove(pending.id); } catch { /* Best-effort cleanup. */ }
+            }
+          }
+          // Move any passive displayNotice returned into nextTurn by returnClaims()
+          // back into nextStep so Antigravity does not open an empty notice-only turn.
+          for (const pending of [...agent.inbox.nextTurn]) {
+            if (isPassiveInboxMessage(pending)) {
+              try {
+                agent.inbox.remove(pending.id);
+                if (typeof agent.inject === 'function') agent.inject(freezeMessage(pending));
+              } catch { /* Best-effort cleanup. */ }
+            }
+          }
+        }
+        let pendingTurns = [...(agent.inbox?.nextTurn ?? [])];
+        const pendingSteps = [...(agent.inbox?.nextStep ?? [])];
+        if (pendingTurns.some(isScheduledDeliveryMessage)) {
+          const scheduleSnapshot = await scheduleDeliverySnapshot(get);
+          if (scheduleSnapshot !== null) {
+            for (const m of pendingTurns) {
+              if (isScheduledDeliveryMessage(m) && !isVerifiedScheduleDelivery(m, agent.id, scheduleSnapshot)) {
+                try { agent.inbox?.remove?.(m.id); } catch { /* Best-effort cleanup. */ }
+              }
+            }
+            pendingTurns = [...(agent.inbox?.nextTurn ?? [])];
+          }
+        }
+        const hasPendingOwnerTurn = pendingTurns.some(m => isDirectOwnerInput(m?.source) || isLocalCollaboration(m?.source));
+        const hasPendingOwnerStep = pendingSteps.some(m => isDirectOwnerInput(m?.source) || isLocalCollaboration(m?.source));
+        const hasPendingWakeTurn = hasPendingOwnerTurn || pendingTurns.some(isScheduledDeliveryMessage);
+        const unstartedNoPrompt = row.mode === 'interrupt' && row.hadCommittedStep === false
+          && !hasPendingWakeTurn && !hasPendingOwnerStep && !row.hadSubagents && !row.hadJobs;
+        let sent = false;
+        if (unstartedNoPrompt) {
+          if (!row.goal?.armed) {
+            // Turn aborted before step/start and its sole unstarted prompt was
+            // explicitly withdrawn by the user: do not send a contextless wrapper.
+            await settled(false);
+            continue;
+          }
+          // Auto-goal round aborted in pre-step: skip redundant wrapper turn and
+          // rearm the paused/disarmed goal directly below so goal-round-driver
+          // launches a clean fresh round.
+        } else {
+          const preStepOnly = row.mode === 'interrupt' && row.hadCommittedStep === false && hasPendingWakeTurn
+            && typeof agent.inbox?.remove === 'function';
+          if (preStepOnly) {
+            // Turn aborted before step/start (same-process or after restart): wake
+            // directly with the original unstarted turn queue in exact FIFO order
+            // so no redundant wrapper turn runs.
+            for (const m of pendingTurns) agent.inbox.remove(m.id);
+            agent.followup(freezeMessage(pendingTurns[0]));
+            for (const m of pendingTurns.slice(1)) {
+              if (!appendQuietly(agent, 'next-turn', m)) agent.followup(freezeMessage(m));
+            }
+          } else {
+            // Mid-task interruption: preserve any restored next-step steering so
+            // followup(wrapper) claims [nextStep..., wrapper] in Step 1, while
+            // keeping queued next-turn followups behind the continuation turn!
+            const deferredTurns = row.mode === 'interrupt' && typeof agent.inbox?.remove === 'function' ? pendingTurns : [];
+            for (const m of deferredTurns) agent.inbox.remove(m.id);
+            const text = buildContinuationText(row, { outcome, restarted });
+            agent.followup(freezeMessage({ id: row.messageId, role: 'user', source: { kind: SOURCE }, content: [{ type: 'text', text }] }));
+            for (const m of deferredTurns) {
+              if (!appendQuietly(agent, 'next-turn', m)) agent.followup(freezeMessage(m));
+            }
+          }
+          sent = true;
+        }
+        let rearmed = false;
+        if (row.goal?.armed && typeof get('goals')?.get === 'function' && typeof get('goals')?.resume === 'function') {
+          try {
+            const liveGoal = get('goals').get(agent);
+            if (liveGoal && liveGoal.id === row.goal.id && liveGoal.revision === row.goal.revision
+                && (liveGoal.phase === 'paused' || (liveGoal.phase === 'active' && liveGoal.activation !== 'armed'))
+                && liveGoal.roundsStarted < liveGoal.maxGoalRounds) {
+              get('goals').resume(agent, { id: liveGoal.id, revision: liveGoal.revision });
+              rearmed = true;
+            }
+          } catch (error) {
+            warn('Desktop restart: could not rearm active goal', error);
+          }
+        }
+        if (!sent && !rearmed) {
+          await settled(false);
+          continue;
+        }
         const flushed = await observeUntil(get('sessions').flush(agent.session), AbortSignal.any([signal, AbortSignal.timeout(5000)]));
         if (flushed === true) await settled(true);
         else warn('Desktop restart: continuation persistence not confirmed');
@@ -240,15 +1320,21 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
       }
     }
   }
-  async function release(id) {
+  async function release(id, options) {
     const owner = shared.parking;
-    if (!owner || owner.id !== id || owner.signal !== signal) return;
-    const { token } = owner;
-    delete shared.parking;
-    if (!signal.aborted) {
+    if (owner && owner.id === id && owner.signal === signal) {
+      const { token } = owner;
+      delete shared.parking;
+      if (!signal.aborted) {
+        const { checkpoint } = await ledger.read();
+        if (checkpoint?.token === token) await recover(checkpoint, options);
+      }
+      return;
+    }
+    if (!signal.aborted && (!owner || owner.signal.aborted)) {
       const { checkpoint } = await ledger.read();
-      if (checkpoint?.token === token) await recover(checkpoint);
+      if (checkpoint?.id === id) await recover(checkpoint, options);
     }
   }
-  return { eligible, plan, park, stopped, recover, release };
+  return { eligible, eligibleForce, plan, park, parkAll, snapshotPreQuitInboxes, flushAll, stopped, recover, release };
 }

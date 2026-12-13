@@ -1,0 +1,1956 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import test from 'node:test';
+import { create as tar } from 'tar';
+import { createSafeIdleUpgrade } from '../safe-idle-upgrade-host.js';
+import { restartContinuation } from '../restart-continuation.js';
+import { upgradeActivity } from '../safe-idle-upgrade-runtime.js';
+import { waitForDesktop } from '../desktop-restart.js';
+
+const self = '@local/dsh-harness-enhanced';
+const ownerMsg = (text = 'do work', id = randomUUID()) => ({
+  id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user', rpcId: 'owner-rpc' },
+});
+const scheduleChangeNotice = () => ({
+  id: randomUUID(), role: 'user',
+  content: [{ type: 'text', text: '[SCHEDULE CHANGE]\nA scheduled task involving this session was changed outside this session. This notice is not a delivery of the task and needs no action.\nchange: deleted' }],
+  source: { kind: 'schedule' },
+});
+const cwdNotice = () => ({
+  id: randomUUID(), role: 'user',
+  content: [{ type: 'text', text: 'Working directory changed' }],
+  source: { kind: 'working-directory' },
+});
+
+async function until(read, wanted, timeoutMs = 5_000) {
+  const deadline = Date.now() + timeoutMs;
+  let actual;
+  do {
+    actual = await read();
+    if (wanted(actual)) return actual;
+    await delay(10);
+  } while (Date.now() < deadline);
+  assert.fail(`Expected transition did not occur: ${JSON.stringify(actual)}`);
+}
+
+function makeAgent(id, { provider = 'codex', model = 'gpt-6.3-astra', header = {}, status = 'idle', userSource, onCancel } = {}) {
+  const initialMsg = { id: randomUUID(), role: 'user', content: [{ type: 'text', text: 'task' }], source: userSource ?? { kind: 'user', rpcId: 'owner-rpc' } };
+  const log = [{ type: 'turn/start', data: { turn: 1 } }, { type: 'user/message', surfaceOp: 'append', data: initialMsg }];
+  let busy;
+  let turnCounter = 1;
+  const selfAgent = {
+    id, status,
+    options: { provider },
+    model: { current: () => ({ provider, model }) },
+    inbox: {
+      nextTurn: [],
+      nextStep: [],
+      append(target, message) {
+        const q = target === 'next-step' ? this.nextStep : this.nextTurn;
+        q.push(message);
+        log.push({ type: 'agent/inbox/spliced', data: { target, start: q.length - 1, inserted: [message] } });
+      },
+      remove(messageId) {
+        for (const q of [this.nextTurn, this.nextStep]) {
+          const idx = q.findIndex(m => m.id === messageId);
+          if (idx >= 0) {
+            q.splice(idx, 1);
+            log.push({ type: 'agent/inbox/spliced', data: { target: q === this.nextTurn ? 'next-turn' : 'next-step', start: idx, removedCount: 1, inserted: [], outcome: 'canceled' } });
+            return true;
+          }
+        }
+        return false;
+      },
+    },
+    session: {
+      id,
+      header: { id, createdAt: 10_000, cwd: 'C:\\Work', ...header },
+      inheritedEventCount: 0,
+      get seq() { return log.length; },
+      eventAt: seq => log[seq],
+    },
+    log,
+    received: [],
+    cancels: [],
+    whenIdle() { return busy ?? Promise.resolve(); },
+    runMaintenance(task) {
+      if (selfAgent.status !== 'idle' || busy) throw new Error('already busy');
+      const completed = Promise.withResolvers();
+      busy = completed.promise;
+      return Promise.resolve(task(new AbortController().signal)).finally(() => {
+        busy = undefined;
+        completed.resolve();
+      });
+    },
+    cancel(cause, opts = {}) {
+      selfAgent.cancels.push({ cause, opts });
+      if (!opts.keepInbox) {
+        if (selfAgent.inbox.nextStep.length) {
+          const n = selfAgent.inbox.nextStep.length;
+          selfAgent.inbox.nextStep.length = 0;
+          log.push({ type: 'agent/inbox/spliced', data: { target: 'next-step', start: 0, removedCount: n, inserted: [], outcome: 'canceled' } });
+        }
+        if (selfAgent.inbox.nextTurn.length) {
+          const n = selfAgent.inbox.nextTurn.length;
+          selfAgent.inbox.nextTurn.length = 0;
+          log.push({ type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: n, inserted: [], outcome: 'canceled' } });
+        }
+      }
+      if (selfAgent.status !== 'idle') {
+        selfAgent.status = 'idle';
+        log.push({ type: 'turn/end', data: { turn: turnCounter, reason: { kind: 'aborted', reason: cause } } });
+        onCancel?.(selfAgent, cause, opts);
+      }
+    },
+    inject(message) {
+      selfAgent.inbox.nextStep.push(message);
+      log.push({ type: 'agent/inbox/spliced', data: { target: 'next-step', start: selfAgent.inbox.nextStep.length - 1, inserted: [message] } });
+    },
+    queueTurn(message) {
+      selfAgent.inbox.nextTurn.push(message);
+      log.push({ type: 'agent/inbox/spliced', data: { target: 'next-turn', start: selfAgent.inbox.nextTurn.length - 1, inserted: [message] } });
+    },
+    followup(message) {
+      assert.equal(busy, undefined, 'followup arrived during maintenance');
+      selfAgent.received.push(message);
+      selfAgent.inbox.nextTurn.push(message);
+      log.push({ type: 'agent/inbox/spliced', data: { target: 'next-turn', start: selfAgent.inbox.nextTurn.length - 1, inserted: [message] } });
+      turnCounter++;
+      log.push({ type: 'turn/start', data: { turn: turnCounter } });
+      selfAgent.status = 'running';
+    },
+  };
+  return selfAgent;
+}
+
+async function setup(t, { install, previous = [], root = makeAgent('root'), desktop, flush = () => true, stopGraceMs = 0, quiet = 20, reportWaitMs = 40, hooks = {} } = {}) {
+  const dir = await mkdtemp(join(await realpath(tmpdir()), 'dsh-interrupt-'));
+  const dataDir = join(dir, 'data');
+  const profileManifest = join(dir, 'package.json');
+  const dependencies = {};
+  await writeFile(profileManifest, '{}');
+  const live = [root], bundles = [...previous], calls = [], mounts = [], listeners = new Set();
+  const jobs = [], killedJobs = [], interruptedSubs = [], pending = [], archived = [], flushed = [], notices = [], locks = new Set();
+  const providers = ['codex', 'antigravity', 'deepseek', 'ordinary'];
+  const goalsMap = new Map();
+  const goalResumes = [];
+  const allKnownSessions = new Map([[root.id, root]]);
+  const register = agent => {
+    allKnownSessions.set(agent.id, agent);
+    if (!live.includes(agent)) live.push(agent);
+    return agent;
+  };
+  const pluginManager = {
+    async listBundles() { return bundles; },
+    async listPlugins() {
+      return bundles.flatMap(b => (b.rows ?? []).map(r => ({ ...r, enabled: true, fiberPhase: 'active' })));
+    },
+    async installBundle(spec, options) {
+      calls.push({ spec, options });
+      const result = await (install?.(spec, options, bundles) ?? { changed: true, application: 'applied', stage: 'enable', target: options.expected.name });
+      if (result.application === 'applied' || result.application === 'restart-required') {
+        dependencies[options.expected.name] = `file:${spec}`;
+        await writeFile(profileManifest, JSON.stringify({ dependencies }));
+      }
+      return result;
+    },
+  };
+  const services = {
+    agents: { list: () => [...live], get: id => live.find(a => a.id === id) },
+    pluginManager,
+    jobs: {
+      list: id => jobs.filter(job => job.owner === undefined || job.owner === id),
+      kill(jobId, owner, reason) {
+        killedJobs.push({ jobId, owner, reason });
+        const idx = jobs.findIndex(j => j.id === jobId);
+        if (idx >= 0) {
+          const [job] = jobs.splice(idx, 1);
+          job.onKill?.(job);
+          return 'requested';
+        }
+        return 'already-finished';
+      },
+    },
+    typertGateway: { getPendingRemoteEvents: () => pending },
+    terminalController: { list: () => [] },
+    subagents: {
+      rootOf(child) {
+        let cur = child;
+        while (cur?.session?.header?.origin === 'subagent' && cur.session.header.parentSession) {
+          cur = allKnownSessions.get(cur.session.header.parentSession);
+        }
+        return cur;
+      },
+      waitForTreeWork: async () => false,
+      interrupt(targetId, authority) {
+        interruptedSubs.push({ targetId, authority });
+        const child = live.find(a => a.id === targetId);
+        if (child) child.cancel({ kind: authority.kind === 'user' ? 'user' : 'parent' }, { keepInbox: true });
+        void emit('subagent/end', { runId: `run:${targetId}`, id: targetId });
+      },
+    },
+    sessionController: {
+      async resolveAgent(id) {
+        const agent = allKnownSessions.get(id);
+        if (!agent) return { error: new Error(`session ${id} not found`) };
+        if (!live.includes(agent)) live.push(agent);
+        return { agent };
+      },
+    },
+    sessionProjections: { snapshot: () => ({ values: {} }) },
+    workspaceRegistry: {
+      archivedSessionIds: archived,
+      list: () => [{ id: 'ws-main', sessionIds: [...allKnownSessions.values()].filter(a => a.session.header.origin !== 'subagent').map(a => a.id) }],
+    },
+    sessions: { async flush(session) { flushed.push(session.id); return flush(session); } },
+    llm: { listProviders: () => providers.map(id => ({ id })) },
+    sandboxPolicy: { resolve: () => ({ mode: 'danger-full-access' }) },
+    goals: {
+      get: agent => goalsMap.get(agent.id),
+      pause(agent) {
+        const g = goalsMap.get(agent.id);
+        if (!g) return;
+        const next = { ...g, phase: 'paused', activation: 'disarmed', revision: g.revision + 1 };
+        goalsMap.set(agent.id, next);
+        agent.log.push({ type: 'goal/change', data: { operation: 'pause' } });
+        return next;
+      },
+      resume(agent, ref) {
+        const g = goalsMap.get(agent.id);
+        assert.ok(g && g.id === ref.id && g.revision === ref.revision, 'stale goal ref');
+        const next = { ...g, phase: 'active', activation: 'armed', revision: g.revision + 1 };
+        goalsMap.set(agent.id, next);
+        goalResumes.push({ sessionId: agent.id, goalId: g.id, revision: next.revision });
+        return next;
+      },
+    },
+  };
+  const emit = (name, ...args) => Promise.all([...listeners].filter(l => l.name === name).map(({ fn }) => fn(...args)));
+  const on = (name, fn) => {
+    const listener = { name, fn };
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  };
+  const mount = (version = '0.1.26', runId = 'proc-1') => {
+    const owned = [];
+    const engine = createSafeIdleUpgrade({
+      get: name => services[name], dataDir, profileDir: dir, self: { name: self, version }, runId,
+      on(name, fn) { const off = on(name, fn); owned.push(off); return off; },
+      desktop: desktop && { async notify(id, text) { notices.push({ id, text }); return true; }, ...desktop },
+      idleQuietMs: quiet, stopGraceMs, stopTimeoutMs: 5_000, pollMs: 5, reportWaitMs,
+      approveEscalation: async ({ effectiveMode }) => effectiveMode,
+      freezeMessage: message => Object.freeze(structuredClone(message)),
+      async writeFileAtomic(file, data) {
+        await hooks.beforeLedgerWrite?.(JSON.parse(data));
+        const temporary = `${file}.tmp`;
+        await writeFile(temporary, data);
+        for (let i = 0; ; i++) {
+          try { await rename(temporary, file); break; }
+          catch (error) {
+            if (!['EACCES', 'EPERM', 'EBUSY'].includes(error.code) || i === 7) throw error;
+            await delay(20);
+          }
+        }
+      },
+      async withFileLock(key, action, { waitMs = 2_000, signal } = {}) {
+        const end = Date.now() + waitMs;
+        while (locks.has(key)) {
+          if (Date.now() >= end) throw new Error(`atomic-write: timed out waiting for the writer lock at ${key}.lock`);
+          await delay(2, undefined, { signal });
+        }
+        signal?.throwIfAborted();
+        locks.add(key);
+        try { return await action(); } finally { locks.delete(key); }
+      },
+    });
+    const stop = () => { owned.forEach(off => off()); engine.dispose(); };
+    mounts.push({ ...engine, stop });
+    return mounts.at(-1);
+  };
+  const current = mount();
+  t.after(async () => {
+    for (const engine of mounts) engine.stop();
+    await Promise.all(mounts.map(engine => engine.settled()));
+    await rm(dir, { recursive: true, force: true });
+  });
+  let packIndex = 0;
+  const pack = async (name, version = '1.0.0') => {
+    const base = join(dir, `pack-${++packIndex}`);
+    await mkdir(join(base, 'package'), { recursive: true });
+    await writeFile(join(base, 'package', 'package.json'), JSON.stringify({ name, version, dsh: { bundle: { patch: './cordis.patch.yml' } } }));
+    await writeFile(join(base, 'package', 'cordis.patch.yml'), '[]\n');
+    const file = join(dir, `${packIndex}.tgz`);
+    await tar({ gzip: true, cwd: base, file }, ['package']);
+    return file;
+  };
+  const exec = (caller = root) => {
+    caller.ctx ??= { get: key => services[key] };
+    return { agent: caller, callId: 'call', signal: new AbortController().signal };
+  };
+  // Intentionally omits `interrupt` so production defaults (interrupt: true) are tested!
+  const queue = (paths, overrides, engine = current, caller = root) => engine.execute({ action: 'install_bundle', paths, ...overrides }, exec(caller));
+  const status = (id, engine = current, caller = root) => engine.execute({ action: 'status', ...(id !== undefined && { id }), includeActive: true }, exec(caller));
+  const settled = (id, engine = current) => until(() => status(id, engine), b => !!b.report && !['pending', 'sending'].includes(b.report.status) && b.report.reason !== 'flush_pending');
+  return { dir, dataDir, current, mount, root, live, bundles, calls, services, emit, pack, exec, queue, status, settled,
+    register, jobs, killedJobs, interruptedSubs, pending, archived, flushed, notices, goalsMap, goalResumes };
+}
+
+test('default interrupt mode stops Codex, Antigravity, active goal, subagents and jobs, ignores passive notices, installs and auto-resumes stopped roots', async t => {
+  const h = await setup(t);
+  const codexRoot = h.register(makeAgent('codex-root', { provider: 'codex', model: 'gpt-6.3-astra', status: 'running' }));
+  const agyRoot = h.register(makeAgent('agy-root', { provider: 'antigravity', model: 'gemini-4-neon', status: 'running' }));
+  const goalRoot = h.register(makeAgent('goal-root', {
+    provider: 'deepseek', model: 'deepseek-reasoner', status: 'running',
+    onCancel: agent => h.services.goals.pause(agent), // simulates goal-round-driver pausing an active goal round on abort
+  }));
+  goalRoot.log.push(
+    { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    { type: 'turn/start', data: { turn: 2 } },
+    { type: 'user/message', surfaceOp: 'append', data: { id: 'g-r1', role: 'user', source: { kind: 'goal', goalId: 'goal-1', round: 2 }, content: [{ type: 'text', text: 'goal round 2' }] } },
+    { type: 'step/start', data: { turn: 2, step: 1 } },
+  );
+  h.goalsMap.set(goalRoot.id, { id: 'goal-1', phase: 'active', activation: 'armed', revision: 3, roundsStarted: 2, maxGoalRounds: 20 });
+
+  const parentOfChild = h.register(makeAgent('parent-of-child', { provider: 'codex', model: 'gpt-6.3-astra', status: 'idle' }));
+  const localChild = h.register(makeAgent('local-child', { header: { origin: 'subagent', parentSession: parentOfChild.id }, status: 'running' }));
+  h.jobs.push({ id: 'job-1', status: 'running', owner: localChild.id });
+  await h.emit('subagent/start', { local: false, runId: 'run:ext-1', id: 'ext-1', parentSessionId: parentOfChild.id });
+
+  const passiveIdle = h.register(makeAgent('passive-idle', { status: 'idle' }));
+  passiveIdle.inbox.nextStep.push(scheduleChangeNotice(), cwdNotice());
+
+  const archivedRoot = h.register(makeAgent('archived-root', { status: 'running' }));
+  h.archived.push(archivedRoot.id);
+
+  // Call with default parameters (no interrupt arg!)
+  const batch = await h.queue([await h.pack('dsh-subscriptions-enhanced', '0.4.48')]);
+  const final = await h.settled(batch.id);
+  await h.current.settled();
+
+  assert.equal(final.status, 'completed');
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.killedJobs.length, 1);
+  assert.equal(h.killedJobs[0].jobId, 'job-1');
+  assert.ok(h.interruptedSubs.some(s => s.targetId === 'ext-1'));
+  assert.equal(localChild.status, 'idle');
+  assert.equal(localChild.received.length, 0);
+
+  for (const resumed of [codexRoot, agyRoot, goalRoot, parentOfChild]) {
+    assert.equal(resumed.received.length, 1, `${resumed.id} must be auto-resumed once`);
+    assert.equal(resumed.received[0].source.kind, 'plugin:harness-restart');
+  }
+  assert.equal(h.goalsMap.get(goalRoot.id).phase, 'active');
+  assert.equal(h.goalsMap.get(goalRoot.id).activation, 'armed');
+  assert.equal(h.goalResumes.length, 1);
+
+  assert.equal(passiveIdle.cancels.length, 0, 'idle root with passive notices must not be touched');
+  assert.equal(passiveIdle.received.length, 0);
+  assert.equal(archivedRoot.cancels.length, 1, 'running archived root is stopped for install');
+  assert.equal(archivedRoot.received.length, 0, 'archived root must never be resumed');
+});
+
+test('settlement bounce-back: child/job wakeups during stop are caught and re-cancelled with keepInbox, then resumed once', async t => {
+  const h = await setup(t);
+  const parent = h.register(makeAgent('parent', { status: 'running' }));
+  const settledNotice = { id: 'settled-1', role: 'user', source: { kind: 'subagent-settled', senderSessionId: 'child-1' }, content: [{ type: 'text', text: 'child stopped' }] };
+  const child = h.register(makeAgent('child-1', {
+    header: { origin: 'subagent', parentSession: parent.id },
+    status: 'running',
+    onCancel() {
+      // Simulate dsh-subagent immediately waking parent when child settles
+      parent.inbox.nextTurn.push(settledNotice);
+      parent.log.push({ type: 'turn/start', data: { turn: 2 } });
+      parent.status = 'running';
+    },
+  }));
+
+  const batch = await h.queue([await h.pack('one')]);
+  const final = await h.settled(batch.id);
+  await h.current.settled();
+
+  assert.equal(final.status, 'completed');
+  assert.equal(child.status, 'idle');
+  assert.equal(parent.received.length, 1);
+  assert.ok(parent.inbox.nextTurn.some(m => m.id === settledNotice.id), 'keepInbox must preserve child settlement notice');
+  assert.ok(parent.cancels.every(c => c.opts.keepInbox === true));
+});
+
+test('passive [SCHEDULE CHANGE], working-directory, and manually stopped root inboxes never deadlock conservative (interrupt: false) installs or restarts', async t => {
+  let restarted = 0;
+  const h = await setup(t, {
+    desktop: {
+      ready: async () => true,
+      restart: async (check, _signal, invoked) => {
+        if (await check()) { await invoked(); restarted++; return 'requested'; }
+        return 'interrupted';
+      },
+    },
+    install: () => ({ changed: true, application: 'restart-required', stage: 'enable' }),
+  });
+  h.services.schedule = { list: async () => ({ total: 0, items: [] }) };
+
+  // Reproduces the exact "创收事业部" [SCHEDULE CHANGE] deadlock on an idle unarchived root
+  const idleScheduleRoot = h.register(makeAgent('idle-schedule-root', { status: 'idle' }));
+  idleScheduleRoot.inbox.nextStep.push(scheduleChangeNotice(), cwdNotice());
+
+  // Also test a manually stopped root (aborted/user) with leftover inbox
+  const stoppedRoot = h.register(makeAgent('stopped-root', { status: 'running' }));
+  stoppedRoot.cancel({ kind: 'user' }, { keepInbox: true });
+  stoppedRoot.inbox.nextStep.push(ownerMsg('stale steering'));
+
+  const batch = await h.queue([await h.pack('cold')], { interrupt: false });
+  const final = await h.settled(batch.id);
+  assert.equal(final.status, 'restart-required');
+  await until(() => restarted, n => n === 1);
+  await h.current.settled();
+  assert.equal(idleScheduleRoot.received.length, 0);
+  assert.equal(stoppedRoot.received.length, 0);
+});
+
+test('default interrupt mode restart-required holds checkpoint across install, bypasses draft/notice/schedule gates, preserves queued owner prompt across real teardown and resumes once in new process', async t => {
+  let restartCalls = 0;
+  let wokeBeforeRestart = false;
+  const h = await setup(t, {
+    stopGraceMs: 15,
+    desktop: {
+      notify: async () => false, // Desktop window hidden/minimized -> unconfirmed notice must NOT block force restart
+      ready: async () => false, // Unsent draft in another tab -> must NOT block force restart
+      async restart(check, _signal, invoked) {
+        assert.equal(await check(), true);
+        wokeBeforeRestart = [codexRoot, agyRoot, goalRoot, h.root].some(a => a.received.length > 0);
+        await invoked();
+        restartCalls++;
+        return 'requested';
+      },
+    },
+    install: () => ({ changed: true, application: 'restart-required', stage: 'enable' }),
+  });
+  // Due schedule in 5 seconds must NOT block force restart
+  h.services.schedule = { list: async () => ({ total: 1, items: [{ scheduledAt: new Date(Date.now() + 5_000).toISOString(), executionActive: false }] }) };
+
+  h.root.status = 'running'; // Initiator still running past stopGraceMs -> stopped and resumed too
+  h.root.log.push({ type: 'step/start', data: { turn: 1, step: 1 } }, { type: 'user/message', surfaceOp: 'append', data: ownerMsg('init') });
+  const codexRoot = h.register(makeAgent('codex-root', { provider: 'codex', status: 'running' }));
+  codexRoot.log.push({ type: 'step/start', data: { turn: 1, step: 1 } }, { type: 'user/message', surfaceOp: 'append', data: ownerMsg('codex') });
+  const agyRoot = h.register(makeAgent('agy-root', { provider: 'antigravity', model: 'gemini-4-neon', status: 'running' }));
+  agyRoot.log.push({ type: 'step/start', data: { turn: 1, step: 1 } }, { type: 'user/message', surfaceOp: 'append', data: ownerMsg('agy') });
+  const humanQueued = ownerMsg('secret queued human follow-up', 'human-queued-1');
+  agyRoot.queueTurn(humanQueued);
+
+  const goalRoot = h.register(makeAgent('goal-root', {
+    provider: 'deepseek', status: 'running',
+    onCancel: agent => h.services.goals.pause(agent),
+  }));
+  goalRoot.log.push(
+    { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    { type: 'turn/start', data: { turn: 2 } },
+    { type: 'user/message', surfaceOp: 'append', data: { id: 'g-r2', role: 'user', source: { kind: 'goal', goalId: 'goal-2', round: 1 }, content: [{ type: 'text', text: 'goal round 1' }] } },
+    { type: 'step/start', data: { turn: 2, step: 1 } },
+  );
+  h.goalsMap.set(goalRoot.id, { id: 'goal-2', phase: 'active', activation: 'armed', revision: 1, roundsStarted: 1, maxGoalRounds: 10 });
+
+  const batch = await h.queue([await h.pack('cold-pkg', '2.0.0')]);
+  await until(() => restartCalls, n => n === 1);
+  await h.current.settled();
+
+  assert.equal(wokeBeforeRestart, false, 'must NOT wake sessions between installBundle and Desktop restart');
+  assert.equal((await h.status(batch.id)).restart.status, 'requested');
+  assert.equal(codexRoot.received.length, 0);
+
+  // Verify ledger NEVER contains private prompt text (only { seq, id } pointer!)
+  const preRestartLedger = await readFile(join(h.dataDir, 'ledger.json'), 'utf8');
+  assert.doesNotMatch(preRestartLedger, /secret queued human follow-up/);
+
+  // Simulate REAL dsh-agent-loop Desktop teardown: ready agents run cancel({ kind: 'disposed' }, { keepInbox: false })!
+  h.current.stop();
+  h.bundles.push({ name: 'cold-pkg', version: '2.0.0', installed: true, enabled: true, rows: [{ entryId: 'e1', moduleName: 'cold-pkg' }] });
+  for (const a of [h.root, codexRoot, agyRoot, goalRoot]) {
+    a.cancel({ kind: 'disposed' }, { keepInbox: false });
+    a.log.push({ type: 'session/end-seed', data: { inherited: false } });
+  }
+  assert.equal(agyRoot.inbox.nextTurn.length, 0, 'real Desktop teardown wipes ready agents inboxes');
+  h.live.length = 0;
+  const next = h.mount('0.1.26', 'proc-2');
+  await until(() => [h.root, codexRoot, agyRoot, goalRoot].every(a => a.received.length === 1), Boolean);
+  await next.settled();
+
+  // agyRoot received continuation FIRST, and its restored queued human message stays queued right behind it in nextTurn!
+  assert.equal(agyRoot.received.length, 1);
+  assert.equal(agyRoot.received[0].source.kind, 'plugin:harness-restart');
+  assert.equal(agyRoot.inbox.nextTurn.some(m => m.id === humanQueued.id && m.content[0].text === 'secret queued human follow-up'), true);
+  assert.equal(h.goalsMap.get(goalRoot.id).phase, 'active');
+  assert.equal(h.goalsMap.get(goalRoot.id).activation, 'armed');
+
+  const verified = await h.status(batch.id, next);
+  assert.equal(verified.status, 'completed');
+  assert.equal(verified.restart.status, 'verified');
+  assert.deepEqual(verified.continuation, { persisted: 4, needsReview: 0 });
+  const stored = JSON.parse(await readFile(join(h.dataDir, 'ledger.json'), 'utf8'));
+  assert.equal(stored.checkpoint, undefined);
+});
+
+test('failed or cancelled Desktop restart immediately resumes stopped roots in the same process', async t => {
+  for (const outcome of ['cancelled', 'helper_failed']) {
+    const h = await setup(t, {
+      desktop: {
+        notify: async () => false,
+        ready: async () => false,
+        restart: async () => outcome,
+      },
+      install: () => ({ changed: true, application: 'restart-required', stage: 'enable' }),
+    });
+    const peer = h.register(makeAgent('peer', { status: 'running' }));
+    const batch = await h.queue([await h.pack('cold')]);
+    await until(() => peer.received.length === 1, Boolean);
+    await h.current.settled();
+    const st = await h.status(batch.id);
+    assert.equal(st.restart.status, outcome);
+    assert.equal(peer.received.length, 1);
+  }
+});
+
+test('user manual takeover, archival, and foreign-principal turns are respected during interrupt-and-resume', async t => {
+  const h = await setup(t, {
+    desktop: {
+      notify: async () => true,
+      ready: async () => false,
+      async restart(check, _signal, invoked) {
+        assert.equal(await check(), true);
+        await invoked();
+        // Simulate user manually starting a turn and archiving another session before recovery
+        takenOver.log.push({ type: 'turn/start', data: { turn: 9 } });
+        h.archived.push(archivedLater.id);
+        return 'cancelled';
+      },
+    },
+    install: () => ({ changed: true, application: 'restart-required', stage: 'enable' }),
+  });
+
+  const foreign = h.register(makeAgent('foreign', { status: 'running', userSource: { kind: 'user', rpcId: 'r', principal: { kind: 'remote' } } }));
+  const takenOver = h.register(makeAgent('taken-over', { status: 'running' }));
+  const archivedLater = h.register(makeAgent('archived-later', { status: 'running' }));
+  const cleanPeer = h.register(makeAgent('clean-peer', { status: 'running' }));
+
+  const batch = await h.queue([await h.pack('cold')]);
+  await until(() => cleanPeer.received.length === 1, Boolean);
+  await h.current.settled();
+
+  assert.equal(foreign.status, 'idle');
+  assert.equal(foreign.received.length, 0, 'foreign-principal turn must not be auto-resumed');
+  assert.equal(takenOver.received.length, 0, 'session with manual user turn must not be auto-resumed');
+  assert.equal(archivedLater.received.length, 0, 'session archived after stop must not be auto-resumed');
+  assert.equal(cleanPeer.received.length, 1);
+  assert.equal((await h.status(batch.id)).restart.status, 'cancelled');
+});
+
+test('self-upgrade HMR preserves checkpoint across unload: holds for restart-required, resumes on hot-apply', async t => {
+  // Part A: hot-apply self-upgrade
+  {
+    const native = Promise.withResolvers();
+    const h = await setup(t, {
+      previous: [{ name: self, version: '0.1.25', installed: true, enabled: true }],
+      install: () => native.promise,
+    });
+    const peer = h.register(makeAgent('peer-hot', { status: 'running' }));
+    const batch = await h.queue([await h.pack(self, '0.1.26')]);
+    await until(() => h.calls.length === 1, Boolean);
+    assert.equal(peer.status, 'idle');
+    assert.equal(peer.received.length, 0);
+
+    // Simulate HMR unload of old fiber mid-install and mount of new fiber
+    h.current.stop();
+    h.bundles[0] = { name: self, version: '0.1.26', installed: true, enabled: true };
+    const next = h.mount('0.1.26', 'proc-1');
+    await delay(40);
+    assert.equal(peer.received.length, 0, 'must not resume while install is still applying');
+    native.resolve({ changed: true, application: 'applied', stage: 'enable', target: self });
+    await until(() => peer.received.length === 1, Boolean);
+    await next.settled();
+    assert.equal((await h.status(batch.id, next)).status, 'completed');
+  }
+
+  // Part B: restart-required self-upgrade across HMR
+  {
+    const native = Promise.withResolvers();
+    let restarted = 0;
+    const h = await setup(t, {
+      previous: [{ name: self, version: '0.1.25', installed: true, enabled: true }],
+      desktop: {
+        notify: async () => false,
+        ready: async () => false,
+        async restart(check, _signal, invoked) {
+          assert.equal(await check(), true);
+          assert.equal(peer.received.length, 0, 'must not wake peer before Desktop restart');
+          await invoked();
+          restarted++;
+          return 'requested';
+        },
+      },
+      install: () => native.promise,
+    });
+    const peer = h.register(makeAgent('peer-cold', { status: 'running' }));
+    const batch = await h.queue([await h.pack(self, '0.1.26')]);
+    await until(() => h.calls.length === 1, Boolean);
+    h.current.stop();
+    h.bundles[0] = { name: self, version: '0.1.26', installed: true, enabled: true, rows: [{ entryId: 'self', moduleName: self }] };
+    const next = h.mount('0.1.26', 'proc-1');
+    native.resolve({ changed: true, application: 'restart-required', stage: 'enable', target: self });
+    await until(() => restarted === 1, Boolean);
+    await next.settled();
+    assert.equal(peer.received.length, 0);
+    next.stop();
+    const restartedProc = h.mount('0.1.26', 'proc-2');
+    await until(() => peer.received.length === 1, Boolean);
+    await restartedProc.settled();
+  }
+});
+
+test('native/market UI update (default nativeForceRestart: true) stops running roots, restarts despite drafts/hidden window, and resumes after restart', async t => {
+  let restarts = 0;
+  const h = await setup(t, {
+    previous: [{ name: 'market-plugin', version: '1.0.0', installed: true, enabled: true }],
+    desktop: {
+      notify: async () => false,
+      ready: async () => false,
+      async restart(check, _signal, invoked) {
+        assert.equal(await check(), true);
+        await invoked();
+        restarts++;
+        return 'requested';
+      },
+    },
+  });
+  await h.current.settled();
+
+  const codexPeer = h.register(makeAgent('market-codex', { provider: 'codex', status: 'running' }));
+  const agyPeer = h.register(makeAgent('market-agy', { provider: 'antigravity', model: 'gemini-4-neon', status: 'running' }));
+  h.bundles[0].version = '2.0.0';
+  await h.emit('plugin-manager/operation', {
+    id: randomUUID(), phase: 'settled', reason: 'install', target: 'market-plugin',
+    version: '2.0.0', application: 'restart-required', changed: true,
+  });
+
+  await until(() => restarts === 1, Boolean);
+  assert.equal(codexPeer.status, 'idle');
+  assert.equal(agyPeer.status, 'idle');
+  assert.equal(codexPeer.received.length, 0);
+  assert.equal(agyPeer.received.length, 0);
+
+  h.current.stop();
+  const next = h.mount('0.1.26', 'proc-2');
+  await until(() => codexPeer.received.length === 1 && agyPeer.received.length === 1, Boolean);
+  await next.settled();
+});
+
+test('step/start -> prepareCall window delays cancel until user/message commits so human input is never lost', async t => {
+  const h = await setup(t);
+  const peer = h.register(makeAgent('prepare-peer', { status: 'running' }));
+  const prompt = ownerMsg('critical prompt in prepareCall', 'prep-msg-1');
+  // Simulate dsh-agent-loop: claim removed message from inbox, step/start cleared claim, prepareCall not yet appended user/message!
+  peer.log.push(
+    { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } },
+    { type: 'step/start', data: { turn: 2, step: 1 } },
+  );
+  let committedBeforeCancel = false;
+  const origCancel = peer.cancel;
+  peer.cancel = (cause, opts) => {
+    committedBeforeCancel = peer.log.some(ev => ev.type === 'user/message' && ev.data?.id === prompt.id);
+    return origCancel(cause, opts);
+  };
+  // Append user/message 45ms later (simulating prepareCall finishing)
+  const commitTimer = setTimeout(() => {
+    peer.log.push({ type: 'user/message', surfaceOp: 'append', data: prompt });
+  }, 45);
+  t.after(() => clearTimeout(commitTimer));
+
+  const batch = await h.queue([await h.pack('one')]);
+  const final = await h.settled(batch.id);
+  await h.current.settled();
+
+  assert.equal(final.status, 'completed');
+  assert.equal(committedBeforeCancel, true, 'must NOT cancel while step/start has uncommitted claimed user input');
+  assert.equal(peer.received.length, 1);
+});
+
+test('mid-checkpoint TOCTOU new root, immutable stopSeq after manual stop, and explicit /goal user pause are all enforced', async t => {
+  let injectNewRoot = true;
+  let newRoot;
+  const hooks = {
+    beforeLedgerWrite(store) {
+      if (injectNewRoot && store.checkpoint?.rows?.some(r => r.id === 'peer-a')) {
+        injectNewRoot = false;
+        // Brand-new root B starts running while checkpoint for A is being written!
+        newRoot = h.register(makeAgent('peer-b', { status: 'running' }));
+      }
+    },
+  };
+  let restartStage = 0;
+  const h = await setup(t, {
+    hooks,
+    desktop: {
+      notify: async () => true,
+      ready: async () => false,
+      async restart(check, _signal, invoked) {
+        assert.equal(await check(), true);
+        await invoked();
+        restartStage++;
+        return 'cancelled';
+      },
+    },
+    install() {
+      // Between installBundle and waitForDesktop:
+      // 1) User manually takes over peer-c, runs a turn, and manually clicks Stop!
+      peerManual.log.push({ type: 'turn/start', data: { turn: 5 } }, { type: 'turn/end', data: { turn: 5, reason: { kind: 'aborted', reason: { kind: 'user' } } } });
+      // 2) User explicitly pauses goal-disarmed (which was only disarmed by hook abort, NOT paused by driver!)
+      h.services.goals.pause(goalUserPaused);
+      return { changed: true, application: 'restart-required', stage: 'enable' };
+    },
+  });
+
+  const peerA = h.register(makeAgent('peer-a', { status: 'running' }));
+  const peerManual = h.register(makeAgent('peer-c', { status: 'running' }));
+  const goalUserPaused = h.register(makeAgent('goal-user-paused', {
+    status: 'running',
+    // Normal user turn abort only disarms the goal (does NOT pause it)
+    onCancel(agent) {
+      const g = h.goalsMap.get(agent.id);
+      h.goalsMap.set(agent.id, { ...g, activation: 'disarmed' });
+    },
+  }));
+  h.goalsMap.set(goalUserPaused.id, { id: 'goal-u', phase: 'active', activation: 'armed', revision: 7, roundsStarted: 1, maxGoalRounds: 10 });
+
+  const batch = await h.queue([await h.pack('cold')]);
+  await until(() => restartStage === 1, Boolean);
+  await h.current.settled();
+
+  assert.ok(newRoot, 'new root B must have been spawned mid-checkpoint');
+  assert.equal(peerA.received.length, 1, 'peer A resumed');
+  assert.equal(newRoot.received.length, 1, 'new root B started mid-checkpoint must ALSO be recorded and resumed');
+  assert.equal(peerManual.received.length, 0, 'second parkAll must NOT overwrite stopSeq after user manual stop');
+  assert.equal(h.goalsMap.get(goalUserPaused.id).phase, 'paused', 'user explicit pause on disarmed goal must NEVER be re-armed');
+  assert.equal(goalUserPaused.received.length, 0);
+});
+
+test('unappended foreign message in inbox blocks auto-resume; global unowned job never wakes unrelated last root', async t => {
+  const h = await setup(t);
+  // Foreign prompt returned to inbox.nextTurn by returnClaims() (never appended as user/message yet!)
+  const foreignInboxPeer = h.register(makeAgent('foreign-inbox', { status: 'running' }));
+  foreignInboxPeer.queueTurn({ id: 'for-1', role: 'user', content: [{ type: 'text', text: 'remote cmd' }], source: { kind: 'user', rpcId: 'r', principal: { kind: 'remote' } } });
+
+  // Manually stopped idle peer that sits LAST in roster (must NOT inherit global unowned job!)
+  const lastIdlePeer = h.register(makeAgent('last-idle', { status: 'running' }));
+  lastIdlePeer.cancel({ kind: 'user' }, { keepInbox: true });
+
+  // Simulate real dsh-jobs-local: jobs.list(caller) returns unowned jobs (owner: undefined) for EVERY caller!
+  h.jobs.push({ id: 'global-job', status: 'running', owner: undefined });
+
+  const batch = await h.queue([await h.pack('one')]);
+  const final = await h.settled(batch.id);
+  await h.current.settled();
+
+  assert.equal(final.status, 'completed');
+  assert.equal(h.killedJobs.some(j => j.jobId === 'global-job' && j.owner === undefined), true);
+  assert.equal(foreignInboxPeer.status, 'idle');
+  assert.equal(foreignInboxPeer.received.length, 0, 'unappended foreign message in inbox must block auto-resume');
+  assert.equal(lastIdlePeer.received.length, 0, 'global unowned job must NEVER be attributed to the last idle root');
+});
+
+test('zero-row foreign batch releases parking; handoff blocks concurrent re-entry; external market restart is not swallowed during managed hot-apply', async t => {
+  let marketRestarts = 0;
+  const finishHot = Promise.withResolvers();
+  let callNum = 0;
+  const h = await setup(t, {
+    previous: [{ name: 'market-ext', version: '1.0.0', installed: true, enabled: true }],
+    desktop: {
+      notify: async () => true,
+      ready: async () => false,
+      async restart(check, _signal, invoked) {
+        if (await check()) { await invoked(); marketRestarts++; return 'requested'; }
+        return 'interrupted';
+      },
+    },
+    async install() {
+      callNum++;
+      if (callNum === 2) await finishHot.promise;
+      return { changed: true, application: 'applied', stage: 'enable' };
+    },
+  });
+
+  // Batch 1: ONLY a foreign-principal running session (0 eligible checkpoint rows!)
+  const foreignOnly = h.register(makeAgent('foreign-only', { status: 'running', userSource: { kind: 'user', rpcId: 'x', principal: { kind: 'remote' } } }));
+  const b1 = await h.queue([await h.pack('pkg-1')]);
+  assert.equal((await h.settled(b1.id)).status, 'completed');
+  await h.current.settled();
+  assert.equal(foreignOnly.received.length, 0);
+
+  // Batch 2: regular active root MUST NOT be blocked by leaked shared.parking from Batch 1!
+  const activePeer = h.register(makeAgent('active-peer', { status: 'running' }));
+  const b2 = await h.queue([await h.pack('pkg-2')]);
+  await until(() => h.calls.length === 2, Boolean);
+  // While Batch 2 is active/reporting, a third batch must be rejected by available()
+  await assert.rejects(h.queue([await h.pack('pkg-3')]), /already active/);
+
+  // Meanwhile an INDEPENDENT external Market UI update settles with restart-required!
+  h.bundles[0].version = '2.0.0';
+  await h.emit('plugin-manager/operation', {
+    id: randomUUID(), phase: 'settled', reason: 'install', target: 'market-ext',
+    version: '2.0.0', application: 'restart-required', changed: true,
+  });
+  await delay(50);
+  assert.equal(marketRestarts, 0, 'external market update waits for managed hot-apply batch to finish');
+
+  // Finish Batch 2 -> external market restart MUST NOT be swallowed; it runs right after!
+  finishHot.resolve();
+  assert.equal((await h.settled(b2.id)).status, 'completed');
+  await until(() => marketRestarts === 1, Boolean);
+  await h.current.settled();
+});
+
+test('flush failure/rejection never bypasses durability or deadlocks drain; hidden-window slow notify does not block force restart', async t => {
+  let flushAttempts = 0;
+  let restarted = 0;
+  const h = await setup(t, {
+    reportWaitMs: 5_000, // Real 5s reportWaitMs
+    flush() {
+      flushAttempts++;
+      if (flushAttempts === 1) return false;
+      if (flushAttempts === 2) throw new Error('disk busy');
+      return true;
+    },
+    desktop: {
+      // Simulate hidden Desktop window hanging notify until AbortSignal fires!
+      notify: (_id, _text, signal) => delay(10_000, false, { signal }).catch(() => false),
+      ready: async () => false,
+      async restart(check, _signal, invoked) {
+        if (await check()) { await invoked(); restarted++; return 'requested'; }
+        return 'interrupted';
+      },
+    },
+    install: () => ({ changed: true, application: 'restart-required', stage: 'enable' }),
+  });
+
+  const peer = h.register(makeAgent('flush-peer', { status: 'running' }));
+  const t0 = Date.now();
+  // Remaining deadline is 2.5s (< 5s reportWaitMs!): force mode MUST cap notify and still restart!
+  const batch = await h.queue([await h.pack('cold-flush')], { waitTimeoutMs: 2_500 });
+  await until(() => restarted === 1, Boolean, 4_000);
+  const elapsed = Date.now() - t0;
+  await h.current.settled();
+
+  assert.ok(flushAttempts >= 3, 'failed and thrown flushes must be retried rather than bypassed or crashing drain');
+  assert.ok(elapsed < 2_400, `hidden-window notify cap must not stall 5s (took ${elapsed}ms)`);
+  assert.equal((await h.status(batch.id)).restart.status, 'requested');
+  assert.equal(peer.status, 'idle');
+});
+
+test('AGY without own owner history excluded; stale goal & nextTurn passive notice sanitized; question_continued ignored in force mode; legacy ledger stays conservative', async t => {
+  const h = await setup(t);
+  // AGY session with ONLY a scheduled turn (no own direct owner input -> agy-local-lineage refuses plugin:harness-restart)
+  const agyScheduledOnly = h.register(makeAgent('agy-sched-only', {
+    provider: 'antigravity', model: 'gemini-4-neon', status: 'running',
+    userSource: { kind: 'schedule' },
+  }));
+
+  // Session with stale claimed goal message + passive notice dumped into nextTurn by returnClaims()
+  const agyMixed = h.register(makeAgent('agy-mixed', { provider: 'antigravity', model: 'gemini-4-neon', status: 'running' }));
+  const staleGoal = { id: 'stale-goal-1', role: 'user', source: { kind: 'goal', goalId: 'g1', round: 2 }, content: [{ type: 'text', text: 'old goal round' }] };
+  const passiveInNextTurn = scheduleChangeNotice();
+  agyMixed.queueTurn(staleGoal);
+  agyMixed.queueTurn(passiveInNextTurn);
+
+  // Timed-out non-blocking ask_user_question (question_continued) must NOT deadlock force mode!
+  h.services.sessionProjections = { snapshot: () => ({ values: { userQuestions: { active: [{ state: 'continued' }] } } }) };
+
+  const batch = await h.queue([await h.pack('one')]);
+  const final = await h.settled(batch.id);
+  await h.current.settled();
+
+  assert.equal(final.status, 'completed');
+  assert.equal(agyScheduledOnly.status, 'idle');
+  assert.equal(agyScheduledOnly.received.length, 0, 'AGY session without own owner input must not be resumed via plugin followup');
+  assert.equal(agyMixed.received.length, 1);
+  assert.equal(agyMixed.inbox.nextTurn.some(m => m.id === staleGoal.id), false, 'stale goal claim must be removed before followup');
+  assert.equal(agyMixed.inbox.nextTurn.some(m => m.id === passiveInNextTurn.id), false, 'passive displayNotice must be moved out of nextTurn');
+  assert.equal(agyMixed.inbox.nextStep.some(m => m.id === passiveInNextTurn.id), true, 'passive displayNotice must be preserved in nextStep via inject');
+
+  // Legacy pre-0.1.26 ledger entry (no `interrupt` property) stays conservative and does NOT interrupt running peer!
+  h.current.stop();
+  const peerLegacy = h.register(makeAgent('legacy-peer', { status: 'running' }));
+  const legacyPack = await h.pack('legacy-pkg');
+  const { inspectUpgradeArchive } = await import('../safe-idle-upgrade-storage.js');
+  const legacyItem = await inspectUpgradeArchive(legacyPack, new AbortController().signal);
+  const legacyId = randomUUID();
+  const ledgerFile = join(h.dataDir, 'ledger.json');
+  const store = JSON.parse(await readFile(ledgerFile, 'utf8'));
+  store.latestId = legacyId;
+  store.batches[legacyId] = {
+    id: legacyId, runId: 'proc-legacy', status: 'queued', rootId: h.root.id, callerId: h.root.id,
+    deadline: Date.now() + 200, enabled: true, reportMessageId: randomUUID(), report: { status: 'pending' },
+    items: [{ ...legacyItem, status: 'queued' }],
+  };
+  await writeFile(ledgerFile, JSON.stringify(store));
+  const next = h.mount('0.1.26', 'proc-legacy');
+  await delay(60);
+  assert.equal(peerLegacy.status, 'running', 'legacy pre-0.1.26 batch without interrupt flag must stay conservative');
+  peerLegacy.status = 'idle';
+  next.stop();
+});
+
+test('P0-1: exit-boundary inbox preservation never resurrects removed Q, preserves edited Q-edited, restores next-step steering before wrapper, and preserves idle manually-stopped root without waking', async t => {
+  let restarts = 0;
+  let removedPeer, editedPeer, steerPeer, idleManualRoot;
+  const qRemoved = ownerMsg('withdrawn prompt', 'q-removed');
+  const qOrig = ownerMsg('old version', 'q-orig');
+  const qEdited = ownerMsg('edited version', 'q-edited');
+  const steerMsg = ownerMsg('stop and adjust now', 'steer-1');
+  const nextTurnMsg = ownerMsg('afterward do X', 'next-turn-1');
+  const qManual = ownerMsg('manual root queued prompt', 'q-manual');
+
+  const h = await setup(t, {
+    desktop: {
+      notify: async () => true,
+      ready: async () => false,
+      async restart(check, _signal, invoked) {
+        assert.equal(await check(), true);
+        await invoked();
+        restarts++;
+        return 'requested';
+      },
+    },
+    install() {
+      // During install (BEFORE Desktop exit):
+      // 1) User withdraws qRemoved from removedPeer
+      assert.equal(removedPeer.inbox.remove(qRemoved.id), true);
+      // 2) User edits qOrig -> qEdited on editedPeer
+      assert.equal(editedPeer.inbox.remove(qOrig.id), true);
+      editedPeer.inbox.append('next-turn', qEdited);
+      return { changed: true, application: 'restart-required', stage: 'enable' };
+    },
+  });
+
+  removedPeer = h.register(makeAgent('removed-peer', { status: 'running' }));
+  removedPeer.log.push({ type: 'step/start', data: { turn: 1, step: 1 } }, { type: 'user/message', surfaceOp: 'append', data: ownerMsg('run') });
+  removedPeer.queueTurn(qRemoved);
+
+  editedPeer = h.register(makeAgent('edited-peer', { status: 'running' }));
+  editedPeer.log.push({ type: 'step/start', data: { turn: 1, step: 1 } }, { type: 'user/message', surfaceOp: 'append', data: ownerMsg('run') });
+  editedPeer.queueTurn(qOrig);
+
+  steerPeer = h.register(makeAgent('steer-peer', { status: 'running' }));
+  steerPeer.log.push({ type: 'step/start', data: { turn: 1, step: 1 } }, { type: 'user/message', surfaceOp: 'append', data: ownerMsg('run') });
+  steerPeer.inject(steerMsg);
+  steerPeer.queueTurn(nextTurnMsg);
+
+  // Capture what nextStep holds at the exact moment steerPeer.followup(wrapper) fires!
+  let nextStepAtWakeup = [];
+  const origFollowup = steerPeer.followup;
+  steerPeer.followup = msg => {
+    if (msg.source?.kind === 'plugin:harness-restart') nextStepAtWakeup = steerPeer.inbox.nextStep.map(m => m.id);
+    return origFollowup(msg);
+  };
+
+  // Idle manually-stopped root holding queued owner prompt
+  idleManualRoot = h.register(makeAgent('idle-manual', { status: 'running' }));
+  idleManualRoot.cancel({ kind: 'user' }, { keepInbox: true });
+  idleManualRoot.queueTurn(qManual);
+
+  const batch = await h.queue([await h.pack('cold-p01', '2.0.0')]);
+  await until(() => restarts === 1, Boolean);
+  await h.current.settled();
+
+  // Simulate real Desktop teardown wiping every agent's inbox!
+  h.current.stop();
+  h.bundles.push({ name: 'cold-p01', version: '2.0.0', installed: true, enabled: true, rows: [{ entryId: 'e1', moduleName: 'cold-p01' }] });
+  for (const a of [removedPeer, editedPeer, steerPeer, idleManualRoot]) {
+    a.cancel({ kind: 'disposed' }, { keepInbox: false });
+    a.log.push({ type: 'session/end-seed', data: { inherited: false } });
+  }
+  assert.equal(idleManualRoot.inbox.nextTurn.length, 0);
+  h.live.length = 0;
+
+  const next = h.mount('0.1.26', 'proc-2');
+  await until(() => [removedPeer, editedPeer, steerPeer].every(a => a.received.length === 1), Boolean);
+  await next.settled();
+
+  // 1) Removed Q is NEVER resurrected!
+  assert.equal(removedPeer.inbox.nextTurn.some(m => m.id === qRemoved.id), false, 'manually removed prompt must never resurrect');
+  assert.equal(removedPeer.received[0].source.kind, 'plugin:harness-restart');
+
+  // 2) Edited Q-edited IS preserved and old Q is NOT!
+  assert.equal(editedPeer.inbox.nextTurn.some(m => m.id === qEdited.id), true, 'edited prompt must survive teardown');
+  assert.equal(editedPeer.inbox.nextTurn.some(m => m.id === qOrig.id), false);
+
+  // 3) next-step steering was restored into nextStep BEFORE followup(wrapper), while next-turn stays behind wrapper!
+  assert.deepEqual(nextStepAtWakeup, [steerMsg.id], 'next-step steering must be restored to nextStep ahead of wrapper');
+  assert.equal(steerPeer.inbox.nextTurn.some(m => m.id === nextTurnMsg.id), true);
+
+  // 4) Idle manually-stopped root got its inbox restored WITHOUT waking up!
+  assert.equal(idleManualRoot.status, 'idle', 'idle manually-stopped root must stay idle');
+  assert.equal(idleManualRoot.received.length, 0, 'idle manually-stopped root must NOT be woken');
+  assert.deepEqual(idleManualRoot.inbox.nextTurn.map(m => m.id), [qManual.id], 'idle manually-stopped root inbox must be preserved');
+});
+
+test('P0-2: first-turn preStep race on Antigravity (owner claimed, not yet appended) and Codex (no redundant wrapper turn)', async t => {
+  const h = await setup(t);
+  const agyPrompt = ownerMsg('first agy human prompt', 'agy-first-1');
+  const codexPrompt = ownerMsg('first codex human prompt', 'codex-first-1');
+
+  // Construct brand-new Turn 1 sessions currently inside agent/pre-step:
+  // log has ONLY turn/start + inbox insert + inbox claim (NO user/message, NO step/start, inbox currently empty!)
+  const makePreStepAgent = (id, provider, model, prompt) => {
+    const a = makeAgent(id, { provider, model, status: 'running' });
+    a.log.length = 0;
+    a.log.push(
+      { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, inserted: [prompt] } },
+      { type: 'turn/start', data: { turn: 1 } },
+      { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } },
+    );
+    const baseCancel = a.cancel;
+    a.cancel = (cause, opts = {}) => {
+      // Simulate dsh-agent-loop returnClaims() returning the claimed prompt to next-turn head before turn/end!
+      if (opts.keepInbox && a.status !== 'idle') {
+        a.inbox.nextTurn.unshift(prompt);
+        a.log.push({ type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, inserted: [prompt] } });
+      }
+      return baseCancel(cause, opts);
+    };
+    return h.register(a);
+  };
+
+  const agyFirst = makePreStepAgent('agy-first', 'antigravity', 'gemini-4-neon', agyPrompt);
+  const codexFirst = makePreStepAgent('codex-first', 'codex', 'gpt-6.3-astra', codexPrompt);
+
+  const batch = await h.queue([await h.pack('hot-p02')]);
+  const final = await h.settled(batch.id);
+  await h.current.settled();
+
+  assert.equal(final.status, 'completed');
+  // AGY was NOT dropped (rows !== 0) and woke directly with its original owner prompt!
+  assert.equal(agyFirst.received.length, 1, 'Antigravity first-turn preStep must resume directly once');
+  assert.equal(agyFirst.received[0].id, agyPrompt.id);
+  // Codex woke directly with its original owner prompt with ZERO redundant plugin:harness-restart wrapper!
+  assert.equal(codexFirst.received.length, 1, 'Codex first-turn preStep must not run a redundant wrapper turn');
+  assert.equal(codexFirst.received[0].id, codexPrompt.id);
+});
+
+test('P0-3: ordinary-turn disarmed /goal never swallows user explicit pause during stop; user new turn between parkAll #1 and #2 triggers takeover yield without re-cancelling', async t => {
+  // Part A: ordinary user turn with armed goal -> hook disarms (rev 7) -> user explicitly pauses (rev 8) while slowPeer is still stopping
+  {
+    const h = await setup(t);
+    const goalPeer = h.register(makeAgent('ord-goal', {
+      status: 'running',
+      onCancel(agent) {
+        // Ordinary user turn: goal-round-driver ONLY disarms (revision stays 7)
+        const g = h.goalsMap.get(agent.id);
+        h.goalsMap.set(agent.id, { ...g, activation: 'disarmed' });
+      },
+    }));
+    goalPeer.log.push({ type: 'step/start', data: { turn: 1, step: 1 } }, { type: 'user/message', surfaceOp: 'append', data: ownerMsg('normal chat') });
+    h.goalsMap.set(goalPeer.id, { id: 'g-ord', phase: 'active', activation: 'armed', revision: 7, roundsStarted: 1, maxGoalRounds: 10 });
+
+    let pauseFired = false;
+    const slowPeer = h.register(makeAgent('slow-peer', { status: 'running' }));
+    const origSlowCancel = slowPeer.cancel;
+    slowPeer.cancel = (cause, opts) => {
+      if (!pauseFired) {
+        pauseFired = true;
+        // User explicitly clicks Pause on goalPeer (rev 7 -> rev 8, paused) BEFORE slowPeer finishes stopping!
+        h.services.goals.pause(goalPeer);
+      }
+      return origSlowCancel(cause, opts);
+    };
+
+    const batch = await h.queue([await h.pack('hot-goal')]);
+    assert.equal((await h.settled(batch.id)).status, 'completed');
+    await h.current.settled();
+
+    assert.equal(h.goalsMap.get(goalPeer.id).phase, 'paused', 'user explicit pause during stop must NEVER be re-armed');
+    assert.equal(h.goalsMap.get(goalPeer.id).revision, 8);
+  }
+
+  // Part B: user starts a brand-new running turn on takeoverPeer between installBundle and waitForDesktop
+  {
+    let restarts = 0;
+    let takeoverPeer, otherPeer;
+    const h = await setup(t, {
+      desktop: {
+        notify: async () => true,
+        ready: async () => false,
+        async restart() { restarts++; return 'requested'; },
+      },
+      install() {
+        // User manually takes over takeoverPeer with a new running turn during install!
+        takeoverPeer.log.push({ type: 'turn/start', data: { turn: 2 } }, { type: 'user/message', surfaceOp: 'append', data: ownerMsg('brand new user work') });
+        takeoverPeer.status = 'running';
+        return { changed: true, application: 'restart-required', stage: 'enable' };
+      },
+    });
+    takeoverPeer = h.register(makeAgent('takeover-peer', { status: 'running' }));
+    otherPeer = h.register(makeAgent('other-peer', { status: 'running' }));
+
+    const batch = await h.queue([await h.pack('cold-takeover')]);
+    await until(() => otherPeer.received.length === 1, Boolean);
+    await h.current.settled();
+
+    assert.equal(restarts, 0, 'restart must yield when user starts a brand-new turn on a previously stopped root');
+    assert.equal((await h.status(batch.id)).restart.status, 'interrupted');
+    assert.equal(takeoverPeer.cancels.length, 1, 'user brand-new turn must NOT be cancelled a second time');
+    assert.equal(takeoverPeer.status, 'running', 'user brand-new turn stays running');
+    assert.equal(takeoverPeer.received.length, 0, 'superseded takeover peer must NOT receive plugin:harness-restart');
+    assert.equal(otherPeer.received.length, 1, 'other previously stopped peer resumes cleanly');
+  }
+});
+
+test('P1-1: per-root incremental finalization ensures already-stopped /goal and job-parent roots resume even when a stubborn peer forces timeout', async t => {
+  const h = await setup(t);
+  // Goal peer A in an actual goal round (driver pauses rev 3 -> rev 4 on hook abort)
+  const goalPeerA = h.register(makeAgent('goal-a', {
+    status: 'running',
+    onCancel: agent => h.services.goals.pause(agent),
+  }));
+  goalPeerA.log.push(
+    { type: 'turn/start', data: { turn: 2 } },
+    { type: 'user/message', surfaceOp: 'append', data: { id: 'g-msg', role: 'user', source: { kind: 'goal', goalId: 'g-a', round: 2 }, content: [{ type: 'text', text: 'continue goal' }] } },
+    { type: 'step/start', data: { turn: 2, step: 1 } },
+  );
+  h.goalsMap.set(goalPeerA.id, { id: 'g-a', phase: 'active', activation: 'armed', revision: 3, roundsStarted: 2, maxGoalRounds: 10 });
+
+  // Idle parent B owning a running background job
+  const jobParentB = h.register(makeAgent('job-parent-b', { status: 'idle' }));
+  h.jobs.push({ id: 'job-b', status: 'running', owner: jobParentB.id });
+
+  // Stubborn peer Z that ignores cancel() and never becomes idle
+  const stubbornZ = h.register(makeAgent('stubborn-z', { status: 'running' }));
+  stubbornZ.cancel = () => {};
+
+  const batch = await h.queue([await h.pack('timeout-p11')], { waitTimeoutMs: 180 });
+  const final = await h.settled(batch.id);
+  await h.current.settled();
+
+  assert.equal(final.status, 'timed_out');
+  assert.equal(goalPeerA.received.length, 1, 'already-stopped goal root A must resume on timeout');
+  assert.equal(h.goalsMap.get(goalPeerA.id).phase, 'active', 'goal A must be re-armed');
+  assert.equal(h.goalsMap.get(goalPeerA.id).activation, 'armed');
+  assert.equal(jobParentB.received.length, 1, 'idle job-parent B whose job was killed must resume on timeout');
+});
+
+test('P1-2: external market update waiting behind self-upgrade HMR survives unload and terminal plugin-manager unknown does not poison force restart', async t => {
+  let marketRestarts = 0;
+  const finishSelf = Promise.withResolvers();
+  const h = await setup(t, {
+    previous: [
+      { name: self, version: '0.1.25', installed: true, enabled: true },
+      { name: 'market-ext', version: '1.0.0', installed: true, enabled: true },
+    ],
+    desktop: {
+      notify: async () => true,
+      ready: async () => false,
+      async restart(check, _signal, invoked) {
+        if (await check()) { await invoked(); marketRestarts++; return 'requested'; }
+        return 'interrupted';
+      },
+    },
+    install: () => finishSelf.promise,
+  });
+
+  // Simulate an earlier failed native plugin-manager operation that emitted terminal phase: 'unknown' (NO settled!)
+  await h.emit('plugin-manager/operation', { id: 'failed-native-op', phase: 'started' });
+  await h.emit('plugin-manager/operation', { id: 'failed-native-op', phase: 'unknown' });
+
+  // Start self-upgrade hot-apply batch
+  const batch = await h.queue([await h.pack(self, '0.1.26')]);
+  await until(() => h.calls.length === 1, Boolean);
+
+  // External independent market update arrives while self-upgrade is applying!
+  h.bundles[1].version = '2.0.0';
+  await h.emit('plugin-manager/operation', {
+    id: randomUUID(), phase: 'settled', reason: 'install', target: 'market-ext',
+    version: '2.0.0', application: 'restart-required', changed: true,
+  });
+  await delay(40);
+  assert.equal(marketRestarts, 0);
+
+  // Self-upgrade triggers HMR unload of old fiber and mounts replacement fiber!
+  h.current.stop();
+  h.bundles[0] = { name: self, version: '0.1.26', installed: true, enabled: true };
+  const next = h.mount('0.1.26', 'proc-1');
+  finishSelf.resolve({ changed: true, application: 'applied', stage: 'enable', target: self });
+
+  assert.equal((await h.settled(batch.id, next)).status, 'completed');
+  // Replacement fiber MUST take over shared.nativeSaved and complete Desktop restart despite prior terminal 'unknown'!
+  await until(() => marketRestarts === 1, Boolean);
+  await next.settled();
+});
+
+test('R3-1: tray-menu check refreshes exit snapshot on withdrawal & same-ID edit; mixed owner+foreign idle root preserves owner Q; withdrawn preStep prompt skips contextless wrapper', async t => {
+  let restarts = 0;
+  let removedInTray, editedInTray, mixedIdle, withdrawnPreStep;
+  const qWithdraw = ownerMsg('withdraw at tray menu', 'q-tray-withdraw');
+  const qSameId = ownerMsg('original same id text', 'q-same-id');
+  const qSameIdEdited = ownerMsg('edited same id text', 'q-same-id');
+  const qMixedOwner = ownerMsg('owner msg in mixed queue', 'q-mixed-owner');
+  const rMixedForeign = { id: 'r-mixed-foreign', role: 'user', content: [{ type: 'text', text: 'guest' }], source: { kind: 'user', rpcId: 'g', principal: { kind: 'remote' } } };
+  const qUnstarted = ownerMsg('unstarted prompt withdrawn', 'q-unstarted');
+
+  const h = await setup(t, {
+    desktop: {
+      notify: async () => true,
+      ready: async () => false,
+      async restart(check, _signal, invoked) {
+        // User acts right while tray menu is opening (AFTER initial snapshot, BEFORE final check!):
+        assert.equal(removedInTray.inbox.remove(qWithdraw.id), true);
+        assert.equal(editedInTray.inbox.remove(qSameId.id), true);
+        editedInTray.inbox.append('next-turn', qSameIdEdited);
+        assert.equal(withdrawnPreStep.inbox.remove(qUnstarted.id), true);
+        assert.equal(await check(), true);
+        await invoked();
+        restarts++;
+        return 'requested';
+      },
+    },
+    install: () => ({ changed: true, application: 'restart-required', stage: 'enable' }),
+  });
+
+  removedInTray = h.register(makeAgent('tray-removed', { status: 'running' }));
+  removedInTray.log.push({ type: 'step/start', data: { turn: 1, step: 1 } }, { type: 'user/message', surfaceOp: 'append', data: ownerMsg('run') });
+  removedInTray.queueTurn(qWithdraw);
+
+  editedInTray = h.register(makeAgent('tray-edited', { status: 'running' }));
+  editedInTray.log.push({ type: 'step/start', data: { turn: 1, step: 1 } }, { type: 'user/message', surfaceOp: 'append', data: ownerMsg('run') });
+  editedInTray.queueTurn(qSameId);
+
+  // Idle manually-stopped root holding BOTH an owner prompt and a foreign message
+  mixedIdle = h.register(makeAgent('mixed-idle', { status: 'running' }));
+  mixedIdle.cancel({ kind: 'user' }, { keepInbox: true });
+  mixedIdle.queueTurn(qMixedOwner);
+  mixedIdle.queueTurn(rMixedForeign);
+
+  // Root aborted in preStep (hadCommittedStep = false) whose sole unstarted prompt gets withdrawn before Quit
+  withdrawnPreStep = makeAgent('withdrawn-prestep', { status: 'running' });
+  withdrawnPreStep.log.length = 0;
+  withdrawnPreStep.log.push(
+    { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, inserted: [qUnstarted] } },
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } },
+  );
+  const origCancel = withdrawnPreStep.cancel;
+  withdrawnPreStep.cancel = (cause, opts = {}) => {
+    if (opts.keepInbox && withdrawnPreStep.status !== 'idle') {
+      withdrawnPreStep.inbox.nextTurn.unshift(qUnstarted);
+      withdrawnPreStep.log.push({ type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, inserted: [qUnstarted] } });
+    }
+    return origCancel(cause, opts);
+  };
+  h.register(withdrawnPreStep);
+
+  await h.queue([await h.pack('cold-r31', '2.0.0')]);
+  await until(() => restarts === 1, Boolean);
+  await h.current.settled();
+
+  // Simulate real Desktop teardown clearing every inbox
+  h.current.stop();
+  h.bundles.push({ name: 'cold-r31', version: '2.0.0', installed: true, enabled: true, rows: [{ entryId: 'e1', moduleName: 'cold-r31' }] });
+  for (const a of [removedInTray, editedInTray, mixedIdle, withdrawnPreStep]) {
+    a.cancel({ kind: 'disposed' }, { keepInbox: false });
+    a.log.push({ type: 'session/end-seed', data: { inherited: false } });
+  }
+  h.live.length = 0;
+
+  const next = h.mount('0.1.26', 'proc-2');
+  await until(() => removedInTray.received.length === 1 && editedInTray.received.length === 1, Boolean);
+  await next.settled();
+
+  assert.equal(removedInTray.inbox.nextTurn.some(m => m.id === qWithdraw.id), false, 'tray-window withdrawal must NOT resurrect');
+  assert.equal(editedInTray.inbox.nextTurn.some(m => m.id === qSameIdEdited.id && m.content[0].text === 'edited same id text'), true, 'tray-window same-ID edit must survive');
+  assert.equal(mixedIdle.status, 'idle');
+  assert.deepEqual(mixedIdle.inbox.nextTurn.map(m => m.id), [qMixedOwner.id], 'owner Q preserved while foreign message dropped');
+  assert.equal(withdrawnPreStep.received.length, 0, 'withdrawn unstarted prompt must NOT receive a contextless wrapper');
+});
+
+test('R3-2: step 2 preStep claimed next-step steer returned to nextTurn by returnClaims is moved back to nextStep before wakeup', async t => {
+  const h = await setup(t);
+  const steerMsg = ownerMsg('adjust direction right now', 'steer-step2');
+  const peer = makeAgent('steer-step2-peer', { status: 'running' });
+  peer.log.push(
+    { type: 'step/start', data: { turn: 1, step: 1 } },
+    { type: 'step/end', data: { turn: 1, step: 1 } },
+    { type: 'agent/inbox/spliced', data: { target: 'next-step', start: 0, inserted: [steerMsg] } },
+    // Step 2 preStep claimed steerMsg from next-step:
+    { type: 'agent/inbox/spliced', data: { target: 'next-step', start: 0, removedCount: 1, inserted: [] } },
+  );
+  const origCancel = peer.cancel;
+  peer.cancel = (cause, opts = {}) => {
+    // Real dsh-agent-loop returnClaims() always prepends claimed batch into next-turn!
+    if (opts.keepInbox && peer.status !== 'idle') {
+      peer.inbox.nextTurn.unshift(steerMsg);
+      peer.log.push({ type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, inserted: [steerMsg] } });
+    }
+    return origCancel(cause, opts);
+  };
+  let nextStepAtWakeup = [];
+  const origFollowup = peer.followup;
+  peer.followup = msg => {
+    if (msg.source?.kind === 'plugin:harness-restart') nextStepAtWakeup = peer.inbox.nextStep.map(m => m.id);
+    return origFollowup(msg);
+  };
+  h.register(peer);
+
+  const batch = await h.queue([await h.pack('hot-r32')]);
+  assert.equal((await h.settled(batch.id)).status, 'completed');
+  await h.current.settled();
+
+  assert.equal(peer.received.length, 1);
+  assert.deepEqual(nextStepAtWakeup, [steerMsg.id], 'claimed next-step steer must be restored to nextStep ahead of wrapper');
+  assert.equal(peer.inbox.nextTurn.some(m => m.id === steerMsg.id), false);
+});
+
+test('R3-3: user explicit pause arriving BEFORE hook turn/end settles on an active goal round drops the row and never rearms or wraps', async t => {
+  const h = await setup(t);
+  const goalPeer = makeAgent('goal-pre-end-pause', { status: 'running' });
+  goalPeer.log.push(
+    { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    { type: 'turn/start', data: { turn: 2 } },
+    { type: 'user/message', surfaceOp: 'append', data: { id: 'g-r33', role: 'user', source: { kind: 'goal', goalId: 'goal-r33', round: 1 }, content: [{ type: 'text', text: 'goal round 1' }] } },
+    { type: 'step/start', data: { turn: 2, step: 1 } },
+  );
+  h.goalsMap.set(goalPeer.id, { id: 'goal-r33', phase: 'active', activation: 'armed', revision: 1, roundsStarted: 1, maxGoalRounds: 10 });
+
+  // Simulate user clicking Pause while hook abort is unwinding:
+  // log order becomes goal/change(pause) -> turn/end(aborted, hook)!
+  const origCancel = goalPeer.cancel;
+  goalPeer.cancel = (cause, opts) => {
+    h.services.goals.pause(goalPeer);
+    return origCancel(cause, opts);
+  };
+  h.register(goalPeer);
+
+  const batch = await h.queue([await h.pack('hot-r33')]);
+  assert.equal((await h.settled(batch.id)).status, 'completed');
+  await h.current.settled();
+
+  assert.equal(h.goalsMap.get(goalPeer.id).phase, 'paused', 'user pause before turn/end must remain paused');
+  assert.equal(h.goalsMap.get(goalPeer.id).revision, 2);
+  assert.equal(goalPeer.received.length, 0, 'user-paused goal must not receive wrapper continuation');
+});
+
+test('R3-4: runBatch consumes parked.takeover between packages without retrying to cancel the user brand-new turn', async t => {
+  let peerTakeover, peerOther;
+  let installCount = 0;
+  const h = await setup(t, {
+    install() {
+      installCount++;
+      if (installCount === 1) {
+        // Between pkg-1 and pkg-2, user manually starts a brand-new running turn on peerTakeover!
+        peerTakeover.log.push({ type: 'turn/start', data: { turn: 2 } }, { type: 'user/message', surfaceOp: 'append', data: ownerMsg('new user work between pkgs') });
+        peerTakeover.status = 'running';
+      }
+      return { changed: true, application: 'applied', stage: 'enable' };
+    },
+  });
+  peerTakeover = h.register(makeAgent('batch-takeover', { status: 'running' }));
+  peerOther = h.register(makeAgent('batch-other', { status: 'running' }));
+
+  const batch = await h.queue([await h.pack('pkg-1'), await h.pack('pkg-2')]);
+  const final = await h.settled(batch.id);
+  await h.current.settled();
+
+  assert.equal(final.status, 'partial');
+  assert.equal(final.items[0].status, 'applied');
+  assert.equal(final.items[1].status, 'not_started');
+  assert.equal(peerTakeover.cancels.length, 1, 'runBatch must NOT retry parkAll and cancel the user brand-new turn');
+  assert.equal(peerTakeover.status, 'running');
+  assert.equal(peerTakeover.received.length, 0);
+  assert.equal(peerOther.received.length, 1, 'other stopped peer resumes cleanly');
+});
+
+test('R4-1: mid-save turn switch to new direct user turn triggers takeover without cancelling turn 2; internal subagent bounce refreshes and parks normally', async () => {
+  // Part A: old turn completes during first ledger.save() and user starts brand-new turn 2 -> takeover: true, 0 cancels!
+  {
+    const id = 'mid-save-user';
+    const log = [];
+    const a = {
+      id,
+      status: 'idle',
+      log,
+      session: { id, header: { id, createdAt: 10 }, inheritedEventCount: 0, get seq() { return log.length; }, eventAt: i => log[i] },
+      inbox: { nextTurn: [], nextStep: [] },
+      model: { current: () => ({ provider: 'codex', model: 'gpt-6.3-astra' }) },
+      cancels: 0,
+      sent: [],
+      start(n, source) {
+        a.status = 'running';
+        log.push(
+          { type: 'turn/start', data: { turn: n } },
+          { type: 'step/start', data: { turn: n, step: 1 } },
+          { type: 'user/message', surfaceOp: 'append', data: { id: `req-${n}`, role: 'user', content: [{ type: 'text', text: `turn ${n}` }], source } },
+        );
+      },
+      cancel(cause) {
+        this.cancels++;
+        this.status = 'idle';
+        log.push({ type: 'turn/end', data: { turn: 2, reason: { kind: 'aborted', reason: cause } } });
+      },
+      followup(m) { this.sent.push(m.source?.kind); },
+      whenIdle: async () => {},
+      runMaintenance() {},
+    };
+    a.start(1, { kind: 'user', rpcId: 'owner-1' });
+    const store = { batches: { b1: {} } }, shared = {};
+    let saves = 0;
+    const get = k => ({
+      agents: { list: () => [a], get: x => (x === id ? a : undefined) },
+      workspaceRegistry: { archivedSessionIds: [], list: () => [{ id: 'ws', sessionIds: [id] }] },
+      sessions: { flush: async () => true },
+      llm: { listProviders: () => [{ id: 'codex' }] },
+    })[k];
+    const activity = upgradeActivity(get, () => {}, () => {});
+    const rc = restartContinuation({
+      get, shared, signal: new AbortController().signal, warn: () => {}, freezeMessage: m => m, pollMs: 1,
+      ledger: {
+        read: async () => structuredClone(store),
+        change: async cb => cb(store, async () => {
+          if (++saves === 1) {
+            a.log.push({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+            a.start(2, { kind: 'user', rpcId: 'owner-2' });
+          }
+        }),
+      },
+    });
+    const res = await rc.parkAll('b1', { activity, stopTimeoutMs: 500 });
+    assert.equal(res.ok, false);
+    assert.equal(res.takeover, true);
+    assert.equal(a.cancels, 0, 'brand-new user turn started during ledger.save must never be cancelled');
+    assert.equal(a.status, 'running');
+    assert.equal(store.checkpoint, undefined, 'superseded row must be removed from persisted checkpoint');
+  }
+
+  // Part B: old turn completes during first ledger.save() and subagent-settled bounce opens turn 2 -> NOT takeover, parked & resumed normally!
+  {
+    const id = 'mid-save-bounce';
+    const log = [];
+    const a = {
+      id,
+      status: 'idle',
+      log,
+      session: { id, header: { id, createdAt: 10 }, inheritedEventCount: 0, get seq() { return log.length; }, eventAt: i => log[i] },
+      inbox: { nextTurn: [], nextStep: [] },
+      model: { current: () => ({ provider: 'codex', model: 'gpt-6.3-astra' }) },
+      cancels: 0,
+      sent: [],
+      start(n, source) {
+        a.status = 'running';
+        log.push(
+          { type: 'turn/start', data: { turn: n } },
+          { type: 'step/start', data: { turn: n, step: 1 } },
+          { type: 'user/message', surfaceOp: 'append', data: { id: `req-${n}`, role: 'user', content: [{ type: 'text', text: `turn ${n}` }], source } },
+        );
+      },
+      cancel(cause) {
+        this.cancels++;
+        this.status = 'idle';
+        log.push({ type: 'turn/end', data: { turn: 2, reason: { kind: 'aborted', reason: cause } } });
+      },
+      followup(m) { this.sent.push(m.source?.kind); },
+      whenIdle: async () => {},
+      runMaintenance() {},
+    };
+    a.start(1, { kind: 'user', rpcId: 'owner-1' });
+    const store = { batches: { b2: {} } }, shared = {};
+    let saves = 0;
+    const get = k => ({
+      agents: { list: () => [a], get: x => (x === id ? a : undefined) },
+      workspaceRegistry: { archivedSessionIds: [], list: () => [{ id: 'ws', sessionIds: [id] }] },
+      sessions: { flush: async () => true },
+      llm: { listProviders: () => [{ id: 'codex' }] },
+    })[k];
+    const activity = upgradeActivity(get, () => {}, () => {});
+    const rc = restartContinuation({
+      get, shared, signal: new AbortController().signal, warn: () => {}, freezeMessage: m => m, pollMs: 1,
+      ledger: {
+        read: async () => structuredClone(store),
+        change: async cb => cb(store, async () => {
+          if (++saves === 1) {
+            a.log.push({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+            a.start(2, { kind: 'subagent-settled', subagentId: 'child-1' });
+          }
+        }),
+      },
+    });
+    const res = await rc.parkAll('b2', { activity, stopTimeoutMs: 500 });
+    assert.equal(res.ok, true);
+    assert.equal(Boolean(res.takeover), false);
+    assert.equal(a.cancels, 1);
+    await rc.release('b2');
+    assert.deepEqual(a.sent, ['plugin:harness-restart']);
+  }
+});
+
+test('R4-2: next-step steer claimed during initial ledger.save() is captured synchronously before cancel and restored to nextStep ahead of wrapper', async () => {
+  const id = 'late-steer-root';
+  const steerMsg = ownerMsg('late steer during save', 'late-steer-id');
+  const log = [
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'step/start', data: { turn: 1, step: 1 } },
+    { type: 'user/message', surfaceOp: 'append', data: ownerMsg('initial task') },
+  ];
+  let nextStepAtWakeup = [];
+  const a = {
+    id,
+    status: 'running',
+    log,
+    session: { id, header: { id, createdAt: 10 }, inheritedEventCount: 0, get seq() { return log.length; }, eventAt: i => log[i] },
+    inbox: {
+      nextTurn: [],
+      nextStep: [],
+      append(target, msg) {
+        (target === 'next-step' ? this.nextStep : this.nextTurn).push(msg);
+        log.push({ type: 'agent/inbox/spliced', data: { target, start: 0, inserted: [msg] } });
+      },
+      remove(msgId) {
+        for (const [target, arr] of [['next-step', this.nextStep], ['next-turn', this.nextTurn]]) {
+          const idx = arr.findIndex(m => m.id === msgId);
+          if (idx >= 0) {
+            arr.splice(idx, 1);
+            log.push({ type: 'agent/inbox/spliced', data: { target, start: idx, removedCount: 1, inserted: [], outcome: 'canceled' } });
+            return true;
+          }
+        }
+        return false;
+      },
+    },
+    model: { current: () => ({ provider: 'codex', model: 'gpt-6.3-astra' }) },
+    sent: [],
+    cancel(cause, opts = {}) {
+      if (opts.keepInbox && this.status !== 'idle') {
+        // Real returnClaims() puts claimed next-step steer into next-turn!
+        this.inbox.nextTurn.unshift(steerMsg);
+        log.push({ type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, inserted: [steerMsg] } });
+      }
+      this.status = 'idle';
+      log.push({ type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted', reason: cause } } });
+    },
+    followup(m) {
+      if (m.source?.kind === 'plugin:harness-restart') nextStepAtWakeup = this.inbox.nextStep.map(x => x.id);
+      this.sent.push(m.source?.kind);
+    },
+    whenIdle: async () => {},
+    runMaintenance() {},
+  };
+  const store = { batches: { b3: {} } }, shared = {};
+  let saves = 0;
+  const get = k => ({
+    agents: { list: () => [a], get: x => (x === id ? a : undefined) },
+    workspaceRegistry: { archivedSessionIds: [], list: () => [{ id: 'ws', sessionIds: [id] }] },
+    sessions: { flush: async () => true },
+    llm: { listProviders: () => [{ id: 'codex' }] },
+  })[k];
+  const activity = upgradeActivity(get, () => {}, () => {});
+  const rc = restartContinuation({
+    get, shared, signal: new AbortController().signal, warn: () => {}, freezeMessage: m => m, pollMs: 1,
+    ledger: {
+      read: async () => structuredClone(store),
+      change: async cb => cb(store, async () => {
+        if (++saves === 1) {
+          // Step 1 finishes and Step 2 pre-step claims steerMsg WHILE initial ledger.save() is in flight!
+          log.push(
+            { type: 'step/end', data: { turn: 1, step: 1 } },
+            { type: 'agent/inbox/spliced', data: { target: 'next-step', start: 0, inserted: [steerMsg] } },
+            { type: 'agent/inbox/spliced', data: { target: 'next-step', start: 0, removedCount: 1, inserted: [] } },
+          );
+        }
+      }),
+    },
+  });
+  const res = await rc.parkAll('b3', { activity, stopTimeoutMs: 500 });
+  assert.equal(res.ok, true);
+  assert.deepEqual(a.inbox.nextStep.map(m => m.id), [steerMsg.id]);
+  assert.equal(a.inbox.nextTurn.length, 0);
+  await rc.release('b3');
+  assert.deepEqual(a.sent, ['plugin:harness-restart']);
+  assert.deepEqual(nextStepAtWakeup, [steerMsg.id], 'late-claimed steer must be in nextStep ahead of wrapper');
+});
+
+test('R4-3: auto-goal round aborted in pre-step (hadCommittedStep=false) is rearmed via goals.resume without a redundant wrapper', async t => {
+  const h = await setup(t);
+  const goalMsg = {
+    id: 'goal-prestep-msg',
+    role: 'user',
+    source: { kind: 'goal', goalId: 'goal-r43', round: 1 },
+    content: [{ type: 'text', text: 'Continue goal round 1' }],
+  };
+  const goalPeer = makeAgent('goal-prestep-peer', { status: 'running' });
+  // Turn 1 was owner creating goal; Turn 2 is an auto-goal round currently in pre-step (NO step/start yet!)
+  goalPeer.log.push(
+    { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, inserted: [goalMsg] } },
+    { type: 'turn/start', data: { turn: 2 } },
+    { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } },
+  );
+  h.goalsMap.set(goalPeer.id, { id: 'goal-r43', phase: 'active', activation: 'armed', revision: 1, roundsStarted: 0, maxGoalRounds: 10 });
+
+  const origCancel = goalPeer.cancel;
+  goalPeer.cancel = (cause, opts = {}) => {
+    if (opts.keepInbox && goalPeer.status !== 'idle') {
+      goalPeer.inbox.nextTurn.unshift(goalMsg);
+      goalPeer.log.push({ type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, inserted: [goalMsg] } });
+    }
+    const res = origCancel(cause, opts);
+    // Real goal-round-driver pauses synchronously on idle AFTER turn/end!
+    h.services.goals.pause(goalPeer);
+    return res;
+  };
+  h.register(goalPeer);
+
+  const batch = await h.queue([await h.pack('hot-r43')]);
+  assert.equal((await h.settled(batch.id)).status, 'completed');
+  await h.current.settled();
+
+  const liveGoal = h.goalsMap.get(goalPeer.id);
+  assert.equal(liveGoal.phase, 'active', 'pre-step auto-goal must be resumed to active');
+  assert.equal(liveGoal.activation, 'armed', 'pre-step auto-goal must be rearmed');
+  assert.equal(goalPeer.received.length, 0, 'unstarted pre-step auto-goal should rearm directly without redundant wrapper');
+  assert.equal(goalPeer.inbox.nextTurn.some(m => m.id === goalMsg.id), false, 'stale claimed goal reservation removed');
+});
+
+test('R4-4: tray-menu forceCheck detects withdrawal during its own refresh ledger.save() and retries so Q is never resurrected', async () => {
+  const id = 'tray-mid-refresh';
+  const qMsg = ownerMsg('withdraw during refresh save', 'q-mid-refresh');
+  const tMsg = ownerMsg('withdraw before check', 't-mid-refresh');
+  const log = [
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'step/start', data: { turn: 1, step: 1 } },
+    { type: 'user/message', surfaceOp: 'append', data: ownerMsg('prior work') },
+    { type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } },
+  ];
+  const a = {
+    id,
+    status: 'idle',
+    log,
+    session: { id, header: { id, createdAt: 10 }, inheritedEventCount: 0, get seq() { return log.length; }, eventAt: i => log[i] },
+    inbox: {
+      nextTurn: [],
+      nextStep: [],
+      append(target, msg) {
+        (target === 'next-step' ? this.nextStep : this.nextTurn).push(msg);
+        log.push({ type: 'agent/inbox/spliced', data: { target, start: 0, inserted: [msg] } });
+      },
+      remove(msgId) {
+        const idx = this.nextTurn.findIndex(m => m.id === msgId);
+        if (idx < 0) return false;
+        this.nextTurn.splice(idx, 1);
+        log.push({ type: 'agent/inbox/spliced', data: { target: 'next-turn', start: idx, removedCount: 1, inserted: [], outcome: 'canceled' } });
+        return true;
+      },
+    },
+    model: { current: () => ({ provider: 'codex', model: 'gpt-6.3-astra' }) },
+    cancel(_cause, opts = {}) {
+      if (!opts.keepInbox) {
+        const n = this.inbox.nextTurn.length;
+        this.inbox.nextTurn.length = 0;
+        if (n) log.push({ type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: n, inserted: [], outcome: 'canceled' } });
+      }
+    },
+    followup() {},
+    whenIdle: async () => {},
+    runMaintenance() {},
+  };
+  a.inbox.append('next-turn', qMsg);
+  a.inbox.append('next-turn', tMsg);
+
+  const store = { batches: { b4: {} } }, shared = {};
+  let snapshotSaves = 0;
+  let ticketVal = 1;
+  const get = k => ({
+    agents: { list: () => [a], get: x => (x === id ? a : undefined) },
+    workspaceRegistry: { archivedSessionIds: [], list: () => [{ id: 'ws', sessionIds: [id] }] },
+    sessions: { flush: async () => true },
+    llm: { listProviders: () => [{ id: 'codex' }] },
+  })[k];
+  const activity = {
+    sample: async () => ({ active: [], ticket: ticketVal }),
+    restartIdle: () => true,
+    active: () => [],
+    liveJobs: () => [],
+    externalRuns: () => [],
+    releaseSteps() {},
+  };
+  const signal = new AbortController().signal;
+  const rc = restartContinuation({
+    get, shared, signal, warn: () => {}, freezeMessage: m => m, pollMs: 1,
+    ledger: {
+      read: async () => structuredClone(store),
+      change: async cb => cb(store, async () => {
+        if (store.checkpoint?.preservedInboxes) {
+          snapshotSaves++;
+          if (snapshotSaves === 2) {
+            // During the refresh snapshot's own ledger.save(), user withdraws Q!
+            assert.equal(a.inbox.remove(qMsg.id), true);
+            ticketVal++;
+          }
+        }
+      }),
+    },
+  });
+
+  const status = await waitForDesktop({
+    id: 'b4',
+    force: true,
+    get,
+    activity,
+    continuation: rc,
+    signal,
+    valid: () => true,
+    commit: async () => true,
+    invoked: async () => {},
+    desktop: {
+      async restart(check, _sig, invoked) {
+        // Tray menu opens with [Q, T]; user withdraws T to trigger refresh snapshot inside check()!
+        assert.equal(a.inbox.remove(tMsg.id), true);
+        ticketVal++;
+        const ok = await check();
+        assert.equal(ok, true, 'retry loop inside captureExitSnapshot must settle on clean post-withdrawal snapshot');
+        await invoked();
+        return 'requested';
+      },
+    },
+    pollMs: 1,
+    stopTimeoutMs: 500,
+  });
+
+  assert.equal(status, 'requested');
+  assert.equal(a.inbox.nextTurn.length, 0);
+  // On-disk checkpoint must NOT contain Q or T!
+  assert.equal(store.checkpoint?.preservedInboxes ?? undefined, undefined, 'mid-refresh withdrawn Q must NOT remain in preservedInboxes');
+
+  // Simulate Desktop teardown + cold reboot recovery:
+  a.cancel({ kind: 'disposed' }, { keepInbox: false });
+  log.push({ type: 'session/end-seed', data: { inherited: false } });
+  await rc.release('b4', { restarted: true });
+  assert.equal(a.inbox.nextTurn.length, 0, 'withdrawn Q must NEVER resurrect after reboot');
+});
+
+test('R5-1: claimed steer-1 returned to nextStep preserves FIFO order ahead of later steer-2', async () => {
+  const id = 'steer-fifo-root';
+  const steer1 = ownerMsg('first steer', 'steer-1');
+  const steer2 = ownerMsg('second steer', 'steer-2');
+  const log = [
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'step/start', data: { turn: 1, step: 1 } },
+    { type: 'user/message', surfaceOp: 'append', data: ownerMsg('initial') },
+    { type: 'step/end', data: { turn: 1, step: 1 } },
+    { type: 'agent/inbox/spliced', data: { target: 'next-step', start: 0, inserted: [steer1] } },
+    { type: 'agent/inbox/spliced', data: { target: 'next-step', start: 0, removedCount: 1, inserted: [] } },
+  ];
+  const a = {
+    id,
+    status: 'running',
+    log,
+    session: { id, header: { id, createdAt: 10 }, inheritedEventCount: 0, get seq() { return log.length; }, eventAt: i => log[i] },
+    inbox: {
+      nextTurn: [],
+      nextStep: [steer2],
+      append(target, msg) {
+        (target === 'next-step' ? this.nextStep : this.nextTurn).push(msg);
+        log.push({ type: 'agent/inbox/spliced', data: { target, start: 0, inserted: [msg] } });
+      },
+      remove(msgId) {
+        for (const [target, arr] of [['next-step', this.nextStep], ['next-turn', this.nextTurn]]) {
+          const idx = arr.findIndex(m => m.id === msgId);
+          if (idx >= 0) {
+            arr.splice(idx, 1);
+            log.push({ type: 'agent/inbox/spliced', data: { target, start: idx, removedCount: 1, inserted: [], outcome: 'canceled' } });
+            return true;
+          }
+        }
+        return false;
+      },
+    },
+    model: { current: () => ({ provider: 'codex', model: 'gpt-6.3-astra' }) },
+    sent: [],
+    cancel(cause, opts = {}) {
+      if (opts.keepInbox && this.status !== 'idle') {
+        this.inbox.nextTurn.unshift(steer1);
+        log.push({ type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, inserted: [steer1] } });
+      }
+      this.status = 'idle';
+      log.push({ type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted', reason: cause } } });
+    },
+    followup(m) { this.sent.push(m.source?.kind); },
+    whenIdle: async () => {},
+    runMaintenance() {},
+  };
+  const store = { batches: { fifo: {} } }, shared = {};
+  const get = k => ({
+    agents: { list: () => [a], get: x => (x === id ? a : undefined) },
+    workspaceRegistry: { archivedSessionIds: [], list: () => [{ id: 'ws', sessionIds: [id] }] },
+    sessions: { flush: async () => true },
+    llm: { listProviders: () => [{ id: 'codex' }] },
+  })[k];
+  const activity = upgradeActivity(get, () => {}, () => {});
+  const rc = restartContinuation({
+    get, shared, signal: new AbortController().signal, warn: () => {}, freezeMessage: m => m, pollMs: 1,
+    ledger: { read: async () => structuredClone(store), change: async cb => cb(store, async () => {}) },
+  });
+  const res = await rc.parkAll('fifo', { activity, stopTimeoutMs: 500 });
+  assert.equal(res.ok, true);
+  assert.deepEqual(a.inbox.nextStep.map(m => m.id), ['steer-1', 'steer-2'], 'claimed steer-1 must be prepended ahead of steer-2');
+  assert.equal(a.inbox.nextTurn.length, 0);
+});
+
+test('R5-2: real source.kind=schedule delivery aborted in pre-step recovers cleanly on hot-apply AND across Desktop cold restart with lastDelivery verification', async t => {
+  for (const cold of [false, true]) {
+    const schedMsg = { id: `sched-msg-${cold ? 'cold' : 'hot'}`, role: 'user', content: [{ type: 'text', text: 'Scheduled reminder task' }], source: { kind: 'schedule' } };
+    let restarts = 0;
+    let peer;
+    const h = await setup(t, {
+      desktop: cold ? {
+        notify: async () => true,
+        ready: async () => false,
+        async restart(check, _signal, invoked) {
+          assert.equal(await check(), true);
+          await invoked();
+          restarts++;
+          return 'requested';
+        },
+      } : undefined,
+      install: () => ({ changed: true, application: cold ? 'restart-required' : 'applied', stage: 'enable' }),
+    });
+    peer = makeAgent(`sched-prestep-${cold ? 'cold' : 'hot'}`, { status: 'running' });
+    peer.log.length = 0;
+    peer.log.push(
+      { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, inserted: [schedMsg] } },
+      { type: 'turn/start', data: { turn: 1 } },
+      { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } },
+    );
+    const origCancel = peer.cancel;
+    peer.cancel = (cause, opts = {}) => {
+      if (opts.keepInbox && peer.status !== 'idle') {
+        peer.inbox.nextTurn.unshift(schedMsg);
+        peer.log.push({ type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, inserted: [schedMsg] } });
+      }
+      return origCancel(cause, opts);
+    };
+    h.register(peer);
+    h.services.schedule = {
+      catalog: async () => [{
+        record: { id: 'task-1' },
+        status: 'ended',
+        target: { kind: 'session', sessionId: peer.id },
+        lastDelivery: { messageId: schedMsg.id, targetSessionId: peer.id, deliveredAt: new Date().toISOString() },
+      }],
+    };
+
+    const pkg = cold ? `cold-sched-r52` : `hot-sched-r52`;
+    const batch = await h.queue([await h.pack(pkg, '2.0.0')]);
+    if (cold) {
+      await until(() => restarts === 1, Boolean);
+      await h.current.settled();
+      h.current.stop();
+      h.bundles.push({ name: pkg, version: '2.0.0', installed: true, enabled: true, rows: [{ entryId: 'e1', moduleName: pkg }] });
+      peer.cancel({ kind: 'disposed' }, { keepInbox: false });
+      peer.log.push({ type: 'session/end-seed', data: { inherited: false } });
+      h.live.length = 0;
+      const next = h.mount('0.1.26', 'proc-2');
+      await until(() => peer.received.length === 1, Boolean);
+      await next.settled();
+    } else {
+      assert.equal((await h.settled(batch.id)).status, 'completed');
+      await h.current.settled();
+    }
+
+    assert.equal(peer.received.length, 1, `${cold ? 'cold' : 'hot'} pre-step schedule delivery must wake once`);
+    assert.equal(peer.received[0].id, schedMsg.id, 'must wake with exact original schedule delivery id');
+    assert.equal(peer.received[0].source.kind, 'schedule');
+  }
+});
+
+test('R6-1: batched [SCHEDULE REMINDER BATCH] requires ALL schedule_id members active/ended; pausing OR deleting member B blocks replay on both hot-apply and cold restart', async t => {
+  const makeBatchMsg = (id, ids) => ({
+    id,
+    role: 'user',
+    source: { kind: 'schedule' },
+    content: [{
+      type: 'text',
+      text: [
+        '[SCHEDULE REMINDER BATCH]',
+        'This is a scheduled message from the user',
+        `reminders_json: ${JSON.stringify(ids.map(sid => ({ schedule_id: sid, occurrence_at: '2026-12-14T00:00:00.000Z', reminder_prompt: `run ${sid}` })))}`,
+      ].join('\n'),
+    }],
+  });
+
+  for (const mode of ['both-active-cold', 'b-paused-hot', 'b-paused-cold', 'b-deleted-hot', 'b-deleted-cold']) {
+    const cold = mode.endsWith('-cold');
+    const msgId = `batch-${mode}`;
+    const batchMsg = makeBatchMsg(msgId, ['schedule-A', 'schedule-B']);
+    let restarts = 0;
+    let tasks = [];
+    const h = await setup(t, {
+      desktop: cold ? {
+        notify: async () => true,
+        ready: async () => false,
+        async restart(check, _signal, invoked) {
+          assert.equal(await check(), true);
+          await invoked();
+          restarts++;
+          return 'requested';
+        },
+      } : undefined,
+      install() {
+        // Mutate member B while install is in flight (AFTER park, BEFORE recovery)!
+        if (mode.startsWith('b-paused')) tasks[1].status = 'paused';
+        if (mode.startsWith('b-deleted')) tasks = [tasks[0]];
+        return { changed: true, application: cold ? 'restart-required' : 'applied', stage: 'enable' };
+      },
+    });
+    const peer = makeAgent(`batch-peer-${mode}`, { status: 'running' });
+    peer.log.length = 0;
+    peer.log.push(
+      { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, inserted: [batchMsg] } },
+      { type: 'turn/start', data: { turn: 1 } },
+      { type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } },
+    );
+    const origCancel = peer.cancel;
+    peer.cancel = (cause, opts = {}) => {
+      if (opts.keepInbox && peer.status !== 'idle') {
+        peer.inbox.nextTurn.unshift(batchMsg);
+        peer.log.push({ type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, inserted: [batchMsg] } });
+      }
+      return origCancel(cause, opts);
+    };
+    h.register(peer);
+    tasks = [
+      { id: 'schedule-A', status: 'active', target: { kind: 'session', sessionId: peer.id }, lastDelivery: { messageId: msgId, targetSessionId: peer.id } },
+      { id: 'schedule-B', status: 'active', target: { kind: 'session', sessionId: peer.id }, lastDelivery: { messageId: msgId, targetSessionId: peer.id } },
+    ];
+    h.services.schedule = { catalog: async () => tasks.map(x => ({ ...x })) };
+
+    const pkg = `pkg-${mode}`;
+    const batch = await h.queue([await h.pack(pkg, '2.0.0')]);
+    if (cold) {
+      await until(() => restarts === 1, Boolean);
+      await h.current.settled();
+      h.current.stop();
+      h.bundles.push({ name: pkg, version: '2.0.0', installed: true, enabled: true, rows: [{ entryId: 'e1', moduleName: pkg }] });
+      peer.cancel({ kind: 'disposed' }, { keepInbox: false });
+      peer.log.push({ type: 'session/end-seed', data: { inherited: false } });
+      h.live.length = 0;
+      const next = h.mount('0.1.26', 'proc-2');
+      await next.settled();
+    } else {
+      assert.equal((await h.settled(batch.id)).status, 'completed');
+      await h.current.settled();
+    }
+
+    if (mode === 'both-active-cold') {
+      assert.equal(peer.received.length, 1, 'batch with ALL members active must replay once');
+      assert.equal(peer.received[0].id, msgId);
+    } else {
+      assert.equal(peer.received.length, 0, `${mode}: pausing or deleting ANY member of batch must block replay`);
+    }
+  }
+});

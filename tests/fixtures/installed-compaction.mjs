@@ -100,7 +100,7 @@ class Adapter extends llm.LlmAdapter {
     if (queue) {
       yield { type: 'block-start', index: 0, blockType: 'tool-call' };
       yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: llm.ToolCallId('install-1'), name: 'safe_idle_plugin_upgrade',
-        arguments: JSON.stringify({ action: 'install_bundle', paths: [this.upgradeArchive] }) } };
+        arguments: JSON.stringify({ action: 'install_bundle', paths: [this.upgradeArchive], ...(this.upgradeInterrupt !== undefined && { interrupt: this.upgradeInterrupt }) }) } };
     }
     yield { type: 'block-start', index: queue ? 1 : 0, blockType: block.type };
     yield { type: 'block-end', index: queue ? 1 : 0, block };
@@ -876,7 +876,7 @@ test('Desktop handoff waits for its notice and native durability with an offline
   assert.equal(agent.model.current().provider, 'fixture-offline');
   assert.equal(h.ctx.llm.listProviders().some(row => row.id === 'fixture-offline'), false);
   const dispose = await h.mount();
-  const batch = await h.queue(agent);
+  const batch = await h.queue(agent, { interrupt: false });
   try {
     const { id, text } = await within(prompted.promise, 4000);
     assert.equal(id, batch.id);
@@ -1069,7 +1069,7 @@ for (const initiator of ['other session', 'current session']) test(`native upgra
     },
   }));
   const unregister = register(1);
-  if (current) h.adapter.upgradeArchive = h.tarball;
+  if (current) { h.adapter.upgradeArchive = h.tarball; h.adapter.upgradeInterrupt = false; }
   h.adapter.toolSession = other.id;
   h.adapter.toolSteps = 2;
   const otherRequests = () => h.adapter.ordinary.filter(request => request.sessionId === other.id);
@@ -1092,7 +1092,7 @@ for (const initiator of ['other session', 'current session']) test(`native upgra
       queued = JSON.parse(visible(receipt.data.message));
       assert.equal(h.asks.length, 1);
       assert.equal(events(root.session, 'step/end').length, 0);
-    } else queued = await h.queue(root);
+    } else queued = await h.queue(root, { interrupt: false });
     assert.equal(queued.status, 'queued');
     await within(listening);
     assert.equal(h.installs.length, 0);
@@ -1204,7 +1204,7 @@ for (const mode of registryModes) test(`a resumed ${mode} registry step still re
     agent.followup(user('test replacement during generation'));
     await within(started.promise);
     const listening = armed(h.ctx);
-    await h.queue(agent);
+    await h.queue(agent, { interrupt: false });
     await within(listening);
   } finally { finish.resolve(); }
   await within(agent.whenIdle(), 6_000);
@@ -1242,7 +1242,7 @@ test('stopping a parked native turn takes effect before install returns and does
     other.followup(user('stop during the upgrade'));
     await within(start.promise);
     const listening = armed(h.ctx);
-    batch = await h.queue(root);
+    batch = await h.queue(root, { interrupt: false });
     await within(listening);
     finish.resolve();
     await within(installing.promise, 5_000);
@@ -1393,7 +1393,7 @@ test('Desktop: cold native SessionController takes the next step once from JSONL
     const services = { pluginManager: { listBundles: async () => [{ ...bundle }] },
       terminalController: { list: () => [] }, subagents: { waitForTreeWork: async () => false } };
     const engine = createSafeIdleUpgrade({ get: key => services[key] ?? ctx.get(key), on: ctx.on.bind(ctx),
-      desktop, profileDir: dir, dataDir, self: { name: 'test' }, idleQuietMs: 15, pollMs: 5,
+      desktop, profileDir: dir, dataDir, self: { name: 'test' }, idleQuietMs: 15, pollMs: 5, nativeForceRestart: false,
       freezeMessage: llm.freezeMessage, withFileLock, writeFileAtomic });
     return { engine, bundle };
   }
@@ -1460,6 +1460,194 @@ test('Desktop: cold native SessionController takes the next step once from JSONL
     assert.equal((await h.ctx.schedule.catalog())[0].lastDelivery.messageId, deliveries[0]);
     assert.equal(events(agent.session, 'turn/end').at(-1).data.reason.kind, 'completed');
     assert.equal(JSON.parse(await readFile(join(dataDir, 'ledger.json'), 'utf8')).checkpoint, undefined);
+  });
+});
+
+test('Desktop (real DSH 0.3.0-rc.1): default interrupt stops running root and global job, ignores real [SCHEDULE CHANGE], survives real teardown inbox clear and restores queued owner prompt', async t => {
+  const { createSafeIdleUpgrade } = await import('../../safe-idle-upgrade-host.js');
+  const { withFileLock, writeFileAtomic } = await fromDsh('dsh-atomic-write');
+  const dir = await mkdtemp(join(await realpath(tmpdir()), 'dsh-interrupt-real-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dataDir = join(dir, 'data');
+  await mkdir(join(dir, 'package'));
+  await writeFile(join(dir, 'package', 'package.json'), JSON.stringify({
+    name: 'real-cold-pkg', version: '2.0.0', dsh: { bundle: { patch: './cordis.patch.yml' } },
+  }));
+  await writeFile(join(dir, 'package', 'cordis.patch.yml'), '[]\n');
+  await writeFile(join(dir, 'package.json'), '{}');
+  const tarball = join(dir, 'real-cold.tgz');
+  await tar({ cwd: dir, file: tarball, gzip: true }, ['package']);
+
+  const ids = {};
+  let queuedOwnerId;
+  let batchId;
+
+  await t.test('phase 1: real running root, real [SCHEDULE CHANGE], real global job, real teardown', async t => {
+    const h = await collabFixture(t, dir), { ctx, adapter } = h;
+    await ctx.plugin((await fromDsh('dsh-jobs-local')).default);
+    await ctx.plugin((await fromDsh('dsh-schedule')).default);
+    const restarted = Promise.withResolvers();
+    const working = Promise.withResolvers();
+    const releaseTool = Promise.withResolvers();
+    const jobDone = Promise.withResolvers();
+    const bundles = [{ name: 'real-cold-pkg', version: '1.0.0', installed: true, enabled: true }];
+    const services = {
+      pluginManager: {
+        listBundles: async () => bundles,
+        listPlugins: async () => [{ entryId: 'e1', moduleName: 'real-cold-pkg', enabled: true, fiberPhase: 'active' }],
+        async installBundle() {
+          bundles[0] = { name: 'real-cold-pkg', version: '2.0.0', installed: true, enabled: true, rows: [{ entryId: 'e1', moduleName: 'real-cold-pkg' }] };
+          return { changed: true, application: 'restart-required', stage: 'enable', target: 'real-cold-pkg' };
+        },
+      },
+      terminalController: { list: () => [] },
+      subagents: { waitForTreeWork: async () => false },
+    };
+    const engine = createSafeIdleUpgrade({
+      get: key => services[key] ?? ctx.get(key),
+      on: ctx.on.bind(ctx),
+      runId: 'real-proc-1',
+      desktop: {
+        notify: (_id, _text, signal) => delay(10_000, false, { signal }).catch(() => false), // hidden window
+        ready: async () => false, // unsent draft must not block force mode
+        async restart(check, _signal, invoked) {
+          assert.equal(await check(), true);
+          await invoked();
+          restarted.resolve();
+          return 'requested';
+        },
+      },
+      profileDir: dir, dataDir, self: { name: 'test', version: '0.1.26' },
+      idleQuietMs: 15, stopGraceMs: 0, pollMs: 5, reportWaitMs: 5_000,
+      approveEscalation: async () => 'danger-full-access',
+      freezeMessage: llm.freezeMessage, withFileLock, writeFileAtomic,
+    });
+    t.after(() => engine.dispose());
+
+    const initiator = ctx.agents.get((await ctx.sessionController.create({ workspaceId: h.ws.id, agentPreset: 'fixture' })).sessionId);
+    const runningRoot = ctx.agents.get((await ctx.sessionController.create({ workspaceId: h.ws.id, agentPreset: 'fixture' })).sessionId);
+    const scheduleIdleRoot = ctx.agents.get((await ctx.sessionController.create({ workspaceId: h.ws.id, agentPreset: 'fixture' })).sessionId);
+    const lastIdleRoot = ctx.agents.get((await ctx.sessionController.create({ workspaceId: h.ws.id, agentPreset: 'fixture' })).sessionId);
+    ids.initiator = initiator.id;
+    ids.running = runningRoot.id;
+    ids.scheduleIdle = scheduleIdleRoot.id;
+    ids.lastIdle = lastIdleRoot.id;
+
+    // Create and delete a real schedule targeting scheduleIdleRoot so real dsh-schedule injects [SCHEDULE CHANGE] into its inbox.nextStep!
+    await send(ctx, scheduleIdleRoot, 'setup');
+    const task = await ctx.schedule.create({
+      title: 'Old Task', prompt: 'noop', timing: { kind: 'after', after_seconds: 3600 },
+      target: { kind: 'session', sessionId: scheduleIdleRoot.id },
+    }, scheduleIdleRoot.id);
+    await ctx.schedule.edit({ id: task.id, action: 'delete' }, initiator.id);
+    await eventually(() => scheduleIdleRoot.inbox.nextStep.length, n => n === 1);
+
+    // Register a real UNOWNED global job in dsh-jobs-local!
+    const detachController = ctx.jobs.attachController('fixture');
+    t.after(detachController);
+    const globalJobId = ctx.jobs.start({
+      kind: 'bash',
+      label: 'global bg job',
+      run() {
+        return {
+          done: jobDone.promise,
+          cancel() { jobDone.resolve({ status: 'killed', exitCode: 1 }); },
+        };
+      },
+    });
+    assert.ok(globalJobId);
+
+    ctx.tools.register(tools.defineTool({
+      name: 'read_fixture', description: 'slow tool', parameters: {},
+      output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
+      async execute(_args, exec) {
+        working.resolve();
+        await Promise.race([releaseTool.promise, new Promise(r => exec.signal.addEventListener('abort', r, { once: true }))]);
+        return 'partial';
+      },
+    }));
+    adapter.toolSession = runningRoot.id;
+    adapter.toolSteps = 2;
+
+    try {
+      const firstPrompt = user('active running work');
+      runningRoot.followup(firstPrompt);
+      await within(working.promise, 3_000);
+      // Queue a real owner follow-up message while runningRoot is mid-tool!
+      const queuedOwner = user('queued owner message across restart');
+      queuedOwnerId = queuedOwner.id;
+      runningRoot.followup(queuedOwner);
+      assert.equal(runningRoot.inbox.nextTurn.some(m => m.id === queuedOwnerId), true);
+
+      // Call safe_idle_plugin_upgrade with DEFAULT interrupt (omitted -> true)!
+      const queued = await engine.execute(
+        { action: 'install_bundle', paths: [tarball], waitTimeoutMs: 4_000 },
+        { agent: initiator, callId: llm.ToolCallId('real-upgrade'), signal: new AbortController().signal },
+      );
+      batchId = queued.id;
+      await within(restarted.promise, 4_000);
+      await within(runningRoot.whenIdle(), 3_000);
+
+      // Verify ledger contains ZERO private prompt text
+      const ledgerRaw = await readFile(join(dataDir, 'ledger.json'), 'utf8');
+      assert.doesNotMatch(ledgerRaw, /queued owner message across restart/);
+      assert.equal(JSON.parse(ledgerRaw).checkpoint.rows.map(r => r.id).join(','), runningRoot.id);
+    } finally {
+      releaseTool.resolve();
+      jobDone.resolve();
+    }
+
+    // Real dsh-agent-loop teardown via ctx.fiber.dispose() runs cancel({ kind: 'disposed' }, { keepInbox: false })!
+    engine.dispose();
+    await ctx.fiber.dispose();
+    assert.equal(runningRoot.inbox.nextTurn.length, 0, 'real dsh-agent-loop teardown must have cleared inbox');
+  });
+
+  await t.test('phase 2: fresh process restores from real JSONL, recovers continuation AND queued owner message without waking idle roots', async t => {
+    const h = await collabFixture(t, dir), { ctx, adapter } = h;
+    await ctx.plugin((await fromDsh('dsh-jobs-local')).default);
+    await ctx.plugin((await fromDsh('dsh-schedule')).default);
+    const bundles = [{ name: 'real-cold-pkg', version: '2.0.0', installed: true, enabled: true, rows: [{ entryId: 'e1', moduleName: 'real-cold-pkg' }] }];
+    const services = {
+      pluginManager: {
+        listBundles: async () => bundles,
+        listPlugins: async () => [{ entryId: 'e1', moduleName: 'real-cold-pkg', enabled: true, fiberPhase: 'active' }],
+      },
+      terminalController: { list: () => [] },
+      subagents: { waitForTreeWork: async () => false },
+    };
+    const engine = createSafeIdleUpgrade({
+      get: key => services[key] ?? ctx.get(key),
+      on: ctx.on.bind(ctx),
+      runId: 'real-proc-2',
+      desktop: { notify: assert.fail, ready: assert.fail, restart: assert.fail },
+      profileDir: dir, dataDir, self: { name: 'test', version: '0.1.26' },
+      idleQuietMs: 15, stopGraceMs: 0, pollMs: 5,
+      freezeMessage: llm.freezeMessage, withFileLock, writeFileAtomic,
+    });
+    t.after(() => engine.dispose());
+    await within(engine.settled(), 8_000);
+
+    const restored = ctx.agents.get(ids.running);
+    assert.ok(restored, 'stopped root must be resolved and resumed after restart');
+    await within(restored.whenIdle(), 5_000);
+
+    // Unrelated idle roots (scheduleIdle with [SCHEDULE CHANGE], lastIdle after global unowned job) must NOT be woken!
+    assert.equal(ctx.agents.get(ids.scheduleIdle), undefined, 'idle root with [SCHEDULE CHANGE] must NOT be woken');
+    assert.equal(ctx.agents.get(ids.lastIdle), undefined, 'unrelated last idle root must NOT be woken by global job');
+
+    const userEvents = events(restored.session, 'user/message');
+    assert.ok(userEvents.some(e => e.data.source?.kind === 'plugin:harness-restart'), 'continuation followup must be admitted');
+    assert.ok(userEvents.some(e => e.data.id === queuedOwnerId), 'queued owner message wiped by real Desktop teardown must be restored and admitted');
+    assert.equal(JSON.parse(await readFile(join(dataDir, 'ledger.json'), 'utf8')).checkpoint, undefined);
+
+    const resolvedInit = await ctx.sessionController.resolveAgent(ids.initiator);
+    const verified = await engine.execute(
+      { action: 'status', id: batchId },
+      { agent: resolvedInit.agent, callId: llm.ToolCallId('st'), signal: new AbortController().signal },
+    );
+    assert.equal(verified.status, 'completed');
+    assert.equal(verified.restart.status, 'verified');
   });
 });
 

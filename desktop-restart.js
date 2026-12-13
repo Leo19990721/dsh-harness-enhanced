@@ -135,33 +135,69 @@ export function watchNativeUpdates({ on, get, shared, dispatch, signal, managed,
   const versions = shared.versions ??= inventory().catch(error => {
     warn('Desktop restart: initial inventory unavailable', error); return new Map();
   });
-  let pending;
-  const saved = new Map();
+  // Persist pending external market updates across self-upgrade HMR reloads so
+  // an update waiting behind a managed batch (or mid-validation) is resumed.
+  const saved = shared.nativeSaved ??= new Map();
+  const pendingValidation = shared.nativePending ??= new Map();
+  function startRunner(opId) {
+    if (signal.aborted || !saved.size) return;
+    if (shared.nativeRunner && !shared.nativeRunner.signal.aborted) return;
+    const token = randomUUID();
+    shared.nativeRunner = { token, id: opId, signal };
+    // Never make plugin-manager event delivery wait for a running chat.
+    dispatch(() => run(opId, saved)).catch(error => {
+      if (!signal.aborted) warn('Desktop restart: aborted', error);
+    }).finally(() => {
+      if (shared.nativeRunner?.token === token) delete shared.nativeRunner;
+      // Preserve pending entries if unloaded by HMR so the replacement fiber takes over.
+      if (!signal.aborted && !shared.nativeRunner) saved.clear();
+    });
+  }
+  async function validateAndQueue(target, version, opId) {
+    const known = await versions;
+    try {
+      const row = (await get('pluginManager').listBundles()).find(entry => entry.name === target);
+      if (signal.aborted) return;
+      if (!row?.installed || !row.enabled || row.error || row.version !== version || await managed(target, version)
+          || known.get(target) !== version || signal.aborted) {
+        if (!signal.aborted && pendingValidation.get(target)?.version === version) pendingValidation.delete(target);
+        return;
+      }
+      if (pendingValidation.get(target)?.version === version) pendingValidation.delete(target);
+      saved.set(row.name, row.version);
+      startRunner(opId);
+    } catch (error) {
+      if (!signal.aborted) {
+        if (pendingValidation.get(target)?.version === version) pendingValidation.delete(target);
+        warn('Desktop restart: native update could not be confirmed', error);
+      }
+    }
+  }
   on('plugin-manager/operation', async op => {
     if (op.phase !== 'settled' || !op.target) return;
     const known = await versions;
     const previous = known.get(op.target);
-    if (op.changed && (op.reason === 'remove' || op.reason === 'install' || op.enabled === false)) saved.delete(op.target);
+    if (op.changed && (op.reason === 'remove' || op.reason === 'install' || op.enabled === false)) {
+      saved.delete(op.target);
+      pendingValidation.delete(op.target);
+    }
     if (op.reason !== 'install' || !op.version) return;
     if (op.application === 'applied' || op.application === 'restart-required') known.set(op.target, op.version);
     if (signal.aborted || op.application !== 'restart-required' || !op.changed || !previous || previous === op.version) return;
-    try {
-      const row = (await get('pluginManager').listBundles()).find(entry => entry.name === op.target);
-      if (!row?.installed || !row.enabled || row.error || row.version !== op.version || await managed()
-          || known.get(op.target) !== op.version || signal.aborted) return;
-      saved.set(row.name, row.version);
-      if (pending) return;
-      // Never make plugin-manager event delivery wait for a running chat.
-      pending = dispatch(() => run(op.id, saved)).catch(error => {
-        if (!signal.aborted) warn('Desktop restart: aborted', error);
-      }).finally(() => { pending = undefined; saved.clear(); });
-    } catch (error) { if (!signal.aborted) warn('Desktop restart: native update could not be confirmed', error); }
+    pendingValidation.set(op.target, { version: op.version, opId: op.id });
+    await validateAndQueue(op.target, op.version, op.id);
   }, { global: true });
+  for (const [target, { version, opId }] of [...pendingValidation.entries()]) {
+    void validateAndQueue(target, version, opId);
+  }
+  if (saved.size > 0 && (!shared.nativeRunner || shared.nativeRunner.signal.aborted)) {
+    startRunner(randomUUID());
+  }
 }
 
 export async function waitForDesktop({ desktop, activity, continuation, get, id, rootId, signal, valid,
-  commit, invoked, idleQuietMs, pollMs }) {
-  let quietFrom, ticket, rows = [];
+  commit, invoked, idleQuietMs, pollMs, force = true, stopTimeoutMs = 15_000 }) {
+  let quietFrom, ticket, rows = [], finalStatus;
   const current = () => !signal.aborted && valid() && activity.restartIdle(ticket)
     && continuation.stopped(rows);
   const check = async () => {
@@ -171,11 +207,91 @@ export async function waitForDesktop({ desktop, activity, continuation, get, id,
   };
   async function flush() {
     const sessions = get('sessions');
-    const writes = get('agents').list().map(agent => sessions.flush(agent.session));
-    const results = await observeUntil(Promise.all(writes), AbortSignal.any([signal, AbortSignal.timeout(5000)]));
-    return results.every(ok => ok === true);
+    const writes = get('agents').list().map(agent => Promise.resolve().then(() => sessions.flush(agent.session)));
+    try {
+      const results = await observeUntil(Promise.all(writes), AbortSignal.any([signal, AbortSignal.timeout(5000)]));
+      return results.every(ok => ok === true);
+    } catch {
+      signal.throwIfAborted();
+      return false;
+    }
   }
   try {
+    if (force) {
+      let exitTicket;
+      let exitState = new Map();
+      const captureState = () => new Map(get('agents').list().map(a => [
+        a.id,
+        `${a.session.seq}|${(a.inbox?.nextStep ?? []).map(m => m?.id).join(',')}|${(a.inbox?.nextTurn ?? []).map(m => m?.id).join(',')}`,
+      ]));
+      const statesEqual = (a, b) => a.size === b.size && [...a].every(([k, v]) => b.get(k) === v);
+      const stateChanged = () => !statesEqual(exitState, captureState());
+      const captureExitSnapshot = async () => {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          if (signal.aborted || !valid()) return { ok: false };
+          if (!await flush()) return { ok: false, unconfirmed: true };
+          const snapSample = await activity.sample(signal, { force: true });
+          if (snapSample.active.length || snapSample.ticket === undefined || !activity.restartIdle(snapSample.ticket, { force: true })) {
+            return { ok: false };
+          }
+          const beforeState = captureState();
+          await continuation.snapshotPreQuitInboxes?.(id);
+          // Re-verify AFTER ledger.save(): if ANY queue/seq or activity ticket
+          // changed while snapshotPreQuitInboxes awaited disk I/O, the on-disk
+          // snapshot is stale — retry cleanly or fail closed rather than Quit.
+          const afterState = captureState();
+          const afterSample = await activity.sample(signal, { force: true });
+          if (afterSample.active.length || afterSample.ticket === undefined || !activity.restartIdle(afterSample.ticket, { force: true })) {
+            return { ok: false };
+          }
+          if (afterSample.ticket === snapSample.ticket && statesEqual(beforeState, afterState)) {
+            exitTicket = afterSample.ticket;
+            exitState = beforeState;
+            return { ok: true };
+          }
+        }
+        return { ok: false };
+      };
+      const forceCheck = async () => {
+        if (signal.aborted || !valid()) return false;
+        const latest = await activity.sample(signal, { force: true });
+        if (latest.active.length || latest.ticket === undefined || !activity.restartIdle(latest.ticket, { force: true })) return false;
+        if (latest.ticket !== exitTicket || stateChanged()) {
+          // A queue withdrawal/edit occurred while the tray menu opened: flush
+          // and refresh the exit-boundary inbox snapshot before allowing Quit!
+          const refreshed = await captureExitSnapshot();
+          if (!refreshed.ok) return false;
+        }
+        return true;
+      };
+      while (valid()) {
+        signal.throwIfAborted();
+        const parked = await continuation.parkAll(id, { activity, stopTimeoutMs, valid });
+        if (parked?.takeover) { finalStatus = 'interrupted'; return finalStatus; }
+        if (parked?.unconfirmed) { finalStatus = 'unconfirmed'; return finalStatus; }
+        if (!parked?.ok) {
+          if (!valid()) break;
+          await delay(pollMs, undefined, { signal });
+          continue;
+        }
+        const snapped = await captureExitSnapshot();
+        if (snapped.unconfirmed) { finalStatus = 'unconfirmed'; return finalStatus; }
+        if (!snapped.ok) {
+          await delay(pollMs, undefined, { signal });
+          continue;
+        }
+        if (!await commit()) { finalStatus = 'cancelled'; return finalStatus; }
+        if (!await forceCheck()) { finalStatus = 'interrupted'; return finalStatus; }
+        let acknowledged = false;
+        const status = await desktop.restart(forceCheck, signal, async () => {
+          await invoked?.(); acknowledged = true;
+        });
+        finalStatus = status === 'requested' && !acknowledged ? 'helper_failed' : status;
+        return finalStatus;
+      }
+      finalStatus = 'expired';
+      return finalStatus;
+    }
     while (valid()) {
       signal.throwIfAborted();
       const sample = await activity.sample(signal);
@@ -197,36 +313,39 @@ export async function waitForDesktop({ desktop, activity, continuation, get, id,
           }
           // Flush before ending the old turns and again with the exact hook
           // closers. Once anyone stops, abandon a lost window rather than loop.
-          if (!await flush()) return 'unconfirmed';
-          if ((await activity.sample(signal)).ticket !== ticket || !unchanged()) return 'interrupted';
-          if (!await continuation.park(id, planned, unchanged)) return 'interrupted';
+          if (!await flush()) { finalStatus = 'unconfirmed'; return finalStatus; }
+          if ((await activity.sample(signal)).ticket !== ticket || !unchanged()) { finalStatus = 'interrupted'; return finalStatus; }
+          if (!await continuation.park(id, planned, unchanged)) { finalStatus = 'interrupted'; return finalStatus; }
           rows = planned;
           activity.releaseSteps(id);
           ticket = (await activity.sample(signal)).ticket;
           // Give the client the same quiet window to observe the new idle
           // statuses. From here on, no running row is exempt from the probe.
-          if (!current()) return 'interrupted';
+          if (!current()) { finalStatus = 'interrupted'; return finalStatus; }
         } else if (!await check()) continue;
         await delay(idleQuietMs, undefined, { signal });
         if (current()) {
-          if (!await flush()) return 'unconfirmed';
+          if (!await flush()) { finalStatus = 'unconfirmed'; return finalStatus; }
           if (await check()) {
-            if (!await commit()) return 'cancelled';
-            if (!current()) return 'interrupted';
+            await continuation.snapshotPreQuitInboxes?.(id);
+            if (!await commit()) { finalStatus = 'cancelled'; return finalStatus; }
+            if (!current()) { finalStatus = 'interrupted'; return finalStatus; }
             let acknowledged = false;
             const status = await desktop.restart(check, signal, async () => {
               await invoked?.(); acknowledged = true;
             });
-            return status === 'requested' && !acknowledged ? 'helper_failed' : status;
+            finalStatus = status === 'requested' && !acknowledged ? 'helper_failed' : status;
+            return finalStatus;
           }
         }
-        if (rows.length) return 'interrupted';
+        if (rows.length) { finalStatus = 'interrupted'; return finalStatus; }
       }
       await delay(pollMs, undefined, { signal });
     }
-    return 'expired';
+    finalStatus = 'expired';
+    return finalStatus;
   } finally {
     activity.releaseSteps(id);
-    await continuation.release(id);
+    if (finalStatus !== 'requested') await continuation.release(id, { outcome: finalStatus, restarted: false });
   }
 }

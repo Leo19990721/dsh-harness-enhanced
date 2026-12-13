@@ -49,7 +49,8 @@ function agent(id, options = {}) {
   return self;
 }
 
-async function setup(t, { install, previous = [], root = agent('root'), quiet = 20, installWaitMs, flush = () => true, desktop } = {}) {
+async function setup(t, { install, previous = [], root = agent('root'), quiet = 20, installWaitMs, flush = () => true, desktop,
+  nativeForceRestart = false, defaultInterrupt = false } = {}) {
   const dir = await mkdtemp(join(await realpath(tmpdir()), 'dsh-safe-idle-'));
   const dataDir = join(dir, 'data');
   const profileManifest = join(dir, 'package.json');
@@ -94,6 +95,7 @@ async function setup(t, { install, previous = [], root = agent('root'), quiet = 
       get: name => services[name], dataDir, profileDir: dir, self: { name: self, version }, runId,
       on(name, fn) { const off = on(name, fn); owned.push(off); return off; },
       desktop: desktop && { async notify(id, text) { notices.push({ id, text }); return true; }, ...desktop }, idleQuietMs: quiet, installWaitMs,
+      nativeForceRestart, stopGraceMs: 0,
       approveEscalation: async ({ effectiveMode }) => { assert.equal(effectiveMode, 'danger-full-access'); return effectiveMode; },
       freezeMessage: message => Object.freeze(structuredClone(message)),
       async writeFileAtomic(file, data) {
@@ -156,7 +158,7 @@ async function setup(t, { install, previous = [], root = agent('root'), quiet = 
     caller.ctx ??= { get: key => services[key] };
     return { agent: caller, callId: 'call', signal: new AbortController().signal };
   };
-  const queue = (paths, overrides, engine = current, caller = root) => engine.execute({ action: 'install_bundle', paths, ...overrides }, exec(caller));
+  const queue = (paths, overrides, engine = current, caller = root) => engine.execute({ action: 'install_bundle', paths, interrupt: defaultInterrupt, ...overrides }, exec(caller));
   const status = (id, engine = current, caller = root) => engine.execute({ action: 'status', ...(id !== undefined && { id }), includeActive: true }, exec(caller));
   const settled = (id, engine = current) => until(() => status(id, engine), b => !!b.report && !['pending', 'sending'].includes(b.report.status) && b.report.reason !== 'flush_pending');
   return { dir, dataDir, current, mount, root, live, bundles, calls, services, emit, pack, exec, queue, status, settled,

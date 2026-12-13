@@ -6,10 +6,25 @@ const REMOTE_REASONS = new Map([
   ['user-questions/request', 'question_pending'],
 ]);
 
-function* ownEventsBackwards(session) {
+export function* ownEventsBackwards(session) {
   // Session.seq is the next append position, unlike SessionQuery.cursor.
   for (let seq = session.seq - 1; seq >= session.inheritedEventCount; seq--) yield session.eventAt(seq);
 }
+
+export function isScheduleChangeNotice(message) {
+  return message?.source?.kind === 'schedule'
+    && Array.isArray(message.content)
+    && message.content.length === 1
+    && message.content[0]?.type === 'text'
+    && typeof message.content[0].text === 'string'
+    && message.content[0].text.startsWith('[SCHEDULE CHANGE]\n');
+}
+
+export function isPassiveInboxMessage(message) {
+  return isScheduleChangeNotice(message) || message?.source?.kind === 'working-directory';
+}
+
+const hasActiveInbox = queue => Array.isArray(queue) && queue.some(message => !isPassiveInboxMessage(message));
 
 export function isReportTurn(session) {
   let receipt = false;
@@ -23,12 +38,12 @@ export function isReportTurn(session) {
 
 // Native stop can keep the inbox. A wake that can execute again changes the
 // Agent to running synchronously (or is held by native maintenance).
-function stoppedWithInbox(session) {
+export function stoppedWithInbox(session) {
   for (const event of ownEventsBackwards(session)) {
     if (event.type === 'turn/start') return false;
     if (event.type === 'turn/end') {
       const { reason } = event.data;
-      return reason.kind === 'aborted' && ['user', 'parent', 'disposed'].includes(reason.reason.kind);
+      return reason?.kind === 'aborted' && ['user', 'parent', 'disposed', 'hook'].includes(reason.reason?.kind);
     }
   }
   return false;
@@ -218,19 +233,28 @@ export function upgradeActivity(get, on, warn) {
 
   on('agent/status', ({ status }) => { if (status === 'running') pulse(); }, { global: true });
   on('schedule/changed', pulse, { global: true });
-  const management = new Set();
+  const managementActive = new Set();
+  const managementUnknown = new Set();
   on('plugin-manager/operation', ({ id, phase }) => {
-    if (phase === 'settled') management.delete(id);
-    else management.add(id);
+    if (phase === 'settled') {
+      managementActive.delete(id);
+      managementUnknown.delete(id);
+    } else if (phase === 'unknown') {
+      managementActive.delete(id);
+      managementUnknown.add(id);
+    } else {
+      managementUnknown.delete(id);
+      managementActive.add(id);
+    }
     pulse();
   }, { global: true });
   get('sessionProjections')?.onChanged?.((_session, key, value) => {
     if (key === 'userQuestions' && value.active.some(question => question.state === 'continued')) pulse();
   });
-  for (const name of ['agent/inbox/inserted', 'agent/created', 'agent/disposed', 'workspace/session-archived', 'workspace/session-unarchiving']) {
+  for (const name of ['agent/inbox/inserted', 'agent/inbox/discarded', 'agent/created', 'agent/disposed', 'workspace/session-archived', 'workspace/session-unarchiving']) {
     on(name, pulse, { global: true });
   }
-  on('subagent/start', ({ local, runId, parentSessionId }) => {
+  on('subagent/start', ({ local, runId, parentSessionId, id }) => {
     pulse();
     if (local !== false) return;
     // parentSessionId names the durable creator, not necessarily the tree
@@ -241,7 +265,7 @@ export function upgradeActivity(get, on, warn) {
       const creator = get('agents').get(parentSessionId);
       if (creator) owner = get('agents').get(rootOf(creator, get));
     } catch { /* An unknown owner blocks installation, but no root may be frozen. */ }
-    external.set(runId, owner);
+    external.set(runId, { runId, id, owner });
   }, { global: true });
   on('subagent/end', ({ runId }) => { external.delete(runId); pulse(); }, { global: true });
   for (const event of REMOTE_REASONS.keys()) {
@@ -255,7 +279,39 @@ export function upgradeActivity(get, on, warn) {
     } else if (type === 'settled' || type === 'removed') observedJobs.delete(job.id);
   });
 
-  function scan(roster, held) {
+  function collectLiveJobs(roster = agents()) {
+    const jobs = get('jobs');
+    const liveJobs = new Map(observedJobs);
+    const unowned = new Set();
+    if (typeof jobs?.list === 'function') {
+      for (const job of jobs.list(undefined)) {
+        if (job.status === 'running' || job.status === 'stopping') {
+          if (job.owner === undefined) unowned.add(job.id);
+          liveJobs.set(job.id, { id: job.id, status: job.status, owner: job.owner });
+        }
+      }
+      for (const agent of roster) {
+        for (const job of jobs.list(agent.id)) {
+          if (job.status === 'running' || job.status === 'stopping') {
+            const owner = job.owner !== undefined ? job.owner : (unowned.has(job.id) ? undefined : agent.id);
+            liveJobs.set(job.id, { id: job.id, status: job.status, owner });
+          }
+        }
+      }
+    }
+    return [...liveJobs.values()];
+  }
+
+  function hasBlockingInbox(agent) {
+    const { nextTurn, nextStep } = agent.inbox;
+    const activeTurn = hasActiveInbox(nextTurn);
+    const activeStep = hasActiveInbox(nextStep);
+    if (!activeTurn && !activeStep) return { nextTurn: false, nextStep: false };
+    const stopped = agent.status === 'idle' && stoppedWithInbox(agent.session);
+    return { nextTurn: !stopped && activeTurn, nextStep: !stopped && activeStep };
+  }
+
+  function scan(roster, held, { force = false } = {}) {
     const rows = [];
     const add = (reason, sessionId, agentId) => rows.push({ reason, ...(sessionId && { sessionId }), ...(agentId && { agentId }) });
     const archived = new Set(get('workspaceRegistry')?.archivedSessionIds);
@@ -265,13 +321,11 @@ export function upgradeActivity(get, on, warn) {
       if (!waiting && agent.status !== 'idle') add('agent_busy', agent.id);
       const parked = archived.size && [...ancestry(agent, get)].some(header => archived.has(header.id));
       if (!parked) {
-        const { nextTurn, nextStep } = agent.inbox;
-        const stopped = (nextTurn.length || nextStep.length) && agent.status === 'idle'
-          && agent.session.header.origin === 'subagent' && stoppedWithInbox(agent.session);
-        if (!waiting && !stopped && nextTurn.length) add('inbox_next_turn', agent.id);
-        if (!waiting && !stopped && nextStep.length) add('inbox_next_step', agent.id);
+        const inbox = hasBlockingInbox(agent);
+        if (!waiting && inbox.nextTurn) add('inbox_next_turn', agent.id);
+        if (!waiting && inbox.nextStep) add('inbox_next_step', agent.id);
         const reason = questionBlocker(projections, agent.session);
-        if (reason) add(reason, agent.id);
+        if (reason && !(force && reason === 'question_continued')) add(reason, agent.id);
       }
       if (typeof agent.runMaintenance !== 'function') add('agent_maintenance_unavailable', agent.id);
       if (agent.status === 'idle' && !held?.has(agent)) {
@@ -283,17 +337,8 @@ export function upgradeActivity(get, on, warn) {
       if (tree === 'pending') add('subagent_work', agent.id);
       if (tree === 'failed') add('subagent_check_failed', agent.id);
     }
-    for (const owner of external.values()) add('subagent_work', roster.includes(owner) ? owner.id : undefined);
-    const jobs = get('jobs');
-    const liveJobs = new Map(observedJobs);
-    if (typeof jobs?.list === 'function') {
-      for (const id of [undefined, ...roster.map(agent => agent.id)]) {
-        for (const job of jobs.list(id)) {
-          if (job.status === 'running' || job.status === 'stopping') liveJobs.set(job.id, { status: job.status, owner: job.owner ?? id });
-        }
-      }
-    }
-    for (const job of liveJobs.values()) add(`job_${job.status}`, job.owner);
+    for (const { owner } of external.values()) add('subagent_work', roster.includes(owner) ? owner.id : undefined);
+    for (const job of collectLiveJobs(roster)) add(`job_${job.status}`, job.owner);
     for (const event of get('typertGateway')?.getPendingRemoteEvents?.() ?? []) {
       const reason = REMOTE_REASONS.get(event.event);
       if (reason) add(reason, undefined, typeof event.agentId === 'string' ? event.agentId : undefined);
@@ -311,7 +356,7 @@ export function upgradeActivity(get, on, warn) {
     );
   }
 
-  async function sample(signal) {
+  async function sample(signal, options) {
     const roster = agents();
     const subagents = get('subagents');
     const epoch = revision;
@@ -325,10 +370,10 @@ export function upgradeActivity(get, on, warn) {
     // await ongoing work; one checkpoint distinguishes it from an idle probe.
     await checkpoint(undefined, { signal });
     const latest = agents();
-    return { roster: latest, active: scan(latest), ticket: epoch === revision && latest.every(agent => roster.includes(agent)) ? revision : undefined };
+    return { roster: latest, active: scan(latest, undefined, options), ticket: epoch === revision && latest.every(agent => roster.includes(agent)) ? revision : undefined };
   }
 
-  async function claim(ticket, lifetime, operation) {
+  async function claim(ticket, lifetime, operation, options) {
     if (ticket !== revision) return;
     const release = new AbortController();
     const maintenance = AbortSignal.any([lifetime, release.signal]);
@@ -367,13 +412,13 @@ export function upgradeActivity(get, on, warn) {
         async admit(signal, deadline, action) {
           // Join known work after persisting intent, before our own holds can
           // make the native subagent tree probe wait on us.
-          const current = await sample(signal);
+          const current = await sample(signal, options);
           if (signal.aborted || current.ticket !== ticket || current.active.length) return;
           // A parked continuation already owns its running phase; native
           // runMaintenance is exclusively for agents between turns.
           for (const agent of current.roster) if (!paused.has(agent) && !reserve(agent)) return;
           const latest = agents();
-          const blockers = scan(latest, held);
+          const blockers = scan(latest, held, options);
           if (maintenance.aborted || signal.aborted || Date.now() >= deadline || ticket !== revision
             || latest.length !== current.roster.length || latest.some(agent => !held.has(agent) && !paused.has(agent)) || blockers.length) return;
           // No await after the final check. Only this roster is held: an
@@ -392,22 +437,30 @@ export function upgradeActivity(get, on, warn) {
     }
   }
 
-  // A parked step, archived inbox or a manually stopped child with pending
-  // input is safe for an install, but not for closing the Desktop process.
-  function safeRoster(roster) {
-    const terminals = get('terminalController');
+  // A parked step, archived inbox or a manually stopped session with pending
+  // input is safe for an install; in conservative restart mode we also require
+  // no running terminals or non-passive unstopped inboxes.
+  function safeRoster(roster, { force = false } = {}) {
+    if (activeHolds || managementActive.size || (!force && managementUnknown.size)) return false;
     const projections = get('sessionProjections');
-    return !activeHolds && !management.size && typeof get('jobs')?.list === 'function' && typeof terminals?.list === 'function'
+    if (force) {
+      return roster.every(agent => agent.status === 'idle' && !hasBlockingInbox(agent).nextTurn && !hasBlockingInbox(agent).nextStep);
+    }
+    const terminals = get('terminalController');
+    return typeof get('jobs')?.list === 'function' && typeof terminals?.list === 'function'
       && typeof get('typertGateway')?.getPendingRemoteEvents === 'function'
       && typeof get('subagents')?.waitForTreeWork === 'function' && typeof (projections?.getProjections ?? projections?.snapshot) === 'function'
-      && roster.every(agent => !agent.inbox.nextTurn.length && !agent.inbox.nextStep.length
-        && !terminals.list(agent.id).some(terminal => terminal.state === 'running')
-        && !questionBlocker(projections, agent.session));
+      && roster.every(agent => {
+        const inbox = hasBlockingInbox(agent);
+        return !inbox.nextTurn && !inbox.nextStep
+          && !terminals.list(agent.id).some(terminal => terminal.state === 'running')
+          && !questionBlocker(projections, agent.session);
+      });
   }
-  function restartSteps(ticket) {
+  function restartSteps(ticket, { force = false } = {}) {
     if (ticket === undefined || ticket !== revision || (gate && !gate.restart)) return;
     const roster = agents();
-    if (!safeRoster(roster) || scan(roster).length) return;
+    if (!safeRoster(roster, { force }) || scan(roster, undefined, { force }).length) return;
     for (const agent of roster) {
       const held = paused.get(agent);
       if (held ? !gate?.targets.has(agent) || held.signal.aborted || agent.session.seq !== held.seq
@@ -415,8 +468,13 @@ export function upgradeActivity(get, on, warn) {
     }
     return [...paused.keys()];
   }
-  const restartIdle = ticket => !gate && !paused.size && restartSteps(ticket)?.length === 0;
-  return { sample, claim, coordinate, releaseSteps, restartSteps, restartIdle, active: () => scan(agents(), activeHolds) };
+  const restartIdle = (ticket, options) => !gate && !paused.size && restartSteps(ticket, options)?.length === 0;
+  return {
+    sample, claim, coordinate, releaseSteps, restartSteps, restartIdle,
+    externalRuns: () => [...external.values()],
+    liveJobs: () => collectLiveJobs(),
+    active: () => scan(agents(), activeHolds),
+  };
 }
 
 export const safeCode = value => typeof value === 'string' && /^[a-z\d_-]{1,80}$/i.test(value) ? value : undefined;

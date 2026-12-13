@@ -43,8 +43,8 @@ const ASTRA = 'gpt-test-astra';
 const SOL = 'gpt-test-sol';
 const SMALL = 'gpt-test-small';
 const W = 272_000;
-const LINE = 244_800;
-const BAND = 193_800;
+const LINE = 190_400;
+const BAND = 184_960;
 const codeOf = session => session.snapshotEvents().at(-1)?.data.reason?.error?.code;
 const events = (session, type) => session.snapshotEvents().filter(event => event.type === type);
 const append = { surfaceOp: 'append' };
@@ -159,11 +159,11 @@ function seedHistory(session, turns) {
   session.append('system/message', { turn: 1, step: 1,
     message: llm.createSystemMessage(`You are an AI agent powered by DeepSeek Harness.\n\n${SYSTEM}`) }, append);
   let turn = 0;
-  for (const { userTokens = 0, responseTokens = 0, result, tail } of turns) {
+  for (const { userTokens = 0, responseTokens = 0, result, tail, source } of turns) {
     turn++;
     session.append('turn/start', { turn });
     session.append('step/start', { turn, step: 1 });
-    session.append('user/message', user(chars(userTokens)), append);
+    session.append('user/message', source ? llm.createUserMessage({ source, content: text(chars(userTokens)) }) : user(chars(userTokens)), append);
     const callId = llm.ToolCallId(`fixture-${turn}`);
     const reply = llm.createAssistantMessage({ source: { provider: 'codex', model: ASTRA }, content: [
       ...text(chars(responseTokens)), ...(result ? [{ type: 'tool-call', id: callId, name: 'fixture_tool', arguments: '{}' }] : []),
@@ -312,9 +312,139 @@ test('Astra keeps 100k unchanged, with one exact-route preparation', async t => 
   assertHistoryUnchanged(agent);
 });
 
+test('large results remain intact below half a window, then trim once without an LLM summary', async t => {
+  const { ctx, adapter, create } = await harness(t);
+  const output = `head${chars(33_000)}end`;
+  const agent = await create([{ userTokens: 102_000, result: output, tail: 'read' }]);
+  await send(ctx, agent, 'below half');
+  assertHistoryUnchanged(agent);
+  assert.equal(visible(adapter.ordinary[0].messages.find(m => m.role === 'tool')), output);
+  assertAdmittedOnce(agent, await send(ctx, agent, chars(2_000)));
+  assert.equal(events(agent.session, 'compaction/prune').length, 1);
+  assert.ok(ordinaryInput(ctx, adapter.ordinary[1]) < 110_000);
+  await send(ctx, agent, chars(40_000));
+  assert.equal(events(agent.session, 'compaction/prune').length, 1);
+  assert.equal(adapter.ordinary.length, 3);
+  assert.equal(adapter.summaries.length, 0);
+});
+
+test('77% summarizes completed turns only, keeping the proposal and the human reply together', async t => {
+  const { ctx, adapter, create } = await harness(t);
+  const agent = await create([...Array.from({ length: 4 }, () => ({ userTokens: 24_000, responseTokens: 25_000 })),
+    { userTokens: 13_000, tail: 'Only apply the second option. Proceed?' }]);
+  const id = await send(ctx, agent, '可以');
+  assert.equal(adapter.summaries.length, 1);
+  const replay = adapter.summaries[0].messages.slice(0, -1);
+  assert.equal(replay.at(-1).role, 'assistant');
+  const rebuilt = adapter.ordinary[0];
+  assert.ok(ordinaryInput(ctx, rebuilt) < 150_000);
+  assert.ok(rebuilt.messages.some(m => visible(m).includes('Only apply the second option')));
+  assert.equal(replay.some(m => m.id === id), false);
+  assertAdmittedOnce(agent, id);
+  await send(ctx, agent, 'continue');
+  assert.equal(adapter.summaries.length, 1);
+});
+
+test('77% does not summarize the only recent exchange or split an unfinished task', async t => {
+  const { ctx, adapter, create } = await harness(t);
+  const agent = await create([{ userTokens: 160_000, responseTokens: 49_000 }]);
+  assertAdmittedOnce(agent, await send(ctx, agent, 'only this exchange'));
+  assertHistoryUnchanged(agent);
+  assert.equal(adapter.summaries.length, 0);
+});
+
+test('a notification turn cannot displace the latest human exchange at 77%', async t => {
+  const { ctx, adapter, create } = await harness(t);
+  const agent = await create([{ userTokens: 45_000 }, { userTokens: 160_000, tail: 'Only apply option two?' },
+    { source: { kind: 'schedule' }, userTokens: 100, responseTokens: 500 }]);
+  assertAdmittedOnce(agent, await send(ctx, agent, '可以'));
+  assert.ok(adapter.ordinary[0].messages.some(m => visible(m).includes('Only apply option two?')));
+  assert.equal(adapter.summaries.length, 1);
+});
+
+test('a previously unread result survives resume at trim and deep pressure, including its call', async t => {
+  for (const history of [105_000, 193_000]) {
+    const { ctx, adapter, create } = await harness(t);
+    const result = `unseen${chars(35_000)}end`;
+    const agent = await create([{ userTokens: history }, { userTokens: 1_000, result }]);
+    assertAdmittedOnce(agent, await send(ctx, agent, 'continue after an interruption'));
+    const req = adapter.ordinary[0];
+    const tool = req.messages.find(m => m.role === 'tool');
+    assert.ok(tool && visible(tool) === result, 'unread tool output was trimmed or summarized');
+    assert.ok(req.messages.some(m => m.content.some(b => b.type === 'tool-call' && b.id === tool.toolCallId)));
+    assert.equal(events(agent.session, 'compaction/prune').length, 0);
+  }
+});
+
+test('early trims batch repeated reads and keep the newest two results intact', async t => {
+  const { ctx, adapter, create } = await harness(t);
+  const agent = await create([{ userTokens: 139_000 }]);
+  ctx.tools.register(tools.defineTool({ name: 'read_fixture', description: 'read', parameters: {},
+    output: { schema: { type: 'string' }, render: (_args, value) => text(value) }, async execute() { return chars(5000); } }));
+  adapter.toolSteps = 9;
+  assertAdmittedOnce(agent, await send(ctx, agent, 'read in a loop'));
+  const batches = new Set(events(agent.session, 'compaction/prune').map(e =>
+    events(agent.session, 'step/start').filter(row => row.seq < e.seq).length));
+  assert.ok(batches.size > 0 && batches.size <= 2, `trim batches: ${batches.size}`);
+  for (const req of adapter.ordinary) {
+    for (const m of req.messages.filter(m => m.role === 'tool').slice(-2)) assert.ok(visible(m) === chars(5000));
+  }
+  assert.equal(adapter.ordinary.length, 10);
+  assert.equal(adapter.summaries.length, 0);
+});
+
+test('prior prompt calibration applies to both the removed span and retained history', async t => {
+  for (const unit of [10_000, 11_000]) {
+    const { ctx, adapter, create } = await harness(t);
+    const agent = await create(Array.from({ length: 10 }, () => ({ userTokens: unit / 2, responseTokens: unit / 2 })));
+    adapter.usage = { inputTokens: 10_000, cacheReadTokens: unit * 20 - 10_000, outputTokens: 10 };
+    await send(ctx, agent, 'sample');
+    adapter.usage = undefined;
+    assertAdmittedOnce(agent, await send(ctx, agent, 'continue'));
+    assert.equal(adapter.summaries.length, 1);
+    const retained = ordinaryInput(ctx, adapter.ordinary[1]) * 2;
+    assert.ok(retained >= 90_000 && retained <= 145_000, `calibrated retained: ${retained}`);
+  }
+});
+
+test('when no earlier exchange fits at 77%, meaningful trims still relieve pressure', async t => {
+  const { ctx, adapter, create } = await harness(t);
+  const agent = await create([{ userTokens: 189_000, result: chars(20_000), tail: 'earlier result consumed' }]);
+  assertAdmittedOnce(agent, await send(ctx, agent, 'continue'));
+  assert.equal(events(agent.session, 'compaction/prune').length, 1);
+  assert.equal(adapter.summaries.length, 0);
+});
+
+test('deep compaction keeps a whole recent exchange already in the 35–45% band', async t => {
+  const { ctx, adapter, create } = await harness(t);
+  const agent = await create([{ userTokens: 60_000, responseTokens: 60_000 }, { userTokens: 5_000, responseTokens: 100_000 }]);
+  const previous = agent.session.deriveMessages().slice(-2);
+  assertAdmittedOnce(agent, await send(ctx, agent, 'yes'));
+  assert.equal(adapter.summaries.length, 1);
+  assert.ok(previous.every(m => adapter.ordinary[0].messages.some(kept => kept.id === m.id)));
+});
+
+test('at 82% deep compaction reaches the target band in one call with a realistic tail', async t => {
+  const { ctx, adapter, create } = await harness(t);
+  const agent = await create(Array.from({ length: 28 }, () => ({ userTokens: 4_000, responseTokens: 4_000 })));
+  assertAdmittedOnce(agent, await send(ctx, agent, 'keep working'));
+  const count = ordinaryInput(ctx, adapter.ordinary[0]);
+  assert.ok(count >= W * 0.35 && count <= W * 0.45, `rebuilt ${count}`);
+  assert.equal(adapter.summaries.length, 1);
+  assert.equal(adapter.ordinary.length, 1);
+});
+
+test('even when the new prompt prevents hitting the target, do not swallow a short previous proposal', async t => {
+  const { ctx, adapter, create } = await harness(t);
+  const agent = await create([{ userTokens: 80_000, responseTokens: 50_000 }, { userTokens: 2_000, tail: 'Keep the original folder?' }]);
+  assertAdmittedOnce(agent, await send(ctx, agent, 'yes, using this data ' + chars(115_000)));
+  assert.equal(adapter.summaries.length, 1);
+  assert.ok(adapter.ordinary[0].messages.some(m => visible(m).includes('Keep the original folder?')));
+});
+
 test('Astra compares the exact assembled input to the line, then rebuilds after a native summary', async t => {
   const { ctx, adapter, create } = await harness(t);
-  const agent = await create([{ userTokens: 60_000, responseTokens: 50_000 }, { userTokens: 66_000, responseTokens: 68_500 }]);
+  const agent = await create([{ userTokens: 60_000, responseTokens: 50_000 }, { userTokens: 36_000, responseTokens: 44_100 }]);
   await send(ctx, agent, 'a short turn below the line');
   assert.equal(adapter.summaries.length, 0);
   const previous = adapter.ordinary[0];
@@ -346,7 +476,7 @@ test('Astra compares the exact assembled input to the line, then rebuilds after 
 
 test('a changed system section is included in the exact budget and rebuilt once after compaction', async t => {
   const { ctx, adapter, create } = await harness(t);
-  const agent = await create([{ userTokens: 120_000 }, { userTokens: 123_000 }]);
+  const agent = await create([{ userTokens: 90_000 }, { userTokens: 99_000 }]);
   let instruction = 'prior instruction';
   ctx.systemPrompt.section({ name: 'fixture:budget', order: 100, text: () => instruction });
   await send(ctx, agent, 'warm prompt');
@@ -368,7 +498,7 @@ test('Astra commits only a successful prune batch; raw results, pair IDs and pat
   const { ctx, adapter, create } = await harness(t);
   const path = 'D:\\example project\\full result.txt';
   const output = `useful head\n${chars(35_000)}\n"${path}"\n${chars(35_000)}\nuseful tail`;
-  const agent = await create([{ userTokens: 90_000, result: output }, { userTokens: 85_000, result: `second\n${chars(8_000)}\nlast` }]);
+  const agent = await create([{ userTokens: 90_000, result: output }, { userTokens: 85_000, result: `second\n${chars(8_000)}\nlast`, tail: 'read' }]);
   const originals = events(agent.session, 'tool/result');
   assertAdmittedOnce(agent, await send(ctx, agent, 'keep this input'));
   assert.equal(adapter.summaries.length, 0);
@@ -390,10 +520,10 @@ test('Astra commits only a successful prune batch; raw results, pair IDs and pat
 test('rejected prune proposals leave the summary prefix verbatim and its tool pairs whole', async t => {
   const { ctx, adapter, create } = await harness(t);
   const output = `full cached tool result\n${chars(25_000)}\nTAIL`;
-  const agent = await create([{ userTokens: 36_000, responseTokens: 56_000, result: output }, { userTokens: 126_000 }]);
-  await send(ctx, agent, 'warm up before the line');
+  const agent = await create([{ userTokens: 38_000, responseTokens: 56_000, result: output }, { userTokens: 15_000 }]);
+  await send(ctx, agent, 'warm up below half');
   assert.equal(adapter.summaries.length, 0);
-  assertAdmittedOnce(agent, await send(ctx, agent, 'cross the line ' + chars(3_000)));
+  assertAdmittedOnce(agent, await send(ctx, agent, 'cross the line ' + chars(84_000)));
   assert.equal(events(agent.session, 'compaction/prune').length, 0);
   assert.equal(adapter.summaries.length, 1);
   const replayed = adapter.summaries[0].messages.slice(0, -1);
@@ -403,7 +533,7 @@ test('rejected prune proposals leave the summary prefix verbatim and its tool pa
 
 test('if automatic summarization fails, the unchanged request and native /compact still work', async t => {
   const { ctx, adapter, create } = await harness(t);
-  const agent = await create([{ userTokens: 110_000 }, { userTokens: 134_000 }]);
+  const agent = await create([{ userTokens: 90_000 }, { userTokens: 99_000 }]);
   await send(ctx, agent, 'keep this prefix warm');
   adapter.failSummary = true;
   assertAdmittedOnce(agent, await send(ctx, agent, chars(2_000)));
@@ -520,7 +650,7 @@ const fixtureTool = (name, description) => tools.defineTool({
 
 test('newly assembled tools can cause a crossing without a new long message', async t => {
   const { ctx, adapter, create } = await harness(t);
-  const agent = await create([{ userTokens: 110_000 }, { userTokens: 134_000 }]);
+  const agent = await create([{ userTokens: 90_000 }, { userTokens: 99_500 }]);
   await send(ctx, agent, 'below the line');
   assert.ok(ordinaryInput(ctx, adapter.ordinary[0]) < LINE);
   ctx.tools.register(fixtureTool('new_fixture', 'schema '.repeat(700)));
@@ -537,7 +667,7 @@ test('warm replay preserves an addition-only route’s active tool declarations'
   adapter.outputCap = 16_000;
   adapter.toolUpdate = 'addition-only';
   ctx.tools.register(fixtureTool('first_fixture', 'First tool'));
-  const agent = await create([{ userTokens: 104_000 }, { userTokens: 114_000 }]);
+  const agent = await create([{ userTokens: 84_000 }, { userTokens: 104_000 }]);
   await send(ctx, agent, 'first call');
   ctx.tools.register(fixtureTool('second_fixture', 'Dynamically added tool'));
   await send(ctx, agent, 'warm this tool series');
@@ -570,7 +700,7 @@ test('prior output does not trigger compaction; cached input still contributes',
 test('cold resume reprices changed tools against the saved input without charging old output or summaries twice', async t => {
   const hot = await harness(t);
   hot.ctx.tools.register(fixtureTool('previous', 'previous tool'));
-  const agent = await hot.create([{ userTokens: 93_000 }, { userTokens: 115_000 }]);
+  const agent = await hot.create([{ userTokens: 93_000 }, { userTokens: 85_000 }]);
   hot.adapter.usage = { inputTokens: 10_000, cacheReadTokens: 240_000, outputTokens: 900 };
   await send(hot.ctx, agent, 'last warm request');
   const restore = async (events, model = ASTRA) => {
@@ -590,7 +720,7 @@ test('cold resume reprices changed tools against the saved input without chargin
   assert.equal(cold.adapter.summaries.length, 1);
   assert.equal((await restore(cold.restored.session.snapshotEvents())).adapter.summaries.length, 0);
   const outputOnly = seed.map(e => e.type === 'assistant/message' && e.data.usage
-    ? { ...e, data: { ...e.data, usage: { inputTokens: 209_000, outputTokens: 100_000 } } } : e);
+    ? { ...e, data: { ...e.data, usage: { inputTokens: 179_000, outputTokens: 100_000 } } } : e);
   assert.equal((await restore(outputOnly)).adapter.summaries.length, 0);
   assert.equal((await restore(seed, SOL)).adapter.summaries.length, 0);
 });
@@ -2007,7 +2137,7 @@ test('long history crosses eight successful chunks without losing the same turn'
   const agent = await create(Array.from({ length: 11 }, () => ({ userTokens: 225_000 })));
   const id = await send(ctx, agent, 'resume the large session');
   assert.equal(codeOf(agent.session), undefined);
-  assert.equal(adapter.summaries.length, 10);
+  assert.equal(adapter.summaries.length, 11);
   assert.equal(adapter.ordinary.length, 1);
   assert.ok(ordinaryInput(ctx, adapter.ordinary[0]) < LINE);
   assertAdmittedOnce(agent, id);

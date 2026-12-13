@@ -1,31 +1,48 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { inputBudget, estimatedInput, trimToolContent, choosePrefix, chooseChunkPrefix, summaryEvidence, SUMMARY_CAP, CHECKPOINT_MARGIN, SUMMARY_PROMPT_MARGIN } from '../compaction-policy.js';
+import { inputBudget, pressurePlan, estimatedInput, trimToolContent, choosePrefix, chooseChunkPrefix, summaryEvidence, SUMMARY_CAP, CHECKPOINT_MARGIN, SUMMARY_PROMPT_MARGIN } from '../compaction-policy.js';
 
 const routed = (provider, model, window, maxTokens) => inputBudget({ provider, model, window, maxTokens });
 
 test('Codex uses the prepared route window without reserving an unsent output cap', () => {
-  const astra = { budget: 258_400, threshold: 244_800, pruneTarget: 193_800, target: 155_040 };
+  const astra = { budget: 258_400, threshold: 244_800 };
   assert.deepEqual(routed('codex', 'gpt-astra', 272_000, 128_000), astra);
   assert.deepEqual(routed('codex', '~account:fixture:gpt-astra', 272_000, 128_000), astra);
   assert.deepEqual(routed('codex', 'fixture-account-pool', 272_000, 128_000), astra);
   assert.deepEqual(routed('codex', 'gpt-sol', 500_000, 128_000),
-    { budget: 475_000, threshold: 450_000, pruneTarget: 356_250, target: 285_000 });
+    { budget: 475_000, threshold: 450_000 });
+});
+
+test('automatic stages use the measured input; the switch gate and overflow are independent', () => {
+  const route = routed('codex', 'gpt-astra', 272_000, 128_000);
+  const plan = (total, options) => pressurePlan({ ...route, window: 272_000, total, tools: 0, system: 0 }, options);
+  for (const [size, stage] of [[135_999, undefined], [136_000, 'trim'], [190_399, 'trim'],
+    [190_400, 'checkpoint'], [217_599, 'checkpoint'], [217_600, 'deep'], [244_799, 'deep'], [244_800, 'urgent']]) {
+    assert.equal(plan(size)?.stage, stage, String(size));
+  }
+  assert.equal(plan(220_000).target, 108_800);
+  assert.equal(plan(245_000).target, 95_200);
+  assert.equal(plan(230_000, { switchSource: {} }), undefined);
+  assert.equal(plan(90_000, { overflow: true }).stage, 'urgent');
+  assert.ok(plan(90_000, { overflow: true }).target <= 54_000);
+  const relay = routed('company-epai', 'deepseek', 262_144, 65_536);
+  assert.equal(pressurePlan({ ...relay, window: 262_144, total: 187_000 }).stage, 'urgent');
+  assert.equal(pressurePlan({ ...relay, window: 262_144, total: 172_000 }).stage, 'deep');
 });
 
 test('native DeepSeek and relays consume their own shared input/output window', () => {
   for (const provider of ['deepseek-account', 'deepseek-official']) {
     for (const model of ['deepseek-v4-pro', 'deepseek-v4-flash']) {
       assert.deepEqual(routed(provider, model, 1_048_576, 256_000),
-        { budget: 792_576, threshold: 752_947, pruneTarget: 594_432, target: 475_545 });
+        { budget: 792_576, threshold: 752_947 });
     }
   }
   assert.deepEqual(routed('company-epai', 'deepseek', 262_144, 65_536),
-    { budget: 196_608, threshold: 186_777, pruneTarget: 147_456, target: 117_964 });
+    { budget: 196_608, threshold: 186_777 });
 });
 
 test('only verified Gemini routes use an independent input budget', () => {
-  const independent = { budget: 1_048_576, threshold: 943_718, pruneTarget: 786_432, target: 629_145 };
+  const independent = { budget: 1_048_576, threshold: 943_718 };
   assert.deepEqual(routed('google', 'gemini-2.5-pro', 1_048_576, 65_536), independent);
   assert.deepEqual(routed('google-vertex', 'gemini-3-pro-preview', 1_048_576, 65_536), independent);
   assert.equal(routed('google', 'gemini-4-argon', 512_000, 65_536).budget, 446_464);
@@ -65,6 +82,14 @@ test('tool trims leave small text untouched, retaining Unicode edges and middle 
   assert.equal(output.endsWith(':TAIL'), true);
   for (const value of [file, spill]) assert.ok(output.includes(value));
   assert.ok(output.length < content[0].text.length + content[2].text.length);
+});
+
+test('trimmed results remain stable even with six long paths containing spaces', () => {
+  const paths = Array.from({ length: 6 }, (_, i) => `D:\\my directory\\file-${i}-${'x'.repeat(481)}.txt`);
+  const raw = 'H'.repeat(4500) + paths.map(path => `<path>${path}</path>`).join('\n') + 'T'.repeat(4500);
+  const once = trimToolContent([{ type: 'text', text: raw }]);
+  assert.ok(once.some(block => block.text.includes(paths[0])));
+  assert.equal(trimToolContent(once), null);
 });
 
 test('summary plans use surface order, keep tool pairs together and respect the separate summary budget', () => {

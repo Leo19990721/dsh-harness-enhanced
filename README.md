@@ -15,7 +15,7 @@
 | 用途 | 参数 | 安装内容 |
 | --- | --- | --- |
 | **办公/领导推荐** | `-Profile office`（默认） | `dsh-toolbox-ui`、`dshmarket`；Harness Enhanced `0.1.23`、Toolbox Enhanced `0.1.10`、Windows MCP 增强版 `0.2.23`、Subscriptions Enhanced `0.4.41`。不安装手机远程。 |
-| **个人全量** | `-Profile full` | 办公 6 件套，再加 `ds-harness-remote` 和 Remote Enhanced `0.1.20`。 |
+| **个人全量** | `-Profile full` | 同类六件套，Harness Enhanced 为 `0.1.24`，另含 `ds-harness-remote` 和 Remote Enhanced `0.1.20`。 |
 
 **先打开 Desktop 一次，等主界面加载完，再从右下角托盘彻底退出。** 可先查看[安装脚本](docs/install-plugins.ps1)和[共用脚本](docs/desktop-deploy-common.ps1)。不克隆仓库，直接在 Windows 自带的 **Windows PowerShell 5.1** 粘贴运行：
 
@@ -30,7 +30,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 `-ExecutionPolicy Bypass` 只作用于这次子进程，便于运行刚下载的脚本，不改系统策略。去掉 `-Install` 只下载并校验 `.tgz`；包存放在 `%USERPROFILE%\.dsh\plugin-packages`，安装后请保留。浏览器配置、桌控初始化和验收见[办公部署手册](docs/office-setup.md)；已有办公环境请用[增量更新指南](docs/office-update.md)，避免降级。
 
-只装本仓库的 Harness Enhanced 时，从 [v0.1.23 Release](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/v0.1.23) 下载 `local-dsh-harness-enhanced-0.1.23.tgz`（不要选 Source code），在「插件 → 添加插件」粘贴该 `.tgz` 的绝对路径。适配 DSH `0.2.2-rc.5`、`0.3.0-rc.1`，后者仍是候选版。
+只装本仓库的 Harness Enhanced 时，从 [v0.1.24 Release](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/v0.1.24) 下载 `local-dsh-harness-enhanced-0.1.24.tgz`（不要选 Source code），在「插件 → 添加插件」粘贴该 `.tgz` 的绝对路径。分层策略在 DSH `0.3.0-rc.1` 上验证；办公包仍使用原已验证版本。
 
 [办公版规则](docs/office-AGENTS.md)按需采用，用[更新脚本](docs/update-office-rules.ps1)管理公共区块。个人写作习惯、称呼和本机专属要求放在区块外，后续升级原样保留。
 
@@ -72,9 +72,19 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 ## 上下文压缩
 
-内置的标准、PTC、Cordis、极简预设启用新策略。它不调大模型窗口，也不从每次聊天请求里扣 65,536 token 给摘要。以 Codex 的 Astra 272,000 为例，可用输入预算是 258,400，预计输入达到 244,800 才考虑自动压缩。低于这条线时，不改写历史。支持独立输入限制的 Google Gemini 路由直接使用其输入窗口；共享窗口的 DeepSeek 和中转路由照常给实际输出上限留空间。
+从 0.1.24 起，标准、PTC、Cordis、极简预设在发出普通请求前按预计输入分层处理。以下以 Codex 的 Astra 272,000 窗口为例。界面百分比是参考值，决策还考虑本次的工具定义、附件和同模型最近一次实测用量。空闲时不会单独唤起模型。
 
-到线后先试算一批旧工具结果能省多少。只有裁剪后不超过可用输入的 75%，才提交这些修改：保留头尾和可识别的文件路径，完整结果仍在原日志里。裁剪不够就一条也不改，优先用同会话、同路由的原历史前缀做摘要，尽量保留缓存，目标是让剩余输入回到预算的 60%。压缩只在记录确实缩短后重建普通请求，不重复提交新消息。服务端真报上下文溢出时，另外允许一轮缩减重试；没有可压内容会提示如何减负。
+| 预计输入 | 处理方式 |
+| --- | --- |
+| 不到 50% | 保持原文。 |
+| 50% 起（136,000） | 只裁剪大段旧工具输出，保留头尾和文件线索；跳过报错、本轮最近两步和收益过小的批次。不发摘要请求。 |
+| 70% 起（190,400） | 优先试算裁剪，不能降到 68% 以内时，考虑总结已结束的较早对话，目标约 50%。保留最近一轮原文，不为小幅节省调用模型。 |
+| 80% 起（217,600） | 裁剪不足时做深度摘要，目标约 40%。允许总结长任务中已完成的步骤，优先保留上一条答复。 |
+| 90% 起（244,800） | 紧急压缩，普通请求摘要目标约 35%。确实超限且无法安全缩短时，给出减负提示。 |
+
+百分比是规划目标，不是保证值。实际结果取决于工具对边界、受保护内容和摘要长度。原始结果仍在会话日志里。裁剪不足时先不改原文，优先复用同会话、同路由的历史前缀做摘要。裁剪不调用模型，摘要需要额外的模型请求。变更后重建普通请求，不重复提交新消息。服务端确认溢出后另允许一轮缩减重试。
+
+不调大窗口。Astra 可用输入预算仍为 258,400。支持独立输入限制的 Google Gemini 路由使用输入窗口；共享窗口的 DeepSeek 和中转路由给输出留空间，相应提前各档。Antigravity 普通请求的历史仍由其外部客户端处理。切换前按目标路由的紧急线预检，不因较低档位提前调用原模型。
 
 重开后继续旧会话时，用上一次同模型请求的实测输入校准估算，按当前工具列表重新计价。切换模型或历史已被压缩、裁剪时不沿用旧偏差。
 

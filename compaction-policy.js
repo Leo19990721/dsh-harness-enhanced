@@ -98,7 +98,27 @@ export function inputBudget({ provider, model, window, maxTokens = 0 }) {
   const budget = mode === 'codex' ? percent(window, 95) : mode === 'input' ? window : window - maxTokens;
   const threshold = Math.min(percent(window, 90), percent(budget, 95));
   if (threshold < 1) return { problem: '该路由的输入预算太小，请核对模型的上下文容量。' };
-  return { budget, threshold, pruneTarget: percent(budget, 75), target: percent(budget, 60) };
+  return { budget, threshold };
+}
+
+// The 90% line remains the pre-admission switch gate. On shared-window
+// models move the other stages down proportionally to protect the output cap.
+export function pressurePlan({ total, window, threshold, tools, system }, { overflow, switchSource } = {}) {
+  if (!overflow && switchSource && total - tools - system < threshold) return;
+  const scale = Math.min(window, threshold * 100 / 90);
+  const stage = overflow || total >= threshold ? 'urgent'
+    : total >= percent(scale, 80) ? 'deep'
+    : total >= percent(scale, 70) ? 'checkpoint'
+    : total >= percent(scale, 50) ? 'trim' : undefined;
+  if (!stage) return;
+  const target = percent(scale, stage === 'checkpoint' ? 50 : stage === 'urgent' && !switchSource ? 35 : 40);
+  const pruneLimit = percent(scale, 68);
+  return {
+    stage,
+    target: overflow ? Math.min(target, percent(total, 60)) : target,
+    pruneLimit: overflow ? Math.min(pruneLimit, percent(total, 75)) : pruneLimit,
+    ceiling: percent(scale, 70) - 1,
+  };
 }
 
 const MARKER = '\n\n[... tool result middle pruned; full result remains in session history ...]\n\n';
@@ -142,7 +162,13 @@ export function trimToolContent(content) {
     if (tail) output.push({ ...block, text: tail });
     offset += part.length;
   }
-  if (keptPaths.size) marker.text += `Paths mentioned in omitted output:\n${[...keptPaths].join('\n')}\n\n`;
+  if (keptPaths.size) {
+    marker.text += 'Paths mentioned in omitted output:\n';
+    for (const path of keptPaths) {
+      if (HEAD + marker.text.length + path.length + 2 + TAIL <= TRIM_THRESHOLD) marker.text += `${path}\n`;
+    }
+    marker.text += '\n';
+  }
   // Keep the replacement useful even for a result composed mainly of long paths.
   const remaining = output.reduce((n, block) => n + (block.type === 'text' ? Array.from(block.text).length : 0), 0);
   return remaining < size ? output : null;
@@ -155,8 +181,8 @@ export function choosePrefix(rows, { start, stop, total, target, ceiling, minimu
   let best;
   let bestWarm;
   for (let i = start; i < stop; i++) {
-    removed += rows[i].tokens;
-    replayed += warmRows[i].tokens + Math.ceil(summaryEvidence(rows[i].message).length / 4);
+    removed += rows[i].priced ?? rows[i].tokens;
+    replayed += (warmRows[i].priced ?? warmRows[i].tokens) + Math.ceil(summaryEvidence(rows[i].message).length / 4);
     if (replayed > summaryBudget) break;
     const remaining = total - removed + SUMMARY_CAP + CHECKPOINT_MARGIN;
     if (remaining >= total - minimumGain || remaining > ceiling || !balancedAfter(rows[i].seq)) continue;
@@ -179,7 +205,7 @@ export function chooseChunkPrefix(rows, { start, stop, summaryBudget, auxiliaryB
   let deepest;
   for (let i = start; i < stop; i++) {
     removed += rows[i].tokens;
-    replayed += warmRows[i].tokens + Math.ceil(summaryEvidence(rows[i].message).length / 4);
+    replayed += (warmRows[i].priced ?? warmRows[i].tokens) + Math.ceil(summaryEvidence(rows[i].message).length / 4);
     if (replayed > summaryBudget) break;
     if (removed <= minRemoved || !balancedAfter(rows[i].seq)) continue;
     deepest = { start: rows[start].seq, end: rows[i].seq };

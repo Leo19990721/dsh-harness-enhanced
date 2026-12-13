@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Context compaction",
-    "description": "Use the model route's actual input budget. Test old tool-result trims before choosing whether to compact the unchanged conversation prefix."
+    "description": "Trim old tool output first, then summarize past exchanges. At higher pressure, condense longer spans while preserving current instructions and the latest tool results."
   }
 }

@@ -39,11 +39,11 @@ $requiredCommunity = @('dsh-toolbox-ui')
 $bundles = @(
     @{
         Repo = 'dsh-harness-enhanced'
-        Version = '0.1.23'
-        Asset = 'local-dsh-harness-enhanced-0.1.23.tgz'
+        Version = '0.1.25'
+        Asset = 'local-dsh-harness-enhanced-0.1.25.tgz'
         Name = '@local/dsh-harness-enhanced'
-        ExpectedSize = 146552
-        ExpectedHash = 'a671f467c18c8cd205c1a55cdabf6fb3f3767b2caa485d931de05171772599f5'
+        ExpectedSize = 147717
+        ExpectedHash = '167554b5074b2626bf07a3c713ed1ad925ced242485dd152caf2b2e846ffde59'
     }
     @{
         Repo = 'dsh-toolbox-enhanced'
@@ -63,19 +63,14 @@ $bundles = @(
     }
     @{
         Repo = 'dsh-plugin-subscriptions-enhanced'
-        Version = '0.4.41'
-        Asset = 'dsh-subscriptions-enhanced-0.4.41.tgz'
+        Version = '0.4.46'
+        Asset = 'dsh-subscriptions-enhanced-0.4.46.tgz'
         Name = 'dsh-subscriptions-enhanced'
-        ExpectedSize = 368120
-        ExpectedHash = 'c8d92f0b8bf4398de35aeafa66027cfe65969733062d8df5dc47032e9c5423f8'
+        ExpectedSize = 373666
+        ExpectedHash = 'a63a238ea78e563c2a2a04d05c8b97d796c99d91c05adca6a8bdb3e5433e5617'
     }
 )
 if ($Profile -eq 'full') {
-    # The office media stays on its separately verified release.
-    $bundles[0].Version = '0.1.25'
-    $bundles[0].Asset = 'local-dsh-harness-enhanced-0.1.25.tgz'
-    $bundles[0].ExpectedSize = 147717
-    $bundles[0].ExpectedHash = '167554b5074b2626bf07a3c713ed1ad925ced242485dd152caf2b2e846ffde59'
     $community += 'ds-harness-remote'
     $requiredCommunity += 'ds-harness-remote'
     $bundles += @{
@@ -101,6 +96,7 @@ $knownReleases = @{
     'dsh-windows-mcp-0.2.22.tgz' = @(118577, '74dc02cb20896a9390ab52233e390577319a71dde2ac297c6b5e058395f0046c')
     'dsh-subscriptions-enhanced-0.4.39.tgz' = @(368003, '835448318918473061d2f51811d74765537cca651ee1cad0d40b1fd73f6a3b41')
     'dsh-subscriptions-enhanced-0.4.40.tgz' = @(360366, 'e4cf0e3bd62ff02a84b59e10b74a496057cc5e33c9e3a9e4add0e499c84fa52b')
+    'dsh-subscriptions-enhanced-0.4.41.tgz' = @(368120, 'c8d92f0b8bf4398de35aeafa66027cfe65969733062d8df5dc47032e9c5423f8')
     'dsh-remote-enhanced-0.1.18.tgz' = @(87575, 'e6711186756a984338984bc8c7caec05187d28035fc57f2baaf5b0c0a148402b')
     'dsh-remote-enhanced-0.1.19.tgz' = @(88963, 'b6dbcb914b429198d1d76237d177760c23fa88f76d2dd64d845a4afabc9ece69')
 }

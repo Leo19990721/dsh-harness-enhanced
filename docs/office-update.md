@@ -9,7 +9,7 @@
 ## 先检查，再选一条路径
 
 1. 确认是 Windows Desktop 办公环境，不是独立双机同步环境。核对原生插件管理器、各包启用及运行状态、未完成的批次和本机模型目录。有未结操作先查原回执；未确认、手动停用、权限不足或来源冲突时不能重装、强制启用或换路径绕过审批。不要输出账号、密钥、代理、历史聊天或配置全文。
-2. 助手自行下载 [已验证的办公介质](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/v0.1.23/dsh-office-0.1.23-r2.zip) 及[同版校验文件](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/v0.1.23/dsh-office-0.1.23-r2.zip.sha256)。核对仓库 `Leo19990721/dsh-harness-enhanced` 该版本 Release 中同名资产的 SHA-256、大小及校验文件；校验不通过停下，不执行。通过后完整解压到本机新建的独立目录，勿覆盖旧文件。不需要克隆仓库、全局 Node、登录 GitHub 或手工寻找版本。网络中断仅有限重试读取，可复用校验通过的同版介质。不可放宽 TLS、代理或权限设置。
+2. 助手自行下载 [已验证的办公介质](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/v0.1.25/dsh-office-0.1.25-r3.zip) 及[同版校验文件](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/v0.1.25/dsh-office-0.1.25-r3.zip.sha256)。核对仓库 `Leo19990721/dsh-harness-enhanced` 该版本 Release 中同名资产的 SHA-256、大小及校验文件；校验不通过停下，不执行。通过后完整解压到本机新建的独立目录，勿覆盖旧文件。不需要克隆仓库、全局 Node、登录 GitHub 或手工寻找版本。网络中断仅有限重试读取，可复用校验通过的同版介质。不可放宽 TLS、代理或权限设置。
 3. 下面的脚本用 Windows PowerShell 5.1 `-NoProfile -File` 在解压目录分别运行，子进程 `PSModulePath` 只用系统 WindowsPowerShell 模块目录。不要把命令行传给用户自行拼装。以本机 `DSH_HOME` 为准，不指到其他电脑或账户。先运行 `install-plugins.ps1 -Profile office -PlanOnline`。只校验和暂存，**不加 `-Install`**。待升级归档在本机的 `plugin-packages`，不要删。
 
 ## 已装环境优先在线
@@ -27,7 +27,7 @@
 
 尚未提交在线批次且无在途安装，确认需要完整修复时，助手先准备好已验真的本地目录，直接给出 `setup-office.cmd` 的本机链接。用户保存工作、从托盘退出 Desktop 后双击一次，看到「已完成本机配置」再打开。返回 2 先看保留项；1 先核实失败步骤、已完成动作及原配置。首次补依赖可能需要联网。无需改变包源。首次部署详见[办公电脑安装手册](office-setup.md)。
 
-四个增强包：Harness 0.1.23、订阅 0.4.41、Windows MCP 0.2.23、工具箱 0.1.10。缺少时补社区 Toolbox UI、dshmarket；仅对新版 Desktop 不兼容且来源核实的市场 1.88.0 升至 1.88.1。只升级不降级。只在原路径、锁定摘要和公开版本均能核实时恢复丢失的旧包。旧包名冲突或同名自定义包不擅自移除。绝不迁移其他电脑的账号、浏览器、聊天或私人规则，不加手机远程、个人同步或消息插件，不换主程序。
+四个增强包：Harness 0.1.25、订阅 0.4.46、Windows MCP 0.2.23、工具箱 0.1.10。缺少时补社区 Toolbox UI、dshmarket；仅对新版 Desktop 不兼容且来源核实的市场 1.88.0 升至 1.88.1。只升级不降级。只在原路径、锁定摘要和公开版本均能核实时恢复丢失的旧包。旧包名冲突或同名自定义包不擅自移除。绝不迁移其他电脑的账号、浏览器、聊天或私人规则，不加手机远程、个人同步或消息插件，不换主程序。
 
 ## 验收和退回
 

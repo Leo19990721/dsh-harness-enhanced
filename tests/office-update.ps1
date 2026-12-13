@@ -1,4 +1,4 @@
-#requires -Version 7.4
+﻿#requires -Version 7.4
 # Exercise Windows PowerShell against a local, already extracted office kit. Never run the CLI.
 param([Parameter(Mandatory)][string]$Kit)
 $ErrorActionPreference = 'Stop'
@@ -24,7 +24,7 @@ function Run([int]$code, [string]$script, [string[]]$options) {
 function Set-Packages([bool]$old) {
     $deps = [ordered]@{}
     foreach ($item in Get-ChildItem "$kitDir\bundles" -Filter '*.tgz') {
-        $oldNames = @{'local-dsh-harness-enhanced-0.1.23.tgz'='local-dsh-harness-enhanced-0.1.22.tgz';'dsh-windows-mcp-0.2.23.tgz'='dsh-windows-mcp-0.2.22.tgz';'dsh-toolbox-enhanced-0.1.10.tgz'='dsh-toolbox-enhanced-0.1.9.tgz';'dsh-subscriptions-enhanced-0.4.41.tgz'='dsh-subscriptions-enhanced-0.4.40.tgz'}
+        $oldNames = @{'local-dsh-harness-enhanced-0.1.25.tgz'='local-dsh-harness-enhanced-0.1.23.tgz';'dsh-windows-mcp-0.2.23.tgz'='dsh-windows-mcp-0.2.22.tgz';'dsh-toolbox-enhanced-0.1.10.tgz'='dsh-toolbox-enhanced-0.1.9.tgz';'dsh-subscriptions-enhanced-0.4.46.tgz'='dsh-subscriptions-enhanced-0.4.41.tgz'}
         $orig = if ($old -and $oldNames[$item.Name]) { Get-Item -LiteralPath "$kitDir\recovery\$($oldNames[$item.Name])" } else { $item }
         $path = Join-Path $stage $orig.Name
         if (-not (Test-Path $path)) { [IO.File]::Copy($orig.FullName,$path) }
@@ -46,7 +46,7 @@ try {
     $before = (Get-FileHash "$profileDir\package.json").Hash
     $log = Run 0 install-plugins @('-PlanOnline')
     $plan = (($log -split "`n" | Where-Object { $_.StartsWith('OFFICE_PLAN=') }).Substring(12)) | ConvertFrom-Json
-    if ($plan.enabled -ne $false -or $plan.paths.Count -ne 4 -or $plan.paths[-1] -notlike '*harness-enhanced-0.1.23.tgz' -or @($plan.paths | Where-Object { -not $_.StartsWith($stage+'\') -or -not (Test-Path -LiteralPath $_) }).Count) { throw "Unexpected online plan: $log" }
+    if ($plan.enabled -ne $false -or $plan.paths.Count -ne 4 -or $plan.paths[-1] -notlike '*harness-enhanced-0.1.25.tgz' -or @($plan.paths | Where-Object { -not $_.StartsWith($stage+'\') -or -not (Test-Path -LiteralPath $_) }).Count) { throw "Unexpected online plan: $log" }
     if ($before -ne (Get-FileHash "$profileDir\package.json").Hash -or [IO.File]::ReadAllText($patch) -cne $initial) { throw 'plan wrote profile' }
     $models = 'update-office-models'
     $null = Run 3 $models @('-Check')

@@ -12,7 +12,7 @@ $names = @('@local/dsh-harness-enhanced','@local/dsh-toolbox-enhanced','dsh-wind
 $release = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'package.json') -Raw | ConvertFrom-Json).version
 $output = [IO.Path]::GetFullPath($OutDir, $PSScriptRoot)
 [void][IO.Directory]::CreateDirectory($output)
-$zip = Join-Path $output "dsh-office-$release-r2.zip"
+$zip = Join-Path $output "dsh-office-$release-r3.zip"
 if ((Test-Path -LiteralPath $zip) -or (Test-Path -LiteralPath "$zip.sha256")) { throw 'Office kit already exists.' }
 $stage = Join-Path $output ('kit-' + [guid]::NewGuid().ToString('N'))
 $media = Join-Path $stage 'bundles'
@@ -57,7 +57,7 @@ try {
     $recovery = Join-Path $stage 'recovery'
     [void][IO.Directory]::CreateDirectory($recovery)
     $previous = [regex]::Matches($source, "(?m)^    '((?:local-dsh-harness-enhanced|dsh-toolbox-enhanced|dsh-windows-mcp|dsh-subscriptions-enhanced)-[0-9.]+\.tgz)' = @\((\d+), '([0-9a-f]{64})'\)")
-    if ($previous.Count -ne 7) { throw 'Recheck the approved office recovery list.' }
+    if ($previous.Count -ne 10) { throw 'Recheck the approved office recovery list.' }
     foreach ($m in $previous) {
         $asset = $m.Groups[1].Value
         $file = Join-Path $recovery $asset

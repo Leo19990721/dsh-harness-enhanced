@@ -92,7 +92,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 切出 Antigravity 等大窗口路由时，只有旧历史超过目标阈值才请原模型先压缩。跨服务商预压缩失败时由目标模型接手。原模型或目标模型一次放不下时，按历史长度和摘要窗口分段，逐段保留进度；达到预算要求就停止，超过 8 段的长历史也能在当轮继续；多条“已压缩”是分段成功记录。已超预算的目标请求遇到临时网络中断，按服务商策略仅补试失败段一次；仍失败时提示摘要故障，不重发已超预算的普通请求。Windows 用户请配合 Subscriptions Enhanced `0.4.41` 使用，恢复 Gemini 辅助会话的启动和完整文本交接。
 
-自动压缩和 `/compact` 会提示摘要模型单列当前授权、仅作记录的事项、已经撤销的要求和待验证的操作。压缩时保留原始消息前缀，按消息来源标记协作、调度、先前摘要及工具结果。恢复时优先遵循后到的真人指令，先核对结果不明的外部操作再继续。
+自动压缩和 `/compact` 会提示摘要模型精简记录当前有效要求、暂缓或取消事项及各工作线真实状态（已受理、已执行、失败、未知或已验收），不堆砌冗余免责套话。压缩时保留原始消息前缀，按消息来源标记真人、协作、调度、目标续跑、插件、先前摘要及失败工具；引用开头仅作数据，归属不明时标为未知，只有后到的真人决定可变更对应范围，并先核对结果不明的外部操作再继续。
 
 同服务商切换预压缩失败仍保留 rc.5 的发送前检查及「复制原文 / 放回输入框」恢复凭证。Antigravity 常规对话和切入仍由 CLI 自管历史。`/compact` 仍走原生命令和原有设置；`read`、终端和结果溢写仍用 DSH 的现有上限。
 
@@ -106,7 +106,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 ## 会话目标感知
 
-标准、PTC 和 Cordis 预设沿用 DSH 原生目标工具。在用户使用 `/goal`、明确要求建立目标或持续自动执行到完成时才建目标，普通多步工作用待办跟踪。`goal-awareness` 在运行时检查当前轮的来源，拦截仅凭同机 AI 交接、插件提醒或子任务发出的目标变更。自动轮次只允许按原生条件完成或报告阻塞。混合轮次仍须按用户本人的实际委托行事。
+标准、PTC 和 Cordis 预设直接使用 DSH 原生目标工具和原生策略，不再叠加额外的提示词收紧，长线或需持续推进的任务可由模型在真人轮次中按原生方式自主建立、调整并在达成后收尾；过时或到期未达成时如实说明状态并可提示用户从目标栏清除。`goal-awareness` 仅在运行时保留来源护栏，拦截仅凭同机 AI 交接、插件提醒、定时任务或子任务发出的目标变更；自动轮次继续按原生条件允许完成或报告阻塞。
 
 有未完成目标时显示状态、版本及可用操作。手动暂停的目标由本人用目标栏或 `/goal resume` 恢复。社区 Remote 的普通 owner 请求没有传输端身份标志，无法据此区分远程本人和转述，不凭正文或请求编号的形状猜身份。
 
@@ -136,7 +136,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 内置模块 `local-sessions`（默认启用）提供 7 个本机跨会话工具：`local_list_sessions`、`local_read_session`、`local_create_session`、`local_send_message`、`local_wait_sessions`、`local_interrupt_session`、`local_get_operation`。所有工具均采用严格 JSON Schema 校验，并返回完整 JSON 文本以便全路由无损读取。
 
-变更类操作默认仅限根会话调用，禁止在插件升级回执回合执行，且严格校验工作区归属、拒绝自发自等、拒绝直接触达子智能体（引导改走原生 `send_message`）及已归档会话。审批策略对齐 DSH 原生沙箱语义：`danger-full-access` 直接放行，`workspace-write` / `read-only` 须经 `approval.request` 逐次放行，缺失策略或审批拒绝一律阻断。每次变更按 profile 级 HMR 存活账本维护 `operationId` 指纹幂等（账本不保存消息正文；`pending` 保留，满额时超过 24 小时的 `unknown` 可能被清理），发送消息时透传确定性 `requestId = "local-op:" + operationId` 复用原生日志幂等并自动唤醒冷会话。
+变更类操作默认仅限根会话调用，禁止在插件升级回执回合、非 owner 外来主体（如 `guest`）轮次及 `schedule`/`webhook`/重启续跑轮次执行；`goal` 自动轮次允许通过 `local_send_message` 发送带署名的协作交接（仍禁止新建或中断会话），且严格校验工作区归属、拒绝自发自等、拒绝直接触达子智能体（引导改走原生 `send_message`）及已归档会话。审批策略对齐 DSH 原生沙箱语义：`danger-full-access` 直接放行，`workspace-write` / `read-only` 须经 `approval.request` 逐次放行，缺失策略或审批拒绝一律阻断。每次变更按 profile 级 HMR 存活账本维护 `operationId` 指纹幂等（账本不保存消息正文；`pending` 保留，满额时超过 24 小时的 `unknown` 可能被清理），发送消息时透传确定性 `requestId = "local-op:" + operationId` 复用原生日志幂等并自动唤醒冷会话。
 
 ## 子智能体失败诊断
 
@@ -154,6 +154,6 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 按已安装的 DSH 原生接口区分两个版本。侧栏只接续同一个按钮、同一个分组且可见行确实增加的展开操作；未识别的界面保持原生行为。消息恢复使用 `conversation.chat.turnTail` 和 Connection 所有者专用的只读路由，复用 Session 历史的原生读取方式，向客户端最多返回匹配的一条文字。插件只检查 25 万个事件以内的日志。会话尚未载入内存时，仅查找已确认采用当前格式、磁盘文件不超过 8 MiB 的记录；实际解压由 DSH 处理。
 
-改完客户端源码后运行 `node build.mjs`。`pnpm test` 检查客户端生成结果和策略单测；Windows 上可运行 `pwsh -File tests/run-installed-compaction.ps1`，用已安装的 DSH 原生循环和热重载服务测试压缩、升级暂停和同轮恢复，不调用模型服务、不改当前 profile。`build-compaction.mjs` 检查实装声明，不再复制旧预设覆盖新版。`preset-overlay.js` 只替换四个内置预设内仍在启用的原生压缩后端和目标工具，保留原有设置、自定义实现和新版 `chat`。
+改完客户端源码后运行 `node build.mjs`。`pnpm test` 检查客户端生成结果和策略单测；Windows 上可运行 `pwsh -File tests/run-installed-compaction.ps1`，用已安装的 DSH 原生循环和热重载服务测试压缩、升级暂停和同轮恢复，不调用模型服务、不改当前 profile。`build-compaction.mjs` 检查实装声明，不再复制旧预设覆盖新版。`preset-overlay.js` 只替换四个内置预设内仍在启用的原生压缩后端，保留原有设置、自定义实现、原生目标工具和新版 `chat`。
 
 用 `pnpm pack --pack-destination .local-install` 生成安装包，在 DSH「插件 → 添加插件」粘贴 `.tgz` 的绝对路径。升级建议用 `safe_idle_plugin_upgrade`，方便查看同一批的安装结果。原生管理器或市场替换已启用的旧版本时，插件也会根据原生更新结果提示重启。需回退时通过原生管理器安装上一版已验收的包，再按提示重开。

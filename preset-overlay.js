@@ -18,9 +18,6 @@ function replace(rows, transform) {
 
 function overlay(config) {
   const plugins = replace(config.plugins, row => {
-    if (row.id === 'tool-goal' && row.name === '@deepseek-ai/dsh-tool-goal') {
-      return { ...row, name: '@local/dsh-harness-enhanced/goal-tool-policy' };
-    }
     if (row.id !== 'compaction' || row.name !== 'cordis:group' || !row.group
       || row.isolate?.compaction !== true || !Array.isArray(row.config)) return row;
     const children = replace(row.config, child => child.id === 'compaction-basic' && child.name === '@deepseek-ai/dsh-compaction-basic'

@@ -445,9 +445,10 @@ test('M7 + guardrails: blocks dead/subagent/self/archived/upgrade-receipt AND sc
   );
   caller.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
 
-  // M7: schedule, goal, and webhook automated turns blocked with AUTOMATED_TURN_FORBIDDEN even in danger-full-access
+  // M7: schedule, webhook, and restart automated turns remain blocked for all mutating tools;
+  // goal rounds allow local_send_message handoffs while still blocking create/interrupt and mixed webhook turns.
   let turnNum = 2;
-  for (const kind of ['schedule', 'goal', 'webhook', 'plugin:harness-restart']) {
+  for (const kind of ['schedule', 'webhook', 'plugin:harness-restart']) {
     caller.session.append('turn/start', { turn: turnNum });
     caller.session.append('user/message', { id: `auto-${kind}`, role: 'user', source: { kind }, content: [{ type: 'text', text: 'auto' }] });
     await assert.rejects(
@@ -468,12 +469,71 @@ test('M7 + guardrails: blocks dead/subagent/self/archived/upgrade-receipt AND sc
   }
   assert.equal(h.prompts.length, 0);
 
-  // Subsequent normal human user turn succeeds cleanly
+  // Pure goal round: local_send_message allowed, create/interrupt still blocked
   caller.session.append('turn/start', { turn: turnNum });
-  caller.session.append('user/message', { id: 'human-1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'please send' }] });
+  caller.session.append('user/message', { id: 'auto-goal', role: 'user', source: { kind: 'goal' }, content: [{ type: 'text', text: 'goal round' }] });
+  const goalSent = await h.runtime.executeSendMessage({ workspaceId: 'ws-a', sessionId: peer.id, operationId: 'op_goal_send_allowed_01', message: 'goal handoff' }, exec);
+  assert.equal(goalSent.status, 'accepted');
+  await assert.rejects(
+    h.runtime.executeCreateSession({ workspaceId: 'ws-a', operationId: OP1 }, exec),
+    err => err.code === 'AUTOMATED_TURN_FORBIDDEN',
+  );
+  await assert.rejects(
+    h.runtime.executeInterruptSession({ workspaceId: 'ws-a', sessionId: peer.id, operationId: OP1 }, exec),
+    err => err.code === 'AUTOMATED_TURN_FORBIDDEN',
+  );
+  caller.session.append('turn/end', { turn: turnNum, reason: { kind: 'completed' } });
+  turnNum++;
+
+  // Mixed goal + webhook turn: webhook still blocks local_send_message
+  caller.session.append('turn/start', { turn: turnNum });
+  caller.session.append('user/message', { id: 'auto-goal-2', role: 'user', source: { kind: 'goal' }, content: [{ type: 'text', text: 'goal round' }] });
+  caller.session.append('user/message', { id: 'auto-webhook-2', role: 'user', source: { kind: 'webhook' }, content: [{ type: 'text', text: 'webhook' }] });
+  await assert.rejects(
+    h.runtime.executeSendMessage({ workspaceId: 'ws-a', sessionId: peer.id, operationId: 'op_goal_webhook_block_01', message: 'blocked' }, exec),
+    err => err.code === 'AUTOMATED_TURN_FORBIDDEN',
+  );
+  caller.session.append('turn/end', { turn: turnNum, reason: { kind: 'completed' } });
+  turnNum++;
+
+  // Non-owner principal (pure guest and mixed goal + guest in both orders) must be rejected for all mutating tools
+  const guestSource = { kind: 'user', rpcId: 'guest-rpc-1', principal: { kind: 'guest' } };
+  const goalSource = { kind: 'goal' };
+  for (const [label, sources] of [
+    ['pure-guest', [guestSource]],
+    ['goal-then-guest', [goalSource, guestSource]],
+    ['guest-then-goal', [guestSource, goalSource]],
+  ]) {
+    caller.session.append('turn/start', { turn: turnNum });
+    sources.forEach((source, idx) => {
+      caller.session.append('user/message', { id: `${label}-${idx}`, role: 'user', source, content: [{ type: 'text', text: label }] });
+    });
+    await assert.rejects(
+      h.runtime.executeSendMessage({ workspaceId: 'ws-a', sessionId: peer.id, operationId: `op_${label.replace(/-/g, '_')}_01`, message: 'blocked' }, exec),
+      err => err.code === 'FOREIGN_SOURCE_FORBIDDEN',
+      `${label} must block local_send_message`,
+    );
+    await assert.rejects(
+      h.runtime.executeCreateSession({ workspaceId: 'ws-a', operationId: `op_${label.replace(/-/g, '_')}_02` }, exec),
+      err => err.code === 'FOREIGN_SOURCE_FORBIDDEN',
+      `${label} must block local_create_session`,
+    );
+    await assert.rejects(
+      h.runtime.executeInterruptSession({ workspaceId: 'ws-a', sessionId: peer.id, operationId: `op_${label.replace(/-/g, '_')}_03` }, exec),
+      err => err.code === 'FOREIGN_SOURCE_FORBIDDEN',
+      `${label} must block local_interrupt_session`,
+    );
+    caller.session.append('turn/end', { turn: turnNum, reason: { kind: 'completed' } });
+    turnNum++;
+  }
+  assert.equal(h.prompts.length, 1);
+
+  // Subsequent normal human user turn succeeds cleanly (and local-op peer turn also stays allowed)
+  caller.session.append('turn/start', { turn: turnNum });
+  caller.session.append('user/message', { id: 'human-1', role: 'user', source: { kind: 'user', rpcId: 'owner-rpc-1', principal: { kind: 'owner' } }, content: [{ type: 'text', text: 'please send' }] });
   const ok = await h.runtime.executeSendMessage({ workspaceId: 'ws-a', sessionId: peer.id, operationId: OP1, message: 'hi' }, exec);
   assert.equal(ok.status, 'accepted');
-  assert.equal(h.prompts.length, 1);
+  assert.equal(h.prompts.length, 2);
 });
 
 test('M6 + approval policy: strictly isolated to caller.agent.ctx (no root ctx fallback) and matches DSH native sandbox semantics', async () => {

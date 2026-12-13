@@ -77,11 +77,12 @@ test('goal context preserves the data and describes allowed controls', () => {
   setGoal({ ...goal, roundsStarted: 2 });
   assert.equal(text(), active);
   setGoal({ ...goal, activation: 'disarmed' });
-  assert.match(text(), /"resume" only when the owner explicitly asks/);
+  assert.match(text(), /action: "resume" to rearm automatic continuation/);
+  assert.match(text(), /manage it with update_goal/);
   const blockedReason = { code: 'missing-file', message: 'Waiting for the requested file.' };
   setGoal({ ...goal, phase: 'blocked', activation: 'disarmed', blockedReason });
   assert.deepEqual(JSON.parse(text().split('\n')[1]).blocked_reason, blockedReason);
-  assert.match(text(), /"resume" only when the owner explicitly asks/);
+  assert.match(text(), /action: "resume" to rearm automatic continuation/);
   setGoal({ ...goal, phase: 'paused', activation: 'disarmed' });
   assert.match(text(), /the owner can click Resume in the goal bar or use \/goal resume/);
   assert.doesNotMatch(text(), /action: "resume"/);

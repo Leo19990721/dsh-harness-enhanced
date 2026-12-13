@@ -72,10 +72,10 @@ $bundles = @(
 )
 if ($Profile -eq 'full') {
     # The office media stays on its separately verified release.
-    $bundles[0].Version = '0.1.24'
-    $bundles[0].Asset = 'local-dsh-harness-enhanced-0.1.24.tgz'
-    $bundles[0].ExpectedSize = 148364
-    $bundles[0].ExpectedHash = '8bbcc80f7c26c283f2b0e5f9018e8c1c9d3f9b0c36f2849659ff9856f449279d'
+    $bundles[0].Version = '0.1.25'
+    $bundles[0].Asset = 'local-dsh-harness-enhanced-0.1.25.tgz'
+    $bundles[0].ExpectedSize = 147717
+    $bundles[0].ExpectedHash = '167554b5074b2626bf07a3c713ed1ad925ced242485dd152caf2b2e846ffde59'
     $community += 'ds-harness-remote'
     $requiredCommunity += 'ds-harness-remote'
     $bundles += @{
@@ -95,6 +95,7 @@ $knownReleases = @{
     'local-dsh-harness-enhanced-0.1.21.tgz' = @(138712, '36358d67deccfff9fa0289143e43ae22aaca17751ff147efe3e29ad79e1f2818')
     'local-dsh-harness-enhanced-0.1.22.tgz' = @(143043, 'db0d20e017d53c1a8a60b52bb02e4efdff5e8eb1579232a58dfa7716e47b47bd')
     'local-dsh-harness-enhanced-0.1.23.tgz' = @(146552, 'a671f467c18c8cd205c1a55cdabf6fb3f3767b2caa485d931de05171772599f5')
+    'local-dsh-harness-enhanced-0.1.24.tgz' = @(148364, '8bbcc80f7c26c283f2b0e5f9018e8c1c9d3f9b0c36f2849659ff9856f449279d')
     'dsh-toolbox-enhanced-0.1.9.tgz' = @(25893, '2810b117294963ba2ba603efa55f53b2208a95b43bfdbe278b5329d1ed711274')
     'dsh-windows-mcp-0.2.21.tgz' = @(116722, '2402b5323036c44d216936b6e268bf663d7c20e472207d446f83a38eb0ed6c32')
     'dsh-windows-mcp-0.2.22.tgz' = @(118577, '74dc02cb20896a9390ab52233e390577319a71dde2ac297c6b5e058395f0046c')

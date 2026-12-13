@@ -131,7 +131,7 @@ test('installed Native: local steering cannot change goals; direct mixed input c
     if (!guarded) continue;
     assert.equal(h.errors.get(target.id), 'GOAL_TOOL_AUTHORITY_REQUIRED');
     const request = h.adapter.requests[0];
-    assert.match(request.tools.find(tool => tool.name === 'create_goal').description, /only when the owner enters \/goal/);
+    assert.match(request.tools.find(tool => tool.name === 'create_goal').description, /long-running objective/);
     assert.match(events(target, 'system/message')[0].data.message.content.map(block => block.text).join('\n'), /at least 2 consecutive goal rounds/);
     assert.equal(h.ctx.tools.get('get_goal', target).description, 'Read the current session goal, including the id and revision that update_goal requires.');
 
@@ -208,7 +208,7 @@ test('installed goal awareness follows the declared Native or PTC tools at assem
         for (const view of [assembly, refreshed].filter(Boolean)) {
           const goal = view.contexts.find(entry => entry.name === 'harness-enhanced:goal-awareness');
           assert.ok(goal?.text, 'goal state included');
-          assert.equal(goal.text.includes('call update_goal'), allowed, `${preset}: ${goal.text}`);
+          assert.equal(goal.text.includes('update_goal ('), allowed, `${preset}: ${goal.text}`);
           assert.equal(goal.text.includes('does not provide update_goal'), !allowed);
         }
       } finally { context.toolSet?.dispose(); }
@@ -228,9 +228,9 @@ test('installed PTC SDK describes the same policy; native rounds retain their th
   const assembly = await h.ctx.systemPrompt.assemble({ scope: agent, agent, ...captured, signal: h.signal });
   captured.toolSet?.dispose();
   assert.deepEqual(assembly.tools.map(tool => tool.name), ['run_code']);
-  assert.match(assembly.sections.find(section => section.name === 'tools:sdk').text, /only when the owner enters \/goal/);
+  assert.match(assembly.sections.find(section => section.name === 'tools:sdk').text, /long-running objective/);
   assert.match(describe(assembly), /at least 2 consecutive goal rounds/);
-  assert.doesNotMatch(describe(assembly), /may infer goal intent/);
+  assert.match(describe(assembly), /may infer goal intent/);
   h.adapter.next.set(agent.id, () => ['run_code', {
     code: modern ? 'console.log(JSON.stringify(await tools.get_goal({})));' : 'return await tools.get_goal({});', description: 'Read the current goal',
   }]);

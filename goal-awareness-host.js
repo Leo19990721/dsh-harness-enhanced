@@ -45,22 +45,21 @@ function goalGuard(goals, agents, { agent, name, arguments: args }) {
 }
 
 function goalGuidance(phase, activation) {
-  const remove = 'If the goal is outdated or unrelated, tell the owner they can delete it from the goal bar.';
-  const complete = 'During a direct owner turn, once the objective is achieved and verified, call update_goal with action: "complete". ';
-  const resume = 'Call update_goal with action: "resume" only when the owner explicitly asks to restore automatic continuation. ';
+  const manage = 'During a direct owner turn, you can manage it with update_goal (edit to adjust, complete once achieved and verified, or tell the owner they can delete it in the goal bar if obsolete or expired without achievement). ';
+  const resume = 'Use action: "resume" to rearm automatic continuation when the owner wants to keep going. ';
   if (phase === 'blocked') {
-    return 'This goal is blocked and no longer continues automatically. ' + complete + resume + remove;
+    return 'This goal is blocked and no longer continues automatically. ' + manage + resume;
   }
   if (phase === 'paused') {
-    return 'This goal is paused. ' + complete
-      + 'To resume, the owner can click Resume in the goal bar or use /goal resume. ' + remove;
+    return 'This goal is paused. ' + manage
+      + 'To resume a paused goal, the owner can click Resume in the goal bar or use /goal resume.';
   }
   if (phase === 'active' && activation === 'disarmed') {
-    return 'This goal is active but not armed for automatic continuation (for example, after a restart or interruption). '
-      + complete + resume + remove;
+    return 'This goal is active but disarmed (for example, after a restart or interruption). '
+      + manage + resume;
   }
   return 'This goal is in progress. During a direct owner turn or this goal’s own automatic round, '
-    + 'once the objective is achieved and verified, call update_goal with action: "complete".';
+    + 'call update_goal with action: "complete" once the objective is achieved and verified (or edit it during an owner turn as priorities change).';
 }
 
 export function formatGoalAwarenessContext(goal, { hasUpdateGoal = true } = {}) {

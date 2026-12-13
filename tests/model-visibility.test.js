@@ -472,6 +472,30 @@ test('integrates with subagent-models-host so hidden models are excluded from au
   ctx.dispose();
 });
 
+test('office visibility follows a changing per-provider catalog, not a frozen copy of today’s menu', async () => {
+  const hiddenModels = JSON.parse(await readFile(new URL('../docs/office-models.json', import.meta.url), 'utf8'));
+  const common = {
+    'deepseek-account': ['deepseek-flash'], codex: ['gpt-6.3-astra', 'gpt-6.2-sol'],
+    antigravity: ['gemini-4-neon', 'claude-opus-5-5'], 'custom-local': ['internal'],
+  };
+  const catalogs = {};
+  const { ctx } = createFakeContext({ modelsByProvider: catalogs });
+  applyModelVisibility(ctx, { hiddenModels });
+  assert.deepEqual(Object.keys(hiddenModels).sort(), ['antigravity', 'codex', 'deepseek-account']);
+  assert.equal(Object.values(hiddenModels).flat().length, 11);
+  for (const [provider, keep] of Object.entries(common)) {
+    const ids = async () => (await ctx.llm.listModels(provider)).map(m => m.id);
+    const excluded = hiddenModels[provider] ?? [];
+    catalogs[provider] = [...excluded, ...keep].map(id => ({ id }));
+    assert.deepEqual(await ids(), keep);
+    const fresh = (excluded[0] ?? 'internal') + '-next';
+    catalogs[provider].push({ id: fresh });
+    assert.deepEqual(await ids(), [...keep, fresh]);
+    catalogs[provider] = [];
+    assert.deepEqual(await ids(), []);
+  }
+});
+
 test('package.json and cordis.patch.yml register ./model-visibility with empty default hiddenModels', async () => {
   const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
   assert.equal(pkg.exports['./model-visibility'], './model-visibility-host.js');

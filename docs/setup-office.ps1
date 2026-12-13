@@ -7,20 +7,21 @@ $ErrorActionPreference = 'Stop'
 $desktop = Get-DesktopInstallDir $DesktopInstallDir
 $root = Get-DshHome
 $null = Get-DesktopPatchPath $root
-$rules = Join-Path $root 'AGENTS.md'
-if ([IO.File]::Exists((Join-Path $root 'plugin-sync\dsh-env-sync\skills-managed.json')) -or
-    ([IO.File]::Exists($rules) -and [IO.File]::ReadAllText($rules) -match 'dsh-env-(sync|release)')) {
-    throw '检测到独立的双机同步配置。此入口仅适用于办公版，个人环境请用原有升级方式。'
-}
+Assert-OfficeHome $root
 function Invoke-OfficeSteps {
     $failed = @()
     $preserved = @()
     $steps = @(
         @{ Name = '办公插件'; File = 'install-plugins.ps1'; Options = @('-Profile', 'office', '-Install', '-DesktopInstallDir', $desktop) },
+        @{ Name = '模型清单'; File = 'update-office-models.ps1'; Options = @('-DesktopInstallDir', $desktop) },
         @{ Name = '隔离浏览器'; File = 'setup-playwright-office.ps1'; Options = @('-DesktopInstallDir', $desktop) },
         @{ Name = '办公规则'; File = 'update-office-rules.ps1'; Options = @() }
     )
     foreach ($step in $steps) {
+        if ($step.File -eq 'update-office-models.ps1' -and ($failed.Count -or $preserved.Count)) {
+            Write-Warning '插件尚未确认，暂不写模型清单。'
+            continue
+        }
         Assert-DesktopClosed
         $options = $step.Options
         $file = Join-Path $PSScriptRoot $step.File

@@ -12,13 +12,13 @@ $names = @('@local/dsh-harness-enhanced','@local/dsh-toolbox-enhanced','dsh-wind
 $release = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'package.json') -Raw | ConvertFrom-Json).version
 $output = [IO.Path]::GetFullPath($OutDir, $PSScriptRoot)
 [void][IO.Directory]::CreateDirectory($output)
-$zip = Join-Path $output "dsh-office-$release.zip"
+$zip = Join-Path $output "dsh-office-$release-r2.zip"
 if ((Test-Path -LiteralPath $zip) -or (Test-Path -LiteralPath "$zip.sha256")) { throw 'Office kit already exists.' }
 $stage = Join-Path $output ('kit-' + [guid]::NewGuid().ToString('N'))
 $media = Join-Path $stage 'bundles'
 [void][IO.Directory]::CreateDirectory($media)
 try {
-    $files = 'setup-office.cmd','setup-office.ps1','install-plugins.ps1','desktop-deploy-common.ps1','setup-playwright-office.ps1','update-office-rules.ps1','office-AGENTS.md','office-setup.md','office-update.md'
+    $files = 'setup-office.cmd','setup-office.ps1','install-plugins.ps1','desktop-deploy-common.ps1','setup-playwright-office.ps1','update-office-rules.ps1','office-AGENTS.md','office-setup.md','office-update.md','office-models.json','update-office-models.ps1'
     foreach ($file in $files) {
         $path = Join-Path $docs $file
         if ($file.EndsWith('.ps1') -and [BitConverter]::ToString([IO.File]::ReadAllBytes($path), 0, 3) -ne 'EF-BB-BF') { throw "Windows PowerShell requires UTF-8 BOM for this kit: $file" }

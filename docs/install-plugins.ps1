@@ -6,6 +6,9 @@ Stages the office (default) or full set of Windows Desktop bundles.
 -Install uses the bundled Desktop CLI after the release assets have been verified.
 Open Desktop once and fully quit it from the tray before using -Install.
 Keep the .tgz files in the DSH home's plugin-packages directory for future updates.
+.PARAMETER PlanOnline
+Only verify and stage same-name office upgrades. Prints one OFFICE_PLAN JSON line.
+No CLI, profile writes or installation. Exit 2 means review, 3 means offline repair.
 .PARAMETER SkipCommunityPlugins
 Skip installing missing community bundles. The required community bundles must already be installed and enabled.
 .PARAMETER DesktopInstallDir
@@ -15,6 +18,7 @@ Optional DeepSeek Harness program installation directory, not a profile director
 param(
     [ValidateSet('office', 'full')][string]$Profile = 'office',
     [switch]$Install,
+    [switch]$PlanOnline,
     [switch]$SkipCommunityPlugins,
     [string]$DesktopInstallDir
 )
@@ -555,7 +559,11 @@ function Assert-BundleInstallResult([object[]]$Items, [string[]]$NewCommunity) {
 }
 
 function Invoke-OfficeInstallation {
-    if (-not $Install) {
+    if ($PlanOnline) {
+        if ($Install -or $SkipCommunityPlugins -or $Profile -ne 'office') { throw '在线规划只接受办公版，不得同时安装。' }
+        Assert-OfficeHome $dshHome
+    }
+    if (-not $Install -and -not $PlanOnline) {
         if ($SkipCommunityPlugins -or $DesktopInstallDir) { Write-Warning '只暂存插件包；-SkipCommunityPlugins 和 -DesktopInstallDir 仅在 -Install 时生效。' }
         foreach ($bundle in $bundles) { Write-Host (Save-ReleaseArchive $bundle) }
         Write-Host '已暂存，尚未安装。可加 -Install 重跑。'
@@ -576,6 +584,24 @@ function Invoke-OfficeInstallation {
         # pnpm can touch the whole dependency tree; never write a partial plan around unidentified or ambiguous state.
         Write-Warning ("安装检查未完成，未更改 profile：`n- " + ($plan.Unresolved -join "`n- "))
         exit 2
+    }
+    if ($PlanOnline) {
+        # The live manager owns installation. Only stage existing, verified upgrades; never
+        # silently install a disabled or missing bundle, repair a reference, or edit a profile.
+        if ($plan.Community.Count -or @($plan.Packages | Where-Object {
+            $_.Recovery -or -not $_.State.Installed -or -not $_.State.Enabled -or $_.State.Temporary -or
+            $_.State.Broken -or (Compare-BundleVersion $_.State.Installed.version $_.Bundle.Version) -ge 0
+        }).Count) {
+            Write-Warning '有缺包、迁移或归档修复项，请使用完整办公包；未提交在线安装。'
+            exit 3
+        }
+        Assert-OtherSourcesPresent $manifest @()
+        $paths = @(foreach ($item in ($plan.Packages | Sort-Object { [int]($_.Bundle.Name -ceq '@local/dsh-harness-enhanced') })) {
+            Save-ReleaseArchive $item.Bundle $item.State.Source
+        })
+        if ((Get-FileHash -LiteralPath $profileManifestPath).Hash -ne $manifestStamp) { throw '清单已变，请重新检查。' }
+        Write-Output ('OFFICE_PLAN=' + (@{ paths = $paths; enabled = $false } | ConvertTo-Json -Compress))
+        return
     }
     if (-not $plan.Community.Count -and -not $plan.Packages.Count) {
         Write-Host '所选插件已核对，无需重装或重开 Desktop。'

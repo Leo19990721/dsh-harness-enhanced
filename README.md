@@ -2,7 +2,13 @@
 
 ## Windows 批量部署
 
-**给办公电脑装机，优先下载 [DSH 办公装机包](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/v0.1.23/dsh-office-0.1.23.zip)。** 先启动过一次官方 Desktop，再从托盘退出。将整个包解压到本机，双击 `setup-office.cmd`，一次配置办公插件、隔离浏览器和办公规则。它带齐四份增强插件、两份社区插件以及七份旧版回退包；缺失的间接依赖和浏览器工具仍可能需要联网。中途失败后可重跑。工作区授权、桌控和账户登录见[办公安装手册](docs/office-setup.md)。仅更新现有环境见[增量更新](docs/office-update.md)。
+**已装办公版？直接在那台电脑的 DSH 里发这一句：**
+
+> 请按 https://raw.githubusercontent.com/Leo19990721/dsh-harness-enhanced/main/docs/office-update.md 更新本机办公版并验收，保留账号和个人设置，不升级主程序。
+
+助手先在线核对、暂存并按需提交一次升级，不需要自己找版本。模型菜单只按服务商隐藏指定旧 ID，新模型随本机目录出现。若有手选、停用或定制，保留并提示。模型默认值、内网服务和子任务权限不改。
+
+**首次安装或需要修复时**才用 [DSH 办公装机包](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/v0.1.23/dsh-office-0.1.23-r2.zip)。先启动过一次官方 Desktop，再从托盘退出。将整个包解压到本机，双击 `setup-office.cmd`，一次配置办公插件、模型清单、隔离浏览器和办公规则。它带齐四份增强插件、两份社区插件以及七份旧版回退包；缺失的间接依赖和浏览器工具仍可能需要联网。中途失败后可重跑。工作区授权、桌控和账户登录见[办公安装手册](docs/office-setup.md)。仅更新现有环境见[增量更新](docs/office-update.md)。
 
 以下是**只装插件**的维护入口：
 

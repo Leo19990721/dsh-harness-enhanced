@@ -7,6 +7,14 @@ function Get-DshHome {
     return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($env:DSH_HOME)
 }
 
+function Assert-OfficeHome([string]$Root) {
+    $rules = Join-Path $Root 'AGENTS.md'
+    if ([IO.File]::Exists((Join-Path $Root 'plugin-sync\dsh-env-sync\skills-managed.json')) -or
+        ([IO.File]::Exists($rules) -and [IO.File]::ReadAllText($rules) -match 'dsh-env-(sync|release)')) {
+        throw '检测到独立的双机同步配置。此入口仅适用于办公版，个人环境请用原有升级方式。'
+    }
+}
+
 function Resolve-DesktopCandidates([string[]]$Candidates) {
     foreach ($candidate in $Candidates) {
         if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
@@ -99,14 +107,18 @@ function Invoke-DesktopPatch {
     param(
         [string]$DesktopRoot,
         [string]$Path,
-        [ValidateSet('Normalize', 'FindPlaywright', 'InspectPlaywright', 'AddPlaywright', 'RepairPlaywright', 'ProbePlaywright')][string]$Action,
+        [ValidateSet('Normalize', 'FindPlaywright', 'InspectPlaywright', 'AddPlaywright', 'RepairPlaywright', 'ProbePlaywright', 'OfficeModels', 'CheckModels')][string]$Action,
         [System.Collections.IDictionary]$PlaywrightConfig,
         [string]$HomePatchPath,
         [string]$ExpectedRevision
     )
 
     # Only Desktop's Electron Node mode can resolve the packages inside app.asar.
-    $inputJson = @{ action = $Action; config = $PlaywrightConfig; home = $HomePatchPath; revision = $ExpectedRevision } | ConvertTo-Json -Compress -Depth 8
+    $params = @{ action = $Action; config = $PlaywrightConfig; home = $HomePatchPath; revision = $ExpectedRevision }
+    if ($Action -in 'OfficeModels','CheckModels') {
+        $params.models = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'office-models.json')) | ConvertFrom-Json
+    }
+    $inputJson = $params | ConvertTo-Json -Compress -Depth 8
     $js = @'
 const fs = require('node:fs');
 const path = require('node:path');
@@ -293,6 +305,64 @@ async function update() {
     return owned ? { state: 'managed', ...owned, revision } :
       { state: 'custom', reason: rows.length > 1 ? 'multiple' : 'user-or-disabled', revision };
   }
+  // A visibility override is a patch on the existing bundle row, never a new provider.
+  const modelId = 'harness-enhanced-model-visibility';
+  const modelName = '@local/dsh-harness-enhanced/model-visibility';
+  function modelState(doc) {
+    const checkLocal = location => {
+      if (!path.win32.isAbsolute(location) || !/^[a-z]:\\/i.test(location)) throw new Error('Expected a local office profile');
+      for (let p = location; p !== path.dirname(p); p = path.dirname(p)) {
+        if (fs.existsSync(p) && fs.lstatSync(p).isSymbolicLink()) throw new Error('Refusing linked office settings');
+      }
+    };
+    checkLocal(file);
+    if (input.home) checkLocal(input.home);
+    const profile = path.dirname(file);
+    const home = path.dirname(path.dirname(profile));
+    const json = p => JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, ''));
+    const bundle = '@local/dsh-harness-enhanced';
+    const selected = json(path.join(profile, 'package.json')).dsh?.profile?.bundles;
+    if (!Array.isArray(selected) || !selected.includes(bundle)) return 'unavailable';
+    const base = path.join(profile, 'node_modules', bundle);
+    checkLocal(path.join(base, 'package.json'));
+    checkLocal(path.join(base, 'cordis.patch.yml'));
+    const pkg = json(path.join(base, 'package.json'));
+    if (pkg.name !== bundle || pkg.dsh?.bundle?.patch !== './cordis.patch.yml') return 'unavailable';
+    const shipped = parse(fs.readFileSync(path.join(base, 'cordis.patch.yml'), 'utf8'));
+    const provided = localRows(shipped).filter(row => row.get('id') === modelId);
+    if (provided.length !== 1 || provided[0].get('name') !== modelName || provided[0].has('disabled')) return 'unavailable';
+    const settings = path.join(home, 'plugins', 'subscriptions', 'provider-settings.json');
+    checkLocal(settings);
+    if (fs.existsSync(settings)) {
+      const prefs = json(settings);
+      if (!prefs.providers || !Array.isArray(prefs.toolHistory)) return 'custom';
+      for (const provider of ['codex', 'antigravity']) {
+        if (Object.hasOwn(prefs.providers[provider] ?? {}, 'visibleModels')) return 'manual';
+      }
+    }
+    const related = document => {
+      const hits = [];
+      yaml.visit(document, { Map(_k, row) {
+        if (row.get('id') === modelId || row.get('name') === modelName || row.has('<<') ||
+            ['cordis:include', '@deepseek-ai/cordis-plugin-include'].includes(row.get('name'))) hits.push(row);
+      } });
+      return hits;
+    };
+    if (input.home && fs.existsSync(input.home) && related(parse(fs.readFileSync(input.home, 'utf8'))).length) return 'custom';
+    const rows = related(doc);
+    if (rows.length === 0) return 'missing';
+    const row = rows[0];
+    if (rows.length !== 1 || !doc.contents.items.includes(row) || row.get('id') !== modelId ||
+        row.get('name') !== modelName || row.items.length !== 3 || !row.has('config')) return 'custom';
+    let plain = true;
+    yaml.visit(row, { Node(_key, n) { if (n.tag || n.anchor || yaml.isAlias(n)) plain = false; } });
+    const config = row.get('config', true);
+    if (!plain || !yaml.isMap(config) || config.items.length !== 1) return 'custom';
+    const hidden = config.toJSON().hiddenModels;
+    return Object.entries(input.models).every(([key, ids]) => Array.isArray(hidden?.[key]) &&
+      ids.every(id => hidden[key].includes(id))) ? 'aligned' : 'custom';
+  }
+  if (input.action === 'CheckModels') return modelState(parse(fs.readFileSync(file, 'utf8')));
   if (input.action === 'FindPlaywright' || input.action === 'InspectPlaywright') {
     const source = fs.readFileSync(file, 'utf8');
     const result = inspect(source, parse(source));
@@ -305,7 +375,10 @@ async function update() {
     const doc = parse(source);
     const root = doc.contents;
     const eol = source.includes('\r\n') ? '\r\n' : '\n';
-    if (input.action !== 'Normalize') {
+    if (input.action === 'OfficeModels') {
+      const state = modelState(doc);
+      if (state !== 'missing') return state;
+    } else if (input.action !== 'Normalize') {
       const found = inspect(source, doc);
       if (input.revision && found.revision !== input.revision) return 'changed';
       if (input.action === 'AddPlaywright' && found.state !== 'missing') return 'present';
@@ -325,6 +398,22 @@ async function update() {
         root.add(doc.createNode({ insert: [] }));
         next = doc.toString().replace(/\n/g, eol);
       }
+    } else if (input.action === 'OfficeModels') {
+      // Only append a single plain override. Never reserialize the user's existing rows.
+      const row = { id: modelId, name: modelName, config: { hiddenModels: input.models } };
+      const block = new yaml.Document([row]).toString({ lineWidth: 0 }).replace(/\n/g, eol);
+      const [start, end] = root.range;
+      if (root.flow) {
+        if (root.items.length || source.slice(start, end) !== '[]') return 'custom';
+        next = source.slice(0, start) + block + source.slice(end);
+      } else {
+        if (source.slice(source.lastIndexOf('\n', start - 1) + 1, start).replace(/^\uFEFF/, '')) return 'custom';
+        const at = /^(?:\.\.\.)(?=[ \t\r\n]|$)/m.exec(source)?.index ?? source.length;
+        next = source.slice(0, at) + eol + block + source.slice(at);
+      }
+      const checked = parse(next);
+      if (modelState(checked) !== 'aligned' || !isDeepStrictEqual(
+        checked.toJS({ maxAliasCount: 50 }), [...doc.toJS({ maxAliasCount: 50 }), row])) return 'custom';
     } else if (input.action === 'RepairPlaywright') {
       const row = findPlaywright(doc)[0];
       const previous = row.get('config', true);

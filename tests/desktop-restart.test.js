@@ -39,7 +39,8 @@ if ($parent.WaitForExit(5000) -and $parent.ExitCode -eq 0) { Set-Content (Join-P
     assert.equal(status, 0);
     for (;;) {
       try { if ((await readFile(join(dir, 'done'), 'utf8')).trim() === 'exited') break; }
-      catch (error) { if (error.code !== 'ENOENT') throw error; }
+      // Windows PowerShell can hold the newly created file exclusively until Set-Content closes it.
+      catch (error) { if (!['ENOENT', 'EBUSY'].includes(error.code)) throw error; }
       await delay(30, undefined, { signal });
     }
   });

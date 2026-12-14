@@ -33,16 +33,22 @@ test('Codex uses the prepared route window without reserving an unsent output ca
 test('automatic stages use the measured input; the switch gate and overflow are independent', () => {
   const route = routed('codex', 'gpt-astra', 272_000, 128_000);
   const plan = (total, options) => pressurePlan({ ...route, window: 272_000, total, tools: 0, system: 0 }, options);
-  for (const [size, stage] of [[135_999, undefined], [136_000, 'trim'], [190_399, 'trim'],
-    [190_400, 'checkpoint'], [217_599, 'checkpoint'], [217_600, 'deep'], [244_799, 'deep'], [244_800, 'urgent']]) {
+  for (const [size, stage] of [[135_999, undefined], [136_000, undefined], [190_399, undefined],
+    [190_400, 'trim'], [217_599, 'trim'], [217_600, 'deep'], [244_799, 'deep'], [244_800, 'urgent']]) {
     assert.equal(plan(size)?.stage, stage, String(size));
   }
+  assert.equal(plan(190_400).pruneLimit, 163_200);
+  assert.equal(plan(217_599).pruneLimit, 163_200);
+  assert.equal(plan(217_600).pruneLimit, 184_960);
   assert.equal(plan(220_000).target, 108_800);
   assert.equal(plan(245_000).target, 95_200);
   assert.equal(plan(230_000, { switchSource: {} }), undefined);
   assert.equal(plan(90_000, { overflow: true }).stage, 'urgent');
   assert.ok(plan(90_000, { overflow: true }).target <= 54_000);
   const relay = routed('company-epai', 'deepseek', 262_144, 65_536);
+  const relayLine = Math.floor((relay.threshold * 100 / 90) * 0.7);
+  assert.equal(pressurePlan({ ...relay, window: 262_144, total: relayLine - 1 }), undefined);
+  assert.equal(pressurePlan({ ...relay, window: 262_144, total: relayLine }).stage, 'trim');
   assert.equal(pressurePlan({ ...relay, window: 262_144, total: 187_000 }).stage, 'urgent');
   assert.equal(pressurePlan({ ...relay, window: 262_144, total: 172_000 }).stage, 'deep');
 });
@@ -117,6 +123,19 @@ test('summary plans use surface order, keep tool pairs together and respect the 
   assert.deepEqual(choosePrefix(rows, options), { start: 21, end: 28 });
   assert.deepEqual(choosePrefix(rows, { ...options, summaryBudget: 100_000 }), { start: 21, end: 21 });
   assert.equal(choosePrefix(rows, { ...options, summaryBudget: 60_000 }), undefined);
+});
+
+test('a deep cut prefers a complete exchange without exceeding a replay or protection boundary', () => {
+  const rows = [{seq: 4, tokens: 120_000, message: {role: 'user', content: []}},
+    {seq: 5, tokens: 8_000, message: {role: 'assistant', content: []}}];
+  const options = {start: 0, stop: 2, total: 220_000, target: 109_000, ceiling: 190_399,
+    minimumGain: 0, summaryBudget: 140_000, auxiliaryBase: 100, warmRows: rows, warmThrough: -1,
+    balancedAfter: () => true};
+  assert.deepEqual(choosePrefix(rows, options), {start: 4, end: 5});
+  assert.deepEqual(choosePrefix(rows, {...options, stop: 1}), {start: 4, end: 4});
+  assert.deepEqual(choosePrefix(rows, {...options, summaryBudget: 125_000}), {start: 4, end: 4});
+  rows[1].message.content.push({type: 'tool-call'});
+  assert.deepEqual(choosePrefix(rows, options), {start: 4, end: 4});
 });
 
 test('chooseChunkPrefix picks the deepest balanced prefix within summaryBudget', () => {

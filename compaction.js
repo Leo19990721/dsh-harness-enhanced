@@ -55,40 +55,44 @@ function price(ctx, llmApi, request, info, session) {
   return { rows, tools, system, warmThrough, heuristic: tools + rows.reduce((sum, row) => sum + row.tokens, 0) };
 }
 
-function planPrunes(ctx, rows, { turn, step }, early, unread) {
+// Walk backwards to leave the longest possible prefix unchanged. Only
+// return a complete batch: a rejected trial must not cool the summary input.
+function planPrunes(ctx, rows, { turn, step }, { trimOnly, unread, required, overflow }) {
   const proposals = [];
-  for (const [i, { seq, event, message }] of rows.entries()) {
-    if (i >= unread) break;
+  let saved = 0;
+  for (let i = unread - 1; i >= 0; i--) {
+    const { seq, event, message } = rows[i];
     if (event.type !== 'tool/result' || !message || event.surfaceOp?.op === 'replace'
       || (event.data.turn === turn && event.data.step >= step - 1)) continue;
-    if (early && (message.isError || (event.data.turn === turn && event.data.step >= step - 2))) continue;
+    if (trimOnly && (message.isError || (event.data.turn === turn && event.data.step >= step - 2))) continue;
     const content = trimToolContent(message.content);
     if (!content) continue;
     const replacement = { ...message, content };
     const before = ctx.tokenMeter.estimateMessage(message);
-    const saved = before - ctx.tokenMeter.estimateMessage(replacement);
-    if (saved > 0) proposals.push({ seq, event, replacement, before, saved });
+    const gain = before - ctx.tokenMeter.estimateMessage(replacement);
+    if (gain <= 0) continue;
+    proposals.push({ seq, event, replacement, before });
+    saved += gain;
+    // A provider rejection means our window estimate cannot be trusted. Use
+    // all eligible reductions for the single allowed overflow retry.
+    if (saved >= required && !overflow) break;
   }
-  return proposals;
+  if (saved >= required) return { proposals: proposals.reverse(), saved };
 }
 
-// At moderate pressure cut only after an older, finished exchange. At higher
-// pressure still prefer to keep the last reply if a safe earlier cut exists.
+// At deep pressure prefer to keep the last reply if a safe earlier cut exists.
 function recentExchange(rows, turn, { openTurnStartSeq }) {
-  const ends = new Set();
   let reply = rows.length;
-  let newerTurn;
   const human = rows.findLastIndex(({ event, seq, message }) => seq < openTurnStartSeq && event.type === 'user/message'
     && message?.source?.kind === 'user' && !message.source.rpcId?.startsWith('local-op:'));
   for (let i = rows.length - 1; i >= 0; i--) {
-    const { event, message, seq } = rows[i];
-    if (event.type !== 'assistant/message' || event.data.turn >= turn || event.data.turn === newerTurn) continue;
-    newerTurn = event.data.turn;
+    const { event, message } = rows[i];
+    if (event.type !== 'assistant/message' || event.data.turn >= turn) continue;
     if (!message || message.content.some(block => block.type === 'tool-call')) continue;
-    if (reply === rows.length) reply = i;
-    else if (human < 0 || i < human) ends.add(seq);
+    reply = i;
+    break;
   }
-  return { ends, reply, human };
+  return { reply, human };
 }
 
 function commitPrunes(session, proposals) {
@@ -221,19 +225,17 @@ export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionA
     if (!switchSource && initial.protectedTokens > view.budget) return initial.explanation;
     if (checkOnly) return view.total > view.budget ? initial.explanation : undefined;
 
-    const early = plan.stage === 'trim' || plan.stage === 'checkpoint';
-    const minimumGain = overflow ? Math.max(128, Math.floor(view.total * 0.05))
-      : early ? Math.max(1024, Math.floor(view.total * 0.08)) : 0;
-    const candidates = planPrunes(ctx, view.rows, record, early, initial.unread);
-    const saved = candidates.reduce((sum, item) => sum + item.saved, 0);
-    const trim = () => {
-      if (saved <= minimumGain) return;
+    const trimOnly = plan.stage === 'trim';
+    const minimumGain = overflow ? Math.max(128, Math.floor(view.total * 0.05)) : trimOnly ? 1024 : 0;
+    const required = Math.max(view.total - plan.pruneLimit, minimumGain + 1);
+    const batch = planPrunes(ctx, view.rows, record, { trimOnly, unread: initial.unread, required, overflow });
+    if (batch) {
       signal.throwIfAborted();
-      commitPrunes(session, candidates);
-      ctx.logger.info(`harness-enhanced-compaction: tool result trim, ${view.total} → ~${view.total - saved} input tokens`);
+      commitPrunes(session, batch.proposals);
+      ctx.logger.info(`harness-enhanced-compaction: tool result trim, ${view.total} → ~${view.total - batch.saved} input tokens`);
       return 'changed';
-    };
-    if (plan.stage === 'trim' || (saved > minimumGain && view.total - saved <= plan.pruneLimit)) return trim();
+    }
+    if (trimOnly) return;
 
     let warmWindow;
     let warmInfo;
@@ -262,8 +264,7 @@ export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionA
     for (let pass = 0; pass < passLimit; pass++) {
       const { spans, protectedTokens, explanation } = pass === 0 ? initial : inspectSurface(currentView, boundary, record);
       const { rows, total, budget } = currentView;
-      const { ends, reply, human } = recentExchange(rows, record.turn, boundary);
-      if (early && !ends.size) return trim();
+      const { reply, human } = recentExchange(rows, record.turn, boundary);
       const ceiling = overflow ? budget : plan.ceiling;
       if (!switchSource && protectedTokens > budget) return changed ? 'changed' : explanation;
 
@@ -278,9 +279,9 @@ export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionA
       // doesn't inherit the entire discrepancy between that prompt and its estimate.
       const auxiliaryBase = Math.max(warm.tools, toolTokens(summaryRoute.tools))
         + (rows[0]?.event.type === 'system/message' ? (warm.rows[0].priced ?? warm.rows[0].tokens) : 0);
-      const balancedAfter = seq => (!early || ends.has(seq)) && compactionApi.toolPairingBalancedAfter(session, seq);
+      const balancedAfter = seq => compactionApi.toolPairingBalancedAfter(session, seq);
       const options = { total, target: plan.target,
-        ceiling, minimumGain: early ? Math.floor(total * 0.10) : overflow ? Math.max(128, Math.floor(total * 0.05)) : 0,
+        ceiling, minimumGain: overflow ? Math.max(128, Math.floor(total * 0.05)) : 0,
         summaryBudget, auxiliaryBase, warmRows: warm.rows, warmThrough: warm.warmThrough, balancedAfter };
       let range;
       let chunk;
@@ -289,19 +290,18 @@ export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionA
         const bounds = { ...options, ...span };
         // A tighter cut must still include the active tool declaration update;
         // otherwise an addition-only provider replays different tool schemas.
-        if (!early && human > span.start && human < span.stop && human > warm.warmThrough) {
+        if (human > span.start && human < span.stop && human > warm.warmThrough) {
           range = choosePrefix(rows, { ...bounds, stop: human });
         }
-        if (!early && reply > span.start && reply < span.stop && reply > warm.warmThrough) {
+        if (reply > span.start && reply < span.stop && reply > warm.warmThrough) {
           range ??= choosePrefix(rows, { ...bounds, stop: reply });
         }
         range ??= choosePrefix(rows, bounds);
         if (range) break;
-        if (!early && total > ceiling) chunk ??= chooseChunkPrefix(rows, bounds);
+        if (total > ceiling) chunk ??= chooseChunkPrefix(rows, bounds);
       }
       const selection = range ?? chunk;
       if (!selection) {
-        if (early) return trim();
         if (changed) return 'changed';
         warn(`没有能安全缩短请求的历史段。${explanation}`);
         if (overflow || !switchSource && total > budget) return explanation;

@@ -43,7 +43,8 @@ const ASTRA = 'gpt-test-astra';
 const SOL = 'gpt-test-sol';
 const SMALL = 'gpt-test-small';
 const W = 272_000;
-const LINE = 190_400;
+const TRIM_LINE = 190_400;
+const DEEP_LINE = 217_600;
 const BAND = 184_960;
 const codeOf = session => session.snapshotEvents().at(-1)?.data.reason?.error?.code;
 const events = (session, type) => session.snapshotEvents().filter(event => event.type === type);
@@ -336,7 +337,7 @@ test('Astra keeps 100k unchanged, with one exact-route preparation', async t => 
   assertHistoryUnchanged(agent);
 });
 
-test('large results remain intact below half a window, then trim once without an LLM summary', async t => {
+test('large results keep the original prefix through 50–70%, then trim once without a summary', async t => {
   const { ctx, adapter, create } = await harness(t);
   const output = `head${chars(33_000)}end`;
   const agent = await create([{ userTokens: 102_000, result: output, tail: 'read' }]);
@@ -344,27 +345,38 @@ test('large results remain intact below half a window, then trim once without an
   assertHistoryUnchanged(agent);
   assert.equal(visible(adapter.ordinary[0].messages.find(m => m.role === 'tool')), output);
   assertAdmittedOnce(agent, await send(ctx, agent, chars(2_000)));
+  assertAdmittedOnce(agent, await send(ctx, agent, chars(53_000)));
+  assertHistoryUnchanged(agent);
+  const warm = adapter.ordinary.at(-1);
+  assert.ok(ordinaryInput(ctx, warm) >= TRIM_LINE - 500 && ordinaryInput(ctx, warm) < TRIM_LINE);
+  assert.deepEqual(warm.messages.slice(0, adapter.ordinary[0].messages.length), adapter.ordinary[0].messages);
+  assertAdmittedOnce(agent, await send(ctx, agent, chars(1_000)));
   assert.equal(events(agent.session, 'compaction/prune').length, 1);
-  assert.ok(ordinaryInput(ctx, adapter.ordinary[1]) < 110_000);
-  await send(ctx, agent, chars(40_000));
+  assert.ok(ordinaryInput(ctx, adapter.ordinary.at(-1)) <= 163_200);
+  await send(ctx, agent, chars(29_000));
   assert.equal(events(agent.session, 'compaction/prune').length, 1);
-  assert.equal(adapter.ordinary.length, 3);
+  assert.equal(adapter.ordinary.length, 5);
   assert.equal(adapter.summaries.length, 0);
 });
 
-test('77% summarizes completed turns only, keeping the proposal and the human reply together', async t => {
+test('77% preserves completed turns; deep pressure keeps the proposal and the human reply together', async t => {
   const { ctx, adapter, create } = await harness(t);
   const agent = await create([...Array.from({ length: 4 }, () => ({ userTokens: 24_000, responseTokens: 25_000 })),
     { userTokens: 13_000, tail: 'Only apply the second option. Proceed?' }]);
   const id = await send(ctx, agent, '可以');
+  assertHistoryUnchanged(agent);
+  assert.equal(adapter.summaries.length, 0);
+  assertAdmittedOnce(agent, id);
+  const more = await send(ctx, agent, chars(12_000));
   assert.equal(adapter.summaries.length, 1);
   const replay = adapter.summaries[0].messages.slice(0, -1);
   assert.equal(replay.at(-1).role, 'assistant');
-  const rebuilt = adapter.ordinary[0];
+  const rebuilt = adapter.ordinary[1];
   assert.ok(ordinaryInput(ctx, rebuilt) < 150_000);
   assert.ok(rebuilt.messages.some(m => visible(m).includes('Only apply the second option')));
   assert.equal(replay.some(m => m.id === id), false);
   assertAdmittedOnce(agent, id);
+  assertAdmittedOnce(agent, more);
   await send(ctx, agent, 'continue');
   assert.equal(adapter.summaries.length, 1);
 });
@@ -377,9 +389,9 @@ test('77% does not summarize the only recent exchange or split an unfinished tas
   assert.equal(adapter.summaries.length, 0);
 });
 
-test('a notification turn cannot displace the latest human exchange at 77%', async t => {
+test('a notification turn cannot displace the latest human exchange at deep pressure', async t => {
   const { ctx, adapter, create } = await harness(t);
-  const agent = await create([{ userTokens: 45_000 }, { userTokens: 160_000, tail: 'Only apply option two?' },
+  const agent = await create([{ userTokens: 65_000 }, { userTokens: 160_000, tail: 'Only apply option two?' },
     { source: { kind: 'schedule' }, userTokens: 100, responseTokens: 500 }]);
   assertAdmittedOnce(agent, await send(ctx, agent, '可以'));
   assert.ok(adapter.ordinary[0].messages.some(m => visible(m).includes('Only apply option two?')));
@@ -387,7 +399,7 @@ test('a notification turn cannot displace the latest human exchange at 77%', asy
 });
 
 test('a previously unread result survives resume at trim and deep pressure, including its call', async t => {
-  for (const history of [105_000, 193_000]) {
+  for (const history of [105_000, 155_000, 193_000]) {
     const { ctx, adapter, create } = await harness(t);
     const result = `unseen${chars(35_000)}end`;
     const agent = await create([{ userTokens: history }, { userTokens: 1_000, result }]);
@@ -400,25 +412,25 @@ test('a previously unread result survives resume at trim and deep pressure, incl
   }
 });
 
-test('early trims batch repeated reads and keep the newest two results intact', async t => {
+test('one moderate-pressure batch keeps the newest two reads intact and avoids a second rewrite', async t => {
   const { ctx, adapter, create } = await harness(t);
-  const agent = await create([{ userTokens: 139_000 }]);
+  const agent = await create([{ userTokens: 133_000 }]);
   ctx.tools.register(tools.defineTool({ name: 'read_fixture', description: 'read', parameters: {},
     output: { schema: { type: 'string' }, render: (_args, value) => text(value) }, async execute() { return chars(5000); } }));
-  adapter.toolSteps = 9;
+  adapter.toolSteps = 14;
   assertAdmittedOnce(agent, await send(ctx, agent, 'read in a loop'));
   const batches = new Set(events(agent.session, 'compaction/prune').map(e =>
     events(agent.session, 'step/start').filter(row => row.seq < e.seq).length));
-  assert.ok(batches.size > 0 && batches.size <= 2, `trim batches: ${batches.size}`);
+  assert.equal(batches.size, 1);
   for (const req of adapter.ordinary) {
     for (const m of req.messages.filter(m => m.role === 'tool').slice(-2)) assert.ok(visible(m) === chars(5000));
   }
-  assert.equal(adapter.ordinary.length, 10);
+  assert.equal(adapter.ordinary.length, 15);
   assert.equal(adapter.summaries.length, 0);
 });
 
 test('prior prompt calibration applies to both the removed span and retained history', async t => {
-  for (const unit of [10_000, 11_000]) {
+  for (const unit of [11_000, 12_000]) {
     const { ctx, adapter, create } = await harness(t);
     const agent = await create(Array.from({ length: 10 }, () => ({ userTokens: unit / 2, responseTokens: unit / 2 })));
     adapter.usage = { inputTokens: 10_000, cacheReadTokens: unit * 20 - 10_000, outputTokens: 10 };
@@ -431,11 +443,25 @@ test('prior prompt calibration applies to both the removed span and retained his
   }
 });
 
-test('when no earlier exchange fits at 77%, meaningful trims still relieve pressure', async t => {
+test('77% rejects a partial trim even if no prior exchange can be summarized', async t => {
   const { ctx, adapter, create } = await harness(t);
   const agent = await create([{ userTokens: 189_000, result: chars(20_000), tail: 'earlier result consumed' }]);
   assertAdmittedOnce(agent, await send(ctx, agent, 'continue'));
-  assert.equal(events(agent.session, 'compaction/prune').length, 1);
+  assertHistoryUnchanged(agent);
+  assert.equal(events(agent.session, 'compaction/prune').length, 0);
+  assert.equal(adapter.summaries.length, 0);
+});
+
+test('moderate pressure changes only the newest eligible results needed to reach 60%', async t => {
+  const { ctx, adapter, create } = await harness(t);
+  const old = `keep this prefix${chars(40_000)}`;
+  const agent = await create([{ userTokens: 105_000, result: old, tail: 'seen' },
+    { userTokens: 5_000, result: chars(50_000), tail: 'seen too' }]);
+  const originals = events(agent.session, 'tool/result');
+  assertAdmittedOnce(agent, await send(ctx, agent, 'keep going'));
+  assert.deepEqual(events(agent.session, 'compaction/prune').map(e => e.data.shadowedSeqs), [[originals[1].seq]]);
+  assert.equal(visible(adapter.ordinary[0].messages.find(m => m.role === 'tool')), old);
+  assert.ok(ordinaryInput(ctx, adapter.ordinary[0]) <= 163_200);
   assert.equal(adapter.summaries.length, 0);
 });
 
@@ -468,11 +494,11 @@ test('even when the new prompt prevents hitting the target, do not swallow a sho
 
 test('Astra compares the exact assembled input to the line, then rebuilds after a native summary', async t => {
   const { ctx, adapter, create } = await harness(t);
-  const agent = await create([{ userTokens: 60_000, responseTokens: 50_000 }, { userTokens: 36_000, responseTokens: 44_100 }]);
+  const agent = await create([{ userTokens: 60_000, responseTokens: 50_000 }, { userTokens: 36_000, responseTokens: 71_300 }]);
   await send(ctx, agent, 'a short turn below the line');
   assert.equal(adapter.summaries.length, 0);
   const previous = adapter.ordinary[0];
-  assert.ok(ordinaryInput(ctx, previous) >= LINE - 300 && ordinaryInput(ctx, previous) < LINE);
+  assert.ok(ordinaryInput(ctx, previous) >= DEEP_LINE - 300 && ordinaryInput(ctx, previous) < DEEP_LINE);
   const id = await send(ctx, agent, 'current question ' + chars(500));
   assert.equal(adapter.summaries.length, 1);
   const summary = adapter.summaries[0];
@@ -490,7 +516,9 @@ test('Astra compares the exact assembled input to the line, then rebuilds after 
   assert.ok(!directive.includes('current question'));
   assert.equal(adapter.ordinary.length, 2);
   const rebuilt = adapter.ordinary[1];
+  assert.ok(ordinaryInput(ctx, rebuilt) >= 95_200);
   assert.ok(ordinaryInput(ctx, rebuilt) <= 155_040);
+  assert.ok(rebuilt.messages.some(m => m.role === 'assistant' && visible(m) === chars(71_300)));
   assert.deepEqual(rebuilt.messages, agent.session.deriveMessages().slice(0, -1));
   assertAdmittedOnce(agent, id);
   assert.equal(events(agent.session, 'compaction/start').length, 1);
@@ -500,7 +528,7 @@ test('Astra compares the exact assembled input to the line, then rebuilds after 
 
 test('a changed system section is included in the exact budget and rebuilt once after compaction', async t => {
   const { ctx, adapter, create } = await harness(t);
-  const agent = await create([{ userTokens: 90_000 }, { userTokens: 99_000 }]);
+  const agent = await create([{ userTokens: 117_000 }, { userTokens: 99_000 }]);
   let instruction = 'prior instruction';
   ctx.systemPrompt.section({ name: 'fixture:budget', order: 100, text: () => instruction });
   await send(ctx, agent, 'warm prompt');
@@ -510,7 +538,7 @@ test('a changed system section is included in the exact budget and rebuilt once 
   assert.equal(adapter.summaries.length, 1);
   assert.equal(adapter.ordinary.length, 2);
   const request = adapter.ordinary.at(-1);
-  assert.ok(ordinaryInput(ctx, request) < LINE);
+  assert.ok(ordinaryInput(ctx, request) < TRIM_LINE);
   const system = request.messages.filter(m => m.role === 'system').map(visible).join('\n');
   assert.equal(system.split('current instruction').length, 2);
   assert.ok(system.includes(instruction));
@@ -557,7 +585,7 @@ test('rejected prune proposals leave the summary prefix verbatim and its tool pa
 
 test('if automatic summarization fails, the unchanged request and native /compact still work', async t => {
   const { ctx, adapter, create } = await harness(t);
-  const agent = await create([{ userTokens: 90_000 }, { userTokens: 99_000 }]);
+  const agent = await create([{ userTokens: 117_000 }, { userTokens: 99_000 }]);
   await send(ctx, agent, 'keep this prefix warm');
   adapter.failSummary = true;
   assertAdmittedOnce(agent, await send(ctx, agent, chars(2_000)));
@@ -568,6 +596,25 @@ test('if automatic summarization fails, the unchanged request and native /compac
   adapter.failSummary = false;
   const { result } = await ctx.commands.execute(agent, '/compact', [], new AbortController().signal);
   assert.equal(result.kind, 'success');
+});
+
+test('confirmed overflow below 70% uses the full available batch on its only retry', async t => {
+  const { ctx, adapter, create } = await harness(t);
+  const agent = await create(Array.from({ length: 2 }, () => ({
+    userTokens: 15_000, result: chars(50_000), tail: 'seen',
+  })));
+  adapter.onOrdinary = request => {
+    if (ordinaryInput(ctx, request) > 60_000) throw new llm.LlmError('smaller live context', 'CONTEXT_WINDOW_EXCEEDED');
+  };
+  const id = await send(ctx, agent, 'preserve this question');
+  assert.equal(adapter.ordinary.length, 2);
+  assert.ok(ordinaryInput(ctx, adapter.ordinary[0]) > 129_000);
+  assert.ok(ordinaryInput(ctx, adapter.ordinary[1]) <= 60_000);
+  assert.equal(events(agent.session, 'compaction/prune').length, 2);
+  assert.equal(events(agent.session, 'llm/retry').length, 0);
+  assert.equal(adapter.summaries.length, 0);
+  assert.equal(codeOf(agent.session), undefined);
+  assertAdmittedOnce(agent, id);
 });
 
 test('upstream overflow gets one reduction and no generic always-retry loop', async t => {
@@ -676,9 +723,9 @@ const fixtureTool = (name, description) => tools.defineTool({
 
 test('newly assembled tools can cause a crossing without a new long message', async t => {
   const { ctx, adapter, create } = await harness(t);
-  const agent = await create([{ userTokens: 90_000 }, { userTokens: 99_500 }]);
+  const agent = await create([{ userTokens: 117_000 }, { userTokens: 99_500 }]);
   await send(ctx, agent, 'below the line');
-  assert.ok(ordinaryInput(ctx, adapter.ordinary[0]) < LINE);
+  assert.ok(ordinaryInput(ctx, adapter.ordinary[0]) < DEEP_LINE);
   ctx.tools.register(fixtureTool('new_fixture', 'schema '.repeat(700)));
   const id = await send(ctx, agent, 'short again');
   assert.equal(adapter.summaries.length, 1);
@@ -2233,7 +2280,7 @@ test('Scenario B+: if new input pushes past threshold after pre-compaction, dest
   assert.equal(agyAdapter.summaries.length, 1);
   assert.equal(codexAdapter.summaries.length, 1);
   assert.equal(codexAdapter.ordinary.length, 1);
-  assert.ok(ordinaryInput(ctx, codexAdapter.ordinary[0]) < LINE);
+  assert.ok(ordinaryInput(ctx, codexAdapter.ordinary[0]) < TRIM_LINE);
   assertAdmittedOnce(agent, id);
 });
 
@@ -2255,7 +2302,7 @@ test('Scenario C: antigravity (1M) ~500K pre-compaction quota failure falls thro
     assert.ok(ordinaryInput(ctx, summary) <= 258_400, 'each codex summary chunk must stay within summaryBudget');
   }
   assert.equal(codexAdapter.ordinary.length, 1);
-  assert.ok(ordinaryInput(ctx, codexAdapter.ordinary[0]) < LINE);
+  assert.ok(ordinaryInput(ctx, codexAdapter.ordinary[0]) < TRIM_LINE);
   assert.ok(codexAdapter.summaries.at(-1).messages.some(message => visible(message).includes('<compacted-summary>')),
     'later codex compaction pass must roll the earlier checkpoint forward');
   const checkpoints = agent.session.deriveMessages().filter(message => message.source?.kind === 'compact-checkpoint');
@@ -2280,7 +2327,7 @@ test('Scenario D: codex (272K) ~700K history rolls through bounded multi-pass ch
   assert.ok(adapter.summaries.at(-1).messages.some(message => visible(message).includes('<compacted-summary>')),
     'later chunk pass must fold the prior checkpoint into one unified checkpoint');
   assert.equal(adapter.ordinary.length, 1);
-  assert.ok(ordinaryInput(ctx, adapter.ordinary[0]) < LINE);
+  assert.ok(ordinaryInput(ctx, adapter.ordinary[0]) < TRIM_LINE);
   const checkpoints = agent.session.deriveMessages().filter(message => message.source?.kind === 'compact-checkpoint');
   assert.equal(checkpoints.length, 1, 'all chunks must roll into one consolidated checkpoint');
   assertAdmittedOnce(agent, id);
@@ -2303,7 +2350,7 @@ test('same turn resumes only a disconnected fourth summary after a rejected swit
   assert.deepEqual(codexAdapter.summaries[3].messages, codexAdapter.summaries[4].messages);
   assert.equal(events(agent.session, 'compaction/summary').length, 4);
   assert.equal(codexAdapter.ordinary.length, 1);
-  assert.ok(ordinaryInput(ctx, codexAdapter.ordinary[0]) < LINE);
+  assert.ok(ordinaryInput(ctx, codexAdapter.ordinary[0]) < TRIM_LINE);
   assertAdmittedOnce(agent, id);
 });
 
@@ -2372,7 +2419,7 @@ test('long history crosses eight successful chunks without losing the same turn'
   assert.equal(codeOf(agent.session), undefined);
   assert.equal(adapter.summaries.length, 11);
   assert.equal(adapter.ordinary.length, 1);
-  assert.ok(ordinaryInput(ctx, adapter.ordinary[0]) < LINE);
+  assert.ok(ordinaryInput(ctx, adapter.ordinary[0]) < TRIM_LINE);
   assertAdmittedOnce(agent, id);
 });
 

@@ -131,17 +131,18 @@ export function inputBudget({ provider, model, window, maxTokens = 0 }) {
   return { budget, threshold };
 }
 
-// The 90% line remains the pre-admission switch gate. On shared-window
-// models move the other stages down proportionally to protect the output cap.
+// Leave warm history untouched up to 70%. A standalone trim must buy at
+// least ten window points before another trim can trigger. Keep the 90%
+// pre-admission switch gate and scale down for shared output reservations.
 export function pressurePlan({ total, window, threshold, tools, system }, { overflow, switchSource } = {}) {
   if (!overflow && switchSource && total - tools - system < threshold) return;
   const scale = Math.min(window, threshold * 100 / 90);
   const stage = overflow || total >= threshold ? 'urgent'
     : total >= percent(scale, 80) ? 'deep'
-    : total >= percent(scale, 70) ? 'checkpoint'
-    : total >= percent(scale, 50) ? 'trim' : undefined;
+    : total >= percent(scale, 70) ? 'trim' : undefined;
   if (!stage) return;
-  const target = percent(scale, stage === 'checkpoint' ? 50 : stage === 'urgent' && !switchSource ? 35 : 40);
+  if (stage === 'trim') return { stage, pruneLimit: percent(scale, 60) };
+  const target = percent(scale, stage === 'urgent' && !switchSource ? 35 : 40);
   const pruneLimit = percent(scale, 68);
   return {
     stage,
@@ -219,12 +220,21 @@ export function choosePrefix(rows, { start, stop, total, target, ceiling, minimu
     const range = { start: rows[start].seq, end: rows[i].seq };
     // Prefer cuts that keep the route's active declaration series intact.
     if (i >= warmThrough) {
-      if (remaining <= target) return range;
-      bestWarm = range;
+      // If the target lands immediately before a plain reply, keep the
+      // exchange together when the reply fits. Never cross a protected stop,
+      // start a tool batch, or lose the fallback if replay would be too big.
+      if (remaining <= target) {
+        const next = i + 1 < stop ? rows[i + 1] : undefined;
+        if (rows[i].message?.role !== 'user' || next?.message?.role !== 'assistant'
+          || next.message.content.some(block => block.type === 'tool-call')) return range;
+        const afterReply = remaining - (next.priced ?? next.tokens);
+        if (bestWarm?.endsReply && bestWarm.remaining - target <= target - afterReply) return bestWarm.range;
+      }
+      bestWarm = { range, remaining, endsReply: rows[i].message?.role === 'assistant' };
     }
     if (best === undefined || best.remaining > target) best = { range, remaining };
   }
-  return bestWarm ?? best?.range;
+  return bestWarm?.range ?? best?.range;
 }
 
 /** Find the deepest balanced prefix that fits the summary budget and yields meaningful shrinkage. */

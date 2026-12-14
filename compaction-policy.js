@@ -108,6 +108,17 @@ export function summaryDeclarations(input, history, toolUpdate) {
   return { tools, toolHistory: { tools: history.tools, updates: history.updates.slice(0, cut) } };
 }
 
+/** Decide policy ownership separately from the adapter's output reservation. */
+export function contextOwner({ provider, model } = {}) {
+  if (provider === 'antigravity') return 'external';
+  if (provider === 'codex') return 'codex';
+  if (['deepseek-account', 'deepseek-official', 'deepseek'].includes(provider)) return 'native';
+  const id = model?.split('/').at(-1);
+  if (/^deepseek(?:$|[-_.:])/i.test(id)) return 'native';
+  if (/^gpt(?:$|[-_.:])/i.test(id)) return 'codex';
+  return 'fallback';
+}
+
 /** Context semantics of the named routes; a Gemini model ID on a relay proves nothing. */
 export function budgetMode(provider, model) {
   // This profile's Codex adapter and its account/model pools do not send an output cap.
@@ -125,24 +136,27 @@ export function inputBudget({ provider, model, window, maxTokens = 0 }) {
   if (mode === 'shared' && (!Number.isSafeInteger(maxTokens) || maxTokens < 0 || maxTokens >= window)) {
     return { problem: '该路由的输出上限没有留下可用输入空间，请核对 contextWindow 和 maxTokens。' };
   }
-  const budget = mode === 'codex' ? percent(window, 95) : mode === 'input' ? window : window - maxTokens;
-  const threshold = Math.min(percent(window, 90), percent(budget, 95));
+  const codex = contextOwner({ provider, model }) === 'codex';
+  const capacity = mode === 'shared' ? window - maxTokens : window;
+  const budget = codex ? Math.min(capacity, percent(window, 95)) : capacity;
+  const threshold = Math.min(percent(window, 90), codex ? budget : percent(capacity, 95));
   if (threshold < 1) return { problem: '该路由的输入预算太小，请核对模型的上下文容量。' };
   return { budget, threshold };
 }
 
-// Leave warm history untouched up to 70%. A standalone trim must buy at
-// least ten window points before another trim can trigger. Keep the 90%
-// pre-admission switch gate and scale down for shared output reservations.
-export function pressurePlan({ total, window, threshold, tools, system }, { overflow, switchSource } = {}) {
+// Codex uses one automatic limit against the raw window. DeepSeek never
+// enters this planner. Keep the old staged fallback for unclassified routes.
+export function pressurePlan({ owner, total, window, threshold, tools, system }, { overflow, switchSource } = {}) {
+  if (owner === 'native' || owner === 'external') return;
   if (!overflow && switchSource && total - tools - system < threshold) return;
   const scale = Math.min(window, threshold * 100 / 90);
   const stage = overflow || total >= threshold ? 'urgent'
+    : owner === 'codex' ? undefined
     : total >= percent(scale, 80) ? 'deep'
-    : total >= percent(scale, 70) ? 'trim' : undefined;
+    : total >= percent(scale, 70) ? 'checkpoint'
+    : total >= percent(scale, 50) ? 'trim' : undefined;
   if (!stage) return;
-  if (stage === 'trim') return { stage, pruneLimit: percent(scale, 60) };
-  const target = percent(scale, stage === 'urgent' && !switchSource ? 35 : 40);
+  const target = percent(scale, stage === 'checkpoint' ? 50 : stage === 'urgent' && !switchSource && owner !== 'codex' ? 35 : 40);
   const pruneLimit = percent(scale, 68);
   return {
     stage,
@@ -206,7 +220,7 @@ export function trimToolContent(content) {
 }
 
 /** Find the shallowest balanced prefix that meets the target, or a useful deeper cut. */
-export function choosePrefix(rows, { start, stop, total, target, ceiling, minimumGain, summaryBudget, auxiliaryBase, warmRows, warmThrough, balancedAfter }) {
+export function choosePrefix(rows, { start, stop, total, target, ceiling, minimumGain, summaryCap = SUMMARY_CAP, summaryBudget, auxiliaryBase, warmRows, warmThrough, balancedAfter, preferExchange = true }) {
   let removed = 0;
   let replayed = auxiliaryBase + SUMMARY_PROMPT_MARGIN;
   let best;
@@ -215,7 +229,7 @@ export function choosePrefix(rows, { start, stop, total, target, ceiling, minimu
     removed += rows[i].priced ?? rows[i].tokens;
     replayed += (warmRows[i].priced ?? warmRows[i].tokens) + Math.ceil(summaryEvidence(rows[i].message).length / 4);
     if (replayed > summaryBudget) break;
-    const remaining = total - removed + SUMMARY_CAP + CHECKPOINT_MARGIN;
+    const remaining = total - removed + summaryCap + CHECKPOINT_MARGIN;
     if (remaining >= total - minimumGain || remaining > ceiling || !balancedAfter(rows[i].seq)) continue;
     const range = { start: rows[start].seq, end: rows[i].seq };
     // Prefer cuts that keep the route's active declaration series intact.
@@ -224,6 +238,7 @@ export function choosePrefix(rows, { start, stop, total, target, ceiling, minimu
       // exchange together when the reply fits. Never cross a protected stop,
       // start a tool batch, or lose the fallback if replay would be too big.
       if (remaining <= target) {
+        if (!preferExchange) return range;
         const next = i + 1 < stop ? rows[i + 1] : undefined;
         if (rows[i].message?.role !== 'user' || next?.message?.role !== 'assistant'
           || next.message.content.some(block => block.type === 'tool-call')) return range;
@@ -238,8 +253,8 @@ export function choosePrefix(rows, { start, stop, total, target, ceiling, minimu
 }
 
 /** Find the deepest balanced prefix that fits the summary budget and yields meaningful shrinkage. */
-export function chooseChunkPrefix(rows, { start, stop, summaryBudget, auxiliaryBase = 0, warmRows = rows, balancedAfter }) {
-  const minRemoved = SUMMARY_CAP + CHECKPOINT_MARGIN + 1024;
+export function chooseChunkPrefix(rows, { start, stop, summaryCap = SUMMARY_CAP, summaryBudget, auxiliaryBase = 0, warmRows = rows, balancedAfter }) {
+  const minRemoved = summaryCap + CHECKPOINT_MARGIN + 1024;
   let removed = 0;
   let replayed = auxiliaryBase + SUMMARY_PROMPT_MARGIN;
   let deepest;
@@ -253,10 +268,15 @@ export function chooseChunkPrefix(rows, { start, stop, summaryBudget, auxiliaryB
   return deepest;
 }
 
-/** Prior usage is only a calibration of the prompt; old generated tokens are not a reserve. */
-export function estimatedInput(heuristic, previous) {
+/** Codex counts the last completion once, not a future output reserve. */
+export function estimatedInput(heuristic, previous, lastReplyEstimate) {
   if (!previous) return heuristic;
-  const { inputTokens, cacheReadTokens = 0, cacheWriteTokens = 0 } = previous.usage;
+  const { inputTokens, cacheReadTokens = 0, cacheWriteTokens = 0, outputTokens } = previous.usage;
   const observed = inputTokens + cacheReadTokens + cacheWriteTokens;
+  if (positive(observed) && Number.isSafeInteger(lastReplyEstimate)) {
+    const output = positive(outputTokens) ? outputTokens : lastReplyEstimate;
+    const delta = heuristic - previous.heuristic - lastReplyEstimate;
+    return Math.max(0, observed + delta) + output;
+  }
   return positive(observed) ? heuristic + Math.max(0, observed - previous.heuristic) : heuristic;
 }

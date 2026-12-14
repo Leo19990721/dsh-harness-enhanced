@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { inputBudget, pressurePlan, trimToolContent, choosePrefix, chooseChunkPrefix, estimatedInput, SUMMARY_CAP } from './compaction-policy.js';
+import { contextOwner, inputBudget, pressurePlan, trimToolContent, choosePrefix, chooseChunkPrefix, estimatedInput, SUMMARY_CAP } from './compaction-policy.js';
 
 const REBUILD = 'HARNESS_ENHANCED_REBUILD_REQUEST';
 const TOO_LARGE = 'HARNESS_ENHANCED_INPUT_TOO_LARGE';
@@ -8,8 +8,7 @@ const TRANSIENT = new Set(['TRANSPORT', 'TIMEOUT', 'STREAM_CLOSED']);
 const sameRoute = (a, b) => a?.provider === b.provider && a?.model === b.model;
 const fail = (code, message) => ({ type: 'finish', reason: { kind: 'error', failure: { code, message } } });
 const toolTokens = tools => tools?.length ? Math.ceil(JSON.stringify(tools).length / 4) + 4 : 0;
-// The installed Google subscription CLI owns its transcript and only receives the newest user text.
-const externalHistory = provider => provider === 'antigravity';
+const managed = route => ['codex', 'fallback'].includes(contextOwner(route));
 
 /** Price the actual outbound transcript, before any replacement; use the native message estimator. */
 function price(ctx, llmApi, request, info, session) {
@@ -55,44 +54,40 @@ function price(ctx, llmApi, request, info, session) {
   return { rows, tools, system, warmThrough, heuristic: tools + rows.reduce((sum, row) => sum + row.tokens, 0) };
 }
 
-// Walk backwards to leave the longest possible prefix unchanged. Only
-// return a complete batch: a rejected trial must not cool the summary input.
-function planPrunes(ctx, rows, { turn, step }, { trimOnly, unread, required, overflow }) {
+// Only fallback policies and provider-confirmed overflow may trim old tools.
+function planPrunes(ctx, rows, { turn, step }, early, unread) {
   const proposals = [];
-  let saved = 0;
-  for (let i = unread - 1; i >= 0; i--) {
-    const { seq, event, message } = rows[i];
+  for (const [i, { seq, event, message }] of rows.entries()) {
+    if (i >= unread) break;
     if (event.type !== 'tool/result' || !message || event.surfaceOp?.op === 'replace'
       || (event.data.turn === turn && event.data.step >= step - 1)) continue;
-    if (trimOnly && (message.isError || (event.data.turn === turn && event.data.step >= step - 2))) continue;
+    if (early && (message.isError || (event.data.turn === turn && event.data.step >= step - 2))) continue;
     const content = trimToolContent(message.content);
     if (!content) continue;
     const replacement = { ...message, content };
     const before = ctx.tokenMeter.estimateMessage(message);
-    const gain = before - ctx.tokenMeter.estimateMessage(replacement);
-    if (gain <= 0) continue;
-    proposals.push({ seq, event, replacement, before });
-    saved += gain;
-    // A provider rejection means our window estimate cannot be trusted. Use
-    // all eligible reductions for the single allowed overflow retry.
-    if (saved >= required && !overflow) break;
+    const saved = before - ctx.tokenMeter.estimateMessage(replacement);
+    if (saved > 0) proposals.push({ seq, event, replacement, before, saved });
   }
-  if (saved >= required) return { proposals: proposals.reverse(), saved };
+  return proposals;
 }
 
-// At deep pressure prefer to keep the last reply if a safe earlier cut exists.
+// The fallback checkpoint cuts only after a completed older exchange.
 function recentExchange(rows, turn, { openTurnStartSeq }) {
+  const ends = new Set();
   let reply = rows.length;
+  let newerTurn;
   const human = rows.findLastIndex(({ event, seq, message }) => seq < openTurnStartSeq && event.type === 'user/message'
     && message?.source?.kind === 'user' && !message.source.rpcId?.startsWith('local-op:'));
   for (let i = rows.length - 1; i >= 0; i--) {
-    const { event, message } = rows[i];
-    if (event.type !== 'assistant/message' || event.data.turn >= turn) continue;
+    const { event, message, seq } = rows[i];
+    if (event.type !== 'assistant/message' || event.data.turn >= turn || event.data.turn === newerTurn) continue;
+    newerTurn = event.data.turn;
     if (!message || message.content.some(block => block.type === 'tool-call')) continue;
-    reply = i;
-    break;
+    if (reply === rows.length) reply = i;
+    else if (human < 0 || i < human) ends.add(seq);
   }
-  return { reply, human };
+  return { ends, reply, human };
 }
 
 function commitPrunes(session, proposals) {
@@ -142,7 +137,7 @@ function summaryFailure(error) {
 }
 
 // A restart can change the available tools before the first request. Recover the
-// previous prompt, not its output counters or the new declaration set. Never carry
+// previous prompt and its matching usage, not the new declaration set. Never carry
 // the adjustment across a replacement or reuse a shadowed assistant as an anchor.
 function replaySample(session, view, header, sessionApi) {
   let anchor;
@@ -165,7 +160,7 @@ function replaySample(session, view, header, sessionApi) {
 }
 
 /** One policy per preset scope. This only acts on this scope's own loop-built requests. */
-export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionApi }) {
+export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionApi, sourceSummary }) {
   if (typeof llmApi.isAgentLoopRequest !== 'function' || typeof llmApi.projectToolUpdates !== 'function'
     || typeof sessionApi.headerEquals !== 'function' || typeof compactionApi.toolPairingBalancedAfter !== 'function') {
     throw new Error('unsupported compaction hooks');
@@ -187,23 +182,33 @@ export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionA
     const budget = budgetOf(request, window);
     const view = price(ctx, llmApi, request, info, session);
     const header = session.requestHeader();
+    const owner = contextOwner(request);
     const sample = samples.get(session);
     let previous;
     if (calibrate && header && sameRoute(header.config, request)) {
       if (!sample) previous = replaySample(session, view, header, sessionApi);
-      else if (sample.window === window && sample.generation === session.surface.contentGeneration
-        && sessionApi.headerEquals(sample.header, header)) previous = sample;
+      else if ((owner === 'codex' || sample.window === window) && sample.generation === session.surface.contentGeneration
+        && sessionApi.headerEquals(owner === 'codex' ? { ...sample.header, tools: header.tools } : sample.header, header)) {
+        previous = sample;
+      }
     }
-    const total = estimatedInput(view.heuristic, previous);
-    if (total > view.heuristic && previous.heuristic > 0) {
-      // Allocate the measured excess only to the sampled prompt, not to the
-      // response, subsequent instructions or new tool output. Keep raw prices
-      // for native shrink validation and the protected-input lower bound.
-      const factor = 1 + (total - view.heuristic) / previous.heuristic;
-      const anchor = view.rows.findLastIndex(row => row.event.type === 'assistant/message');
+    const anchor = previous ? view.rows.findLastIndex(row => row.event.type === 'assistant/message') : -1;
+    const reply = owner === 'codex' ? view.rows[anchor] : undefined;
+    let total = estimatedInput(view.heuristic, previous, reply?.tokens);
+    if (previous?.heuristic > 0 && (reply || total > view.heuristic)) {
+      // Only the old prefix can be repriced. Even removing all previous tools
+      // must not discount newly admitted instructions, results or declarations.
+      const output = previous.usage.outputTokens;
+      const metered = previous.usage.inputTokens + (previous.usage.cacheReadTokens ?? 0) + (previous.usage.cacheWriteTokens ?? 0);
+      if (reply && Number.isSafeInteger(output) && output > 0 && Number.isSafeInteger(metered) && metered > 0) reply.priced = output;
+      const correction = total - view.heuristic - (reply?.priced === undefined ? 0 : reply.priced - reply.tokens);
+      const prefix = view.rows.slice(0, anchor).reduce((sum,row) => sum + row.tokens, 0);
+      const change = Math.max(-prefix, correction);
+      total += change - correction;
+      const factor = 1 + change / Math.max(1, change < 0 ? prefix : previous.heuristic);
       for (let i = 0; i < anchor; i++) view.rows[i].priced = Math.floor(view.rows[i].tokens * factor);
     }
-    return { ...view, ...budget, info, window, header, total };
+    return { ...view, ...budget, owner, info, window, header, total };
   }
 
   async function reduce(record, view, { overflow = false, switchSource, checkOnly = false } = {}) {
@@ -225,26 +230,33 @@ export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionA
     if (!switchSource && initial.protectedTokens > view.budget) return initial.explanation;
     if (checkOnly) return view.total > view.budget ? initial.explanation : undefined;
 
-    const trimOnly = plan.stage === 'trim';
-    const minimumGain = overflow ? Math.max(128, Math.floor(view.total * 0.05)) : trimOnly ? 1024 : 0;
-    const required = Math.max(view.total - plan.pruneLimit, minimumGain + 1);
-    const batch = planPrunes(ctx, view.rows, record, { trimOnly, unread: initial.unread, required, overflow });
-    if (batch) {
+    const early = plan.stage === 'trim' || plan.stage === 'checkpoint';
+    const minimumGain = overflow ? Math.max(128, Math.floor(view.total * 0.05))
+      : early ? Math.max(1024, Math.floor(view.total * 0.08)) : 0;
+    const candidates = view.owner === 'codex' && !overflow ? [] : planPrunes(ctx, view.rows, record, early, initial.unread);
+    const saved = candidates.reduce((sum, item) => sum + item.saved, 0);
+    const trim = () => {
+      if (saved <= minimumGain) return;
       signal.throwIfAborted();
-      commitPrunes(session, batch.proposals);
-      ctx.logger.info(`harness-enhanced-compaction: tool result trim, ${view.total} → ~${view.total - batch.saved} input tokens`);
+      commitPrunes(session, candidates);
+      ctx.logger.info(`harness-enhanced-compaction: tool result trim, ${view.total} → ~${view.total - saved} input tokens`);
       return 'changed';
-    }
-    if (trimOnly) return;
+    };
+    if (plan.stage === 'trim' || (saved > minimumGain && view.total - saved <= plan.pruneLimit)) return trim();
 
+    // When moving from a large DeepSeek history to a smaller Codex window,
+    // the destination determines pressure but DSH owns the source summary.
+    const source = switchSource && sourceSummary?.(agent, switchSource);
+    const replayRoute = source?.route ?? switchSource;
+    const summaryCap = source?.maxTokens ?? SUMMARY_CAP;
     let warmWindow;
     let warmInfo;
     if (switchSource) {
       const context = session.requestContext();
-      warmWindow = sameRoute(context, switchSource) ? context.contextWindow : undefined;
+      warmWindow = sameRoute(context, replayRoute) ? context.contextWindow : undefined;
       if (warmWindow === undefined) {
         try {
-          warmInfo = await ctx.llm.resolveModelInfo(switchSource.provider, switchSource.model, signal);
+          warmInfo = await ctx.llm.resolveModelInfo(replayRoute.provider, replayRoute.model, signal);
           warmWindow = warmInfo?.context?.contextWindow;
         } catch {
           signal.throwIfAborted();
@@ -256,7 +268,7 @@ export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionA
     let currentView = view;
     // A tool batch is indivisible, so two adjacent full chunks need not
     // each fill the window. Allow two per source window, never an open retry loop.
-    const summaryBudget = budgetOf({ ...(switchSource ?? request), maxTokens: SUMMARY_CAP }, switchSource ? warmWindow : view.window).budget;
+    const summaryBudget = budgetOf({ ...(replayRoute ?? request), maxTokens: summaryCap }, switchSource ? warmWindow : view.window).budget;
     if (!summaryBudget) return !switchSource && (overflow || view.total > view.budget) ? initial.explanation : undefined;
     const passLimit = Math.max(8, 2 * Math.ceil(view.total / summaryBudget));
     let changed = false;
@@ -264,11 +276,12 @@ export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionA
     for (let pass = 0; pass < passLimit; pass++) {
       const { spans, protectedTokens, explanation } = pass === 0 ? initial : inspectSurface(currentView, boundary, record);
       const { rows, total, budget } = currentView;
-      const { reply, human } = recentExchange(rows, record.turn, boundary);
+      const { ends, reply, human } = recentExchange(rows, record.turn, boundary);
+      if (early && !ends.size) return trim();
       const ceiling = overflow ? budget : plan.ceiling;
       if (!switchSource && protectedTokens > budget) return changed ? 'changed' : explanation;
 
-      const summaryRoute = switchSource ? { ...currentRequest, ...switchSource, maxTokens: SUMMARY_CAP, signal } : currentRequest;
+      const summaryRoute = switchSource ? { ...currentRequest, ...replayRoute, maxTokens: summaryCap, signal } : currentRequest;
       const warm = switchSource
         ? await snapshot(record, summaryRoute, { info: warmInfo, window: warmWindow, calibrate: false })
         : currentView;
@@ -279,10 +292,10 @@ export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionA
       // doesn't inherit the entire discrepancy between that prompt and its estimate.
       const auxiliaryBase = Math.max(warm.tools, toolTokens(summaryRoute.tools))
         + (rows[0]?.event.type === 'system/message' ? (warm.rows[0].priced ?? warm.rows[0].tokens) : 0);
-      const balancedAfter = seq => compactionApi.toolPairingBalancedAfter(session, seq);
-      const options = { total, target: plan.target,
-        ceiling, minimumGain: overflow ? Math.max(128, Math.floor(total * 0.05)) : 0,
-        summaryBudget, auxiliaryBase, warmRows: warm.rows, warmThrough: warm.warmThrough, balancedAfter };
+      const balancedAfter = seq => (!early || ends.has(seq)) && compactionApi.toolPairingBalancedAfter(session, seq);
+      const options = { total, target: plan.target, preferExchange: view.owner === 'codex',
+        ceiling, minimumGain: early ? Math.floor(total * 0.10) : overflow ? Math.max(128, Math.floor(total * 0.05)) : 0,
+        summaryCap, summaryBudget, auxiliaryBase, warmRows: warm.rows, warmThrough: warm.warmThrough, balancedAfter };
       let range;
       let chunk;
       for (const span of spans) {
@@ -290,18 +303,19 @@ export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionA
         const bounds = { ...options, ...span };
         // A tighter cut must still include the active tool declaration update;
         // otherwise an addition-only provider replays different tool schemas.
-        if (human > span.start && human < span.stop && human > warm.warmThrough) {
+        if (!early && human > span.start && human < span.stop && human > warm.warmThrough) {
           range = choosePrefix(rows, { ...bounds, stop: human });
         }
-        if (reply > span.start && reply < span.stop && reply > warm.warmThrough) {
+        if (!early && reply > span.start && reply < span.stop && reply > warm.warmThrough) {
           range ??= choosePrefix(rows, { ...bounds, stop: reply });
         }
         range ??= choosePrefix(rows, bounds);
         if (range) break;
-        if (total > ceiling) chunk ??= chooseChunkPrefix(rows, bounds);
+        if (!early && total > ceiling) chunk ??= chooseChunkPrefix(rows, bounds);
       }
       const selection = range ?? chunk;
       if (!selection) {
+        if (early) return trim();
         if (changed) return 'changed';
         warn(`没有能安全缩短请求的历史段。${explanation}`);
         if (overflow || !switchSource && total > budget) return explanation;
@@ -309,7 +323,7 @@ export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionA
       }
       signal.throwIfAborted();
       const generation = session.surface.contentGeneration;
-      const compact = () => engine.compactRegion(selection.start, selection.end, agent, signal);
+      const compact = () => (source?.engine ?? engine).compactRegion(selection.start, selection.end, agent, signal);
       try {
         await compact();
       } catch (error) {
@@ -346,10 +360,13 @@ export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionA
 
   ctx.on('agent/pre-step', async (payload, next) => {
     const decision = await next();
-    if (decision.kind === 'enter') {
+    if (decision.kind === 'enter' && managed(payload.modelSelection)) {
       const { agent, turn, step, signal } = payload;
       const previous = active.get(signal);
       active.set(signal, { agent, turn, step, signal, overflowTried: previous?.turn === turn && previous.overflowTried });
+    } else if (decision.kind === 'enter') {
+      active.delete(payload.signal);
+      samples.delete(payload.agent.session);
     }
     return decision;
   });
@@ -362,7 +379,7 @@ export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionA
     const session = record?.agent.session;
     const previous = session?.requestHeader();
     if (!previous || sameRoute(previous.config, config) || signal.aborted || lifetime.signal.aborted
-      || externalHistory(config.provider)) return config;
+      || !managed(config)) return config;
     let generation;
     try {
       const request = { ...config, signal, tools: previous.tools, messages: session.deriveMessages(), toolHistory: session.toolHistory() };
@@ -401,7 +418,7 @@ export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionA
 
   ctx.on('llm/stream', async function* (request, next) {
     const record = request.signal && active.get(request.signal);
-    if (!record || lifetime.signal.aborted || externalHistory(request.provider)
+    if (!record || lifetime.signal.aborted || !managed(request)
       || record.agent.session.id !== request.sessionId || !llmApi.isAgentLoopRequest(request)) {
       yield* next();
       return;
@@ -445,9 +462,10 @@ export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionA
     let usage;
     for await (const chunk of next()) {
       if (chunk.type === 'usage') usage = chunk.usage;
-      if (chunk.type === 'finish' && usage && record.view?.header
-        && !['error', 'aborted'].includes(chunk.reason.kind)) {
-        samples.set(session, { usage, heuristic: record.view.heuristic, header: record.view.header, window, generation });
+      if (chunk.type === 'finish' && !['error', 'aborted'].includes(chunk.reason.kind)) {
+        if (usage && record.view?.header) {
+          samples.set(session, { usage, heuristic: record.view.heuristic, header: record.view.header, window, generation });
+        } else samples.delete(session);
       }
       yield chunk;
     }

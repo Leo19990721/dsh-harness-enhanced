@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { inputBudget, pressurePlan, estimatedInput, trimToolContent, choosePrefix, chooseChunkPrefix, summaryEvidence, summaryDeclarations, summaryMessages, SUMMARY_CAP, CHECKPOINT_MARGIN, SUMMARY_PROMPT_MARGIN } from '../compaction-policy.js';
+import { inputBudget, pressurePlan, contextOwner, estimatedInput, trimToolContent, choosePrefix, chooseChunkPrefix, summaryEvidence, summaryDeclarations, summaryMessages, SUMMARY_CAP, CHECKPOINT_MARGIN, SUMMARY_PROMPT_MARGIN } from '../compaction-policy.js';
 
 const routed = (provider, model, window, maxTokens) => inputBudget({ provider, model, window, maxTokens });
 
@@ -30,30 +30,43 @@ test('Codex uses the prepared route window without reserving an unsent output ca
     { budget: 475_000, threshold: 450_000 });
 });
 
-test('automatic stages use the measured input; the switch gate and overflow are independent', () => {
+test('route ownership uses real providers, explicit model names and bounded relay budgets', () => {
+  for (const provider of ['deepseek-official', 'deepseek-account', 'deepseek']) {
+    assert.equal(contextOwner({ provider, model: 'pool' }), 'native');
+  }
+  assert.equal(contextOwner({provider:'company-epai',model:'deepseek-v4-pro'}), 'native');
+  assert.equal(contextOwner({provider:'relay',model:'org/DeepSeek-V4-Flash'}), 'native');
+  assert.equal(contextOwner({provider:'relay',model:'not-deepseek'}), 'fallback');
+  assert.equal(contextOwner({provider:'codex',model:'~account:fixture:gpt-astra'}), 'codex');
+  assert.equal(contextOwner({provider:'codex',model:'fixture-pool'}), 'codex');
+  assert.equal(contextOwner({provider:'relay',model:'openai/gpt-6.3-astra'}), 'codex');
+  assert.equal(contextOwner({provider:'antigravity',model:'gpt-alias'}), 'external');
+  assert.deepEqual(routed('relay','gpt-6.3-astra',272_000,128_000), { budget:144_000, threshold:144_000 });
+  assert.deepEqual(routed('relay','openai/gpt-6.3-astra',272_000,20_000), { budget:252_000, threshold:244_800 });
+});
+
+test('Codex uses 90% of the raw window, not 90% of its usable portion', () => {
   const route = routed('codex', 'gpt-astra', 272_000, 128_000);
-  const plan = (total, options) => pressurePlan({ ...route, window: 272_000, total, tools: 0, system: 0 }, options);
+  const plan = (total, options) => pressurePlan({ ...route, owner:'codex', window: 272_000, total, tools: 0, system: 0 }, options);
   for (const [size, stage] of [[135_999, undefined], [136_000, undefined], [190_399, undefined],
-    [190_400, 'trim'], [217_599, 'trim'], [217_600, 'deep'], [244_799, 'deep'], [244_800, 'urgent']]) {
+    [190_400, undefined], [217_599, undefined], [217_600, undefined], [244_799, undefined], [244_800, 'urgent']]) {
     assert.equal(plan(size)?.stage, stage, String(size));
   }
-  assert.equal(plan(190_400).pruneLimit, 163_200);
-  assert.equal(plan(217_599).pruneLimit, 163_200);
-  assert.equal(plan(217_600).pruneLimit, 184_960);
-  assert.equal(plan(220_000).target, 108_800);
-  assert.equal(plan(245_000).target, 95_200);
+  assert.equal(pressurePlan({owner:'native', ...route, window:272_000,total:280_000}), undefined);
+  assert.equal(pressurePlan({owner:'native', ...route, window:272_000,total:280_000},{overflow:true}), undefined);
+  assert.equal(plan(245_000).target, 108_800);
   assert.equal(plan(230_000, { switchSource: {} }), undefined);
   assert.equal(plan(90_000, { overflow: true }).stage, 'urgent');
   assert.ok(plan(90_000, { overflow: true }).target <= 54_000);
-  const relay = routed('company-epai', 'deepseek', 262_144, 65_536);
+  const relay = routed('relay', 'other', 262_144, 65_536);
   const relayLine = Math.floor((relay.threshold * 100 / 90) * 0.7);
-  assert.equal(pressurePlan({ ...relay, window: 262_144, total: relayLine - 1 }), undefined);
-  assert.equal(pressurePlan({ ...relay, window: 262_144, total: relayLine }).stage, 'trim');
+  assert.equal(pressurePlan({ ...relay, window: 262_144, total: relayLine - 1 }).stage, 'trim');
+  assert.equal(pressurePlan({ ...relay, window: 262_144, total: relayLine }).stage, 'checkpoint');
   assert.equal(pressurePlan({ ...relay, window: 262_144, total: 187_000 }).stage, 'urgent');
   assert.equal(pressurePlan({ ...relay, window: 262_144, total: 172_000 }).stage, 'deep');
 });
 
-test('native DeepSeek and relays consume their own shared input/output window', () => {
+test('shared-window source budgets still bound a handoff from DeepSeek to Codex', () => {
   for (const provider of ['deepseek-account', 'deepseek-official']) {
     for (const model of ['deepseek-v4-pro', 'deepseek-v4-flash']) {
       assert.deepEqual(routed(provider, model, 1_048_576, 256_000),
@@ -85,6 +98,15 @@ test('cache reads and writes count as input; previous output does not', () => {
   const usage = { inputTokens: 30_000, cacheReadTokens: 65_000, cacheWriteTokens: 9_000, outputTokens: 100_000, totalTokens: 204_000 };
   assert.equal(estimatedInput(103_000, { usage, heuristic: 100_000 }), 107_000);
   assert.equal(estimatedInput(103_000, { usage, heuristic: 111_000 }), 103_000);
+});
+
+test('Codex substitutes the last metered output once, without double counting reasoning or charging a cap', () => {
+  const usage = { inputTokens: 1_000, cacheReadTokens: 239_000, outputTokens: 2_500, reasoningTokens: 1_500 };
+  assert.equal(estimatedInput(224_000, {usage,heuristic:220_000}, 1_000),245_500);
+  assert.equal(estimatedInput(224_000, {usage,heuristic:220_000}),244_000);
+  assert.equal(estimatedInput(224_000, {usage:{...usage,outputTokens:undefined},heuristic:220_000},1_000),244_000);
+  assert.equal(estimatedInput(274_000, {usage,heuristic:270_000},1_000),245_500);
+  assert.equal(estimatedInput(274_000, {usage,heuristic:270_000}),274_000);
 });
 
 test('tool trims leave small text untouched, retaining Unicode edges and middle file locators', () => {

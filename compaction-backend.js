@@ -4,7 +4,7 @@ import BasicCompactionEngine from '@deepseek-ai/dsh-compaction-basic';
 
 // The documented summarize hook owns only the auxiliary call. The native
 // region transaction still owns validation, shrink checks, framing and storage.
-async function summarize(ctx, config, input, agent, signal, { BlockAssembler, contentHasImage, LlmError }, summaryMessages) {
+async function summarize(ctx, config, input, agent, signal, { BlockAssembler, contentHasImage, LlmError }, { summaryMessages, summaryDeclarations }) {
   const latest = agent.session.requestHeader()?.config;
   const options = agent.options;
   const conversation = latest?.provider && latest.model ? latest : options;
@@ -15,11 +15,21 @@ async function summarize(ctx, config, input, agent, signal, { BlockAssembler, co
   const model = configuredProvider ? configuredModel : (latest ?? options).model;
   if (!provider || !model) throw new Error('no provider/model available for summarization: set both BasicCompactionConfig summarization fields, route one request, or set both AgentOptions fields');
   const maxTokens = policy?.maxTokens ?? config.maxTokens;
+  const history = agent.session.toolHistory();
+  // Check current capabilities before replaying a saved effort: pinned routes,
+  // changed defaults and retired levels must not break /compact on resume.
+  let info;
+  if (!configuredProvider && provider === 'codex' && model === latest?.model && latest.provider === provider
+    && (latest.reasoningEffort || history?.updates?.length)) {
+    try { info = await ctx.llm.resolveModelInfo(provider, model, signal); }
+    catch { signal?.throwIfAborted(); }
+  }
+  const effort = info?.reasoning?.efforts?.find(row => row.id === latest?.reasoningEffort)?.id;
   const assembler = new BlockAssembler();
   for await (const chunk of ctx.llm.stream({
     provider, model, maxTokens, messages: summaryMessages(input.messages, agent.session.header.origin === 'subagent'),
-    toolHistory: agent.session.toolHistory(),
-    ...(input.tools === undefined ? {} : { tools: [...input.tools] }),
+    ...summaryDeclarations(input, history, info?.toolUpdate),
+    ...(effort === undefined ? {} : { reasoningEffort: effort }),
     sessionId: agent.session.id, purpose: 'compaction', ...(signal === undefined ? {} : { signal }),
   })) assembler.push(chunk);
 
@@ -47,12 +57,13 @@ export async function apply(ctx, { enhanced = true, ...config } = {}) {
   let backend;
   try {
     if (enhanced) {
-      const [llmApi, { SUMMARY_CAP, summaryMessages }] = await Promise.all([
+      const [llmApi, rules] = await Promise.all([
         import('@deepseek-ai/dsh-llm'), import('./compaction-policy.js'),
       ]);
+      const { SUMMARY_CAP } = rules;
       class GovernedCompaction extends BasicCompactionEngine {
         summarize(input, agent, signal) {
-          return summarize(this.ctx, this.config, input, agent, signal, llmApi, summaryMessages);
+          return summarize(this.ctx, this.config, input, agent, signal, llmApi, rules);
         }
       }
       if (config.auto === false) {

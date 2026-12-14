@@ -2,6 +2,7 @@ import { FAILED_MESSAGE_PATH, MAX_RECOVERY_EVENTS, failureProof, isCompactionId,
 import { recoverFailedText } from './failed-message.js';
 import { registerDirectoryLinkHost } from './directory-link-host.js';
 import { registerSafeIdleUpgradeHost } from './safe-idle-upgrade-host.js';
+import { registerCacheWindowHost } from './cache-window-host.js';
 export { registerLocalSessionsHost } from './local-sessions-host.js';
 export { registerSubagentDiagnosticsHost } from './subagent-diagnostics-host.js';
 
@@ -24,6 +25,7 @@ function numberParam(params, name) {
 export function apply(ctx) {
   registerDirectoryLinkHost(ctx);
   registerSafeIdleUpgradeHost(ctx);
+  registerCacheWindowHost(ctx);
   // The Host read is optional. Both sidebar enhancements remain client-only.
   ctx.inject(['connection', 'sessions', 'sessionQuery'], scope => {
     const lifetime = new AbortController();

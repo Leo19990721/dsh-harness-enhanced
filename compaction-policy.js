@@ -70,10 +70,42 @@ export function summaryEvidence(message, subagent) {
 export function summaryMessages(messages, subagent) {
   const evidence = messages.map(message => summaryEvidence(message, subagent)).join('');
   const replay = messages.slice();
-  const first = replay.findIndex(message => message.role !== 'system');
+  // A tool activation is metadata, not an assistant-led fragment. Do not put
+  // synthetic user text ahead of the already-cached initial question.
+  const first = replay.findIndex(message => message.role !== 'system' && message.role !== 'developer');
   if (first >= 0 && replay[first].role !== 'user') replay.splice(first, 0, userInput(REPLAY_LEAD_IN));
   replay.push(userInput(`${SUMMARY_INSTRUCTION}\n\nSource evidence:${evidence || ' (none)'}`));
   return replay;
+}
+
+// An auxiliary prefix often ends before the last ToolSearch result. DSH's
+// all-or-nothing history projection would then put *every* new schema at the
+// front. Restrict to a true contiguous prefix of additions, never restore a
+// removed/replaced schema, and never change the durable session history.
+export function summaryDeclarations(input, history, toolUpdate) {
+  const current = { toolHistory: history, ...(input.tools === undefined ? {} : { tools: [...input.tools] }) };
+  if (toolUpdate !== 'addition-only' || !history?.tools?.length || !history.updates?.length || !input.tools) return current;
+  const present = new Set(input.messages.filter(m => m.role === 'developer').map(m => m.id));
+  const cut = history.updates.findIndex(update => !present.has(update.messageId));
+  if (cut < 0 || history.updates.slice(cut).some(update => present.has(update.messageId))) return current;
+  const active = new Map(input.tools.map(t => [t.name, t]));
+  const seen = new Set();
+  const matches = tool => {
+    const now = active.get(tool.name);
+    if (seen.has(tool.name) || !now || now.description !== tool.description
+      || now.deferLoading !== tool.deferLoading || JSON.stringify(now.parameters) !== JSON.stringify(tool.parameters)) return false;
+    seen.add(tool.name);
+    return true;
+  };
+  if (!history.tools.every(matches)) return current;
+  let prefixLength = history.tools.length;
+  for (const [i, update] of history.updates.entries()) {
+    if (!update.additions.length || !update.additions.every(matches)) return current;
+    if (i < cut) prefixLength += update.additions.length;
+  }
+  if (active.size !== seen.size || input.tools.length !== seen.size) return current;
+  const tools = [...seen].slice(0, prefixLength).map(name => active.get(name));
+  return { tools, toolHistory: { tools: history.tools, updates: history.updates.slice(0, cut) } };
 }
 
 /** Context semantics of the named routes; a Gemini model ID on a relay proves nothing. */

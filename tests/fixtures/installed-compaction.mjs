@@ -75,7 +75,8 @@ class Adapter extends llm.LlmAdapter {
   async resolveModel(provider, id) {
     this.resolutions++;
     return { provider, id, name: id, context: { contextWindow: id === SOL ? 500_000 : id === SMALL ? 100_000 : W },
-      defaultMaxTokens: this.outputCap, inputModalities: ['text'], ...(this.toolUpdate ? { toolUpdate: this.toolUpdate } : {}) };
+      defaultMaxTokens: this.outputCap, inputModalities: ['text'], ...(this.toolUpdate ? { toolUpdate: this.toolUpdate } : {}),
+      ...(this.reasoning ? { reasoning: this.reasoning } : {}) };
   }
   async *stream(request) {
     const auxiliary = request.purpose === 'compaction';
@@ -140,7 +141,8 @@ async function harness(t, options = {}) {
   }
   async function createHandle(turns = [], model = ASTRA) {
     const sessionId = `fixture-${randomUUID()}`;
-    return ctx.agents.create({ sessionId, seed: await history(ctx, sessionId, turns), agentOptions: { provider, model },
+    return ctx.agents.create({ sessionId, seed: await history(ctx, sessionId, turns), agentOptions: { provider, model,
+      ...(options.effort ? { reasoningEffort: options.effort } : {}) },
       async setup(agentCtx) { await ctx.agentPresets.mount(agentCtx, 'fixture'); } });
   }
   return { ctx, adapter, create, createHandle, unregister };
@@ -295,6 +297,30 @@ test('installed overlays preserve native entries except the compaction backend',
     assert.equal(active.has('minimal'), false);
     assert.deepEqual(active.get('standard'), standard.config);
   } finally { await ctx.fiber.dispose(); }
+});
+
+test('live session projection backfills token usage, streams updates and stays out of summaries', async t => {
+  const { ctx, adapter, create } = await harness(t);
+  const { CACHE_WINDOW_PROJECTION_KEY: key, summarizeCacheWindow } = await import('../../cache-window.js');
+  const { registerCacheWindowHost } = await import('../../cache-window-host.js');
+  const agent = await create();
+  adapter.usage = { inputTokens: 40, outputTokens: 5, cacheReadTokens: 50, cacheWriteTokens: 10 };
+  await send(ctx, agent, 'before registration');
+  await ctx.plugin({apply:registerCacheWindowHost}).await();
+  const get = () => ctx.sessionProjections.getProjections(agent.session).values;
+  assert.equal(ctx.sessionProjections.summaryKeys().has(key), false);
+  assert.equal(summarizeCacheWindow(get()[key], Date.now()).text, '50%');
+  const changed = [];
+  const stop = ctx.sessionProjections.onChanged((session, k, value) => {
+    if (session.id === agent.session.id && k === key) changed.push(value);
+  });
+  adapter.usage = { inputTokens: 10, outputTokens: 5, cacheReadTokens: 190 };
+  await send(ctx, agent, 'after registration');
+  stop();
+  const values = get();
+  assert.deepEqual(changed.at(-1), values[key]);
+  assert.equal(values.tokenUsage.cacheReadTokens, 240);
+  assert.equal(summarizeCacheWindow(values[key], Date.now()).text, '80%');
 });
 
 test('Astra keeps 100k unchanged, with one exact-route preparation', async t => {
@@ -660,6 +686,25 @@ test('newly assembled tools can cause a crossing without a new long message', as
   assert.equal(adapter.summaries[0].tools[0].name, 'new_fixture');
   assert.deepEqual(adapter.summaries[0].tools, adapter.ordinary[1].tools);
   assertAdmittedOnce(agent, id);
+});
+
+test('Codex summary keeps the non-default route effort and an unmodified warm prefix', async t => {
+  const { ctx, adapter, create } = await harness(t, { effort: 'max' });
+  adapter.reasoning = { efforts: [{id:'max',name:'Max'}, {id:'xhigh',name:'Extra'}], defaultEffort:'xhigh' };
+  adapter.toolUpdate = 'addition-only';
+  ctx.tools.register(fixtureTool('base_fixture', 'Base tool'));
+  const agent = await create([{ userTokens: 84_000 }, { userTokens: 104_000 }]);
+  await send(ctx, agent, 'first call');
+  ctx.tools.register(fixtureTool('extra_fixture', 'Dynamic fixture'));
+  await send(ctx, agent, 'tool activation');
+  const previous = adapter.ordinary[1];
+  assert.equal(previous.reasoningEffort,'max');
+  await send(ctx, agent, chars(32_000));
+  assert.equal(adapter.summaries.length,1);
+  const summary = adapter.summaries[0];
+  assert.equal(summary.reasoningEffort,previous.reasoningEffort);
+  assert.deepEqual(summary.messages.slice(0,-1),previous.messages.slice(0,summary.messages.length-1));
+  assert.deepEqual(summary.tools.filter(t => !t.deferLoading),previous.tools.filter(t => !t.deferLoading));
 });
 
 test('warm replay preserves an addition-only route’s active tool declarations', async t => {

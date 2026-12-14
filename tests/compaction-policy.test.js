@@ -1,8 +1,25 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { inputBudget, pressurePlan, estimatedInput, trimToolContent, choosePrefix, chooseChunkPrefix, summaryEvidence, SUMMARY_CAP, CHECKPOINT_MARGIN, SUMMARY_PROMPT_MARGIN } from '../compaction-policy.js';
+import { inputBudget, pressurePlan, estimatedInput, trimToolContent, choosePrefix, chooseChunkPrefix, summaryEvidence, summaryDeclarations, summaryMessages, SUMMARY_CAP, CHECKPOINT_MARGIN, SUMMARY_PROMPT_MARGIN } from '../compaction-policy.js';
 
 const routed = (provider, model, window, maxTokens) => inputBudget({ provider, model, window, maxTokens });
+
+test('short Codex summaries replay only the in-range declarations, never resurrect inactive tools', () => {
+  const [base,a,b] = ['base','a','b'].map(name => ({ name, description: name, parameters: {type:'object'} }));
+  const history = { tools:[base], updates:[{messageId:'one',additions:[a]}, {messageId:'two',additions:[b]}] };
+  const messages = [{role:'system',content:[]}, {role:'developer',id:'one',content:[{type:'tool-addition',toolName:'a'}]},
+    {role:'user',content:[{type:'text',text:'q'}]}];
+  const input = {messages,tools:[base,a,b]};
+  assert.deepEqual(summaryMessages(messages,false).slice(0,-1),messages);
+  const project = (override = {}) => summaryDeclarations({...input,...override},history,'addition-only');
+  assert.deepEqual(project(), {tools:[base,a],toolHistory:{tools:[base],updates:history.updates.slice(0,1)}});
+  assert.deepEqual(project({messages:messages.slice(0,1)}).tools,[base]);
+  assert.equal(project({messages:[{role:'developer',id:'two'}]}).toolHistory,history);
+  assert.deepEqual(project({tools:[base,b]}).tools,[base,b]);
+  assert.equal(project({tools:[base,{...a,description:'changed'},b]}).toolHistory,history);
+  assert.equal(summaryDeclarations(input,history,undefined).toolHistory,history);
+  assert.equal(history.updates.length,2);
+});
 
 test('Codex uses the prepared route window without reserving an unsent output cap', () => {
   const astra = { budget: 258_400, threshold: 244_800 };

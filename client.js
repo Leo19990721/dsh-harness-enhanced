@@ -2511,6 +2511,662 @@ window.__ModuleLoader__.load({
         };
       }, 'harness-enhanced: retain sessions with draft attachments');
     }
+    const CACHE_WINDOW_PROJECTION_KEY = 'harnessEnhancedCacheWindow2h';
+    const CACHE_WINDOW_STATE_VERSION = 1;
+    const CACHE_WINDOW_MS = 2 * 60 * 60 * 1000;
+    // Keep a small deterministic clock-skew buffer beyond the 2-hour display window.
+    // Never merge across milliseconds: a cold rebuild can outweigh a whole minute.
+    const CACHE_WINDOW_RETENTION_MS = CACHE_WINDOW_MS + 5 * 60 * 1000;
+    const CACHE_WINDOW_EMPTY_TEXT = '—';
+
+    function isPlainObject(value) {
+      if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+      const proto = Object.getPrototypeOf(value);
+      return proto === Object.prototype || proto === null;
+    }
+
+    function isNonNegSafeInt(value) {
+      return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0);
+    }
+
+    function hasExactKeys(value, expected) {
+      const keys = Object.keys(value);
+      if (keys.length !== expected.length) return false;
+      for (const key of expected) {
+        if (!Object.hasOwn(value, key)) return false;
+      }
+      return true;
+    }
+
+    function isValidUsage(usage) {
+      if (!usage || typeof usage !== 'object') return false;
+      if (!isNonNegSafeInt(usage.inputTokens) || !isNonNegSafeInt(usage.outputTokens)) return false;
+      if (usage.cacheReadTokens !== undefined && !isNonNegSafeInt(usage.cacheReadTokens)) return false;
+      if (usage.cacheWriteTokens !== undefined && !isNonNegSafeInt(usage.cacheWriteTokens)) return false;
+      const billed = usage.inputTokens + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+      return Number.isSafeInteger(billed);
+    }
+
+    /**
+     * Mirror @deepseek-ai/dsh-token-meter/src/usage-projection.ts:81-86.
+     * Accepts only durable assistant/message and assistant/attempt settlements,
+     * excluding standalone compaction/summary and every other event type.
+     */
+    function extractAssistantUsage(event) {
+      if (!event || typeof event !== 'object' || !event.data || typeof event.data !== 'object') return undefined;
+      if (event.type === 'assistant/message' && event.data.usage !== undefined) {
+        return isValidUsage(event.data.usage) ? event.data.usage : undefined;
+      }
+      if (event.type !== 'assistant/message' && event.type !== 'assistant/attempt') return undefined;
+      const { stream } = event.data;
+      if (!Array.isArray(stream)) return undefined;
+      for (let index = stream.length - 1; index >= 0; index -= 1) {
+        const record = stream[index];
+        if (record?.type === 'chunk' && record.chunk?.type === 'usage') {
+          return isValidUsage(record.chunk.usage) ? record.chunk.usage : undefined;
+        }
+      }
+      return undefined;
+    }
+
+    function bucketsFromUsage(usage) {
+      return {
+        uncachedInputTokens: usage.inputTokens,
+        outputTokens: usage.outputTokens,
+        cacheReadTokens: usage.cacheReadTokens ?? 0,
+        cacheWriteTokens: usage.cacheWriteTokens ?? 0,
+      };
+    }
+
+    function bucketsEqual(left, right) {
+      return left.uncachedInputTokens === right.uncachedInputTokens
+        && left.outputTokens === right.outputTokens
+        && left.cacheReadTokens === right.cacheReadTokens
+        && left.cacheWriteTokens === right.cacheWriteTokens;
+    }
+
+    function billedInputOf(buckets) {
+      return buckets.uncachedInputTokens + buckets.cacheReadTokens + buckets.cacheWriteTokens;
+    }
+
+    function createInitialCacheWindowState() {
+      return { watermark: 0, buckets: [], last: null };
+    }
+
+    /**
+     * Pure deterministic fold mirroring @deepseek-ai/dsh-token-meter/src/usage-projection.ts:116-141.
+     * Only [timeMs, cacheReadTokens, billedInputTokens] crosses the wire. Expire
+     * against event.time, not Date.now(), so cold replay is deterministic.
+     */
+    function foldCacheWindowEvent(state, event) {
+      if (!event || typeof event !== 'object' || !event.data || typeof event.data !== 'object') return state;
+      if (event.type === 'llm/retry-started') {
+        if (state.last !== null && state.last.turn === event.data.turn && state.last.step === event.data.step) {
+          return { watermark: state.watermark, buckets: state.buckets, last: null };
+        }
+        return state;
+      }
+      if (event.type !== 'assistant/message' && event.type !== 'assistant/attempt') {
+        return state;
+      }
+      const usage = extractAssistantUsage(event);
+      if (usage === undefined) return state;
+      const { turn, step } = event.data;
+      const { time } = event;
+      if (!isNonNegSafeInt(turn) || !isNonNegSafeInt(step) || !isNonNegSafeInt(time)) return state;
+
+      const usageBuckets = bucketsFromUsage(usage);
+      const replacing = state.last !== null && state.last.turn === turn && state.last.step === step;
+      if (replacing && bucketsEqual(state.last, usageBuckets)) return state;
+
+      const watermark = Math.max(state.watermark, time);
+      const retainCutoff = watermark > CACHE_WINDOW_RETENTION_MS ? watermark - CACHE_WINDOW_RETENTION_MS : 0;
+      const newBilled = billedInputOf(usageBuckets);
+      const keepNew = newBilled > 0 && time >= retainCutoff;
+      const prevBilled = replacing ? billedInputOf(state.last) : 0;
+      const prevBucketId = replacing ? state.last.bucketId : -1;
+
+      let start = 0;
+      while (start < state.buckets.length && state.buckets[start][0] < retainCutoff) start++;
+      let nextBuckets = state.buckets;
+      if (start || prevBilled || keepNew) {
+        nextBuckets = state.buckets.slice(start);
+        if (prevBilled) {
+          const i = nextBuckets.findLastIndex(row => row[0] === prevBucketId);
+          if (i >= 0) {
+            const [, read, billed] = nextBuckets[i];
+            if (billed === prevBilled) nextBuckets.splice(i, 1);
+            else nextBuckets[i] = [prevBucketId, read - state.last.cacheReadTokens, billed - prevBilled];
+          }
+        }
+        if (keepNew) {
+          let i = nextBuckets.length;
+          while (i > 0 && nextBuckets[i - 1][0] > time) i--;
+          const before = nextBuckets[i - 1];
+          if (before?.[0] === time) nextBuckets[i - 1] = [time, before[1] + usageBuckets.cacheReadTokens, before[2] + newBilled];
+          else nextBuckets.splice(i, 0, [time, usageBuckets.cacheReadTokens, newBilled]);
+        }
+      }
+
+      return {
+        watermark,
+        buckets: nextBuckets,
+        last: {
+          turn,
+          step,
+          bucketId: time,
+          uncachedInputTokens: usageBuckets.uncachedInputTokens,
+          outputTokens: usageBuckets.outputTokens,
+          cacheReadTokens: usageBuckets.cacheReadTokens,
+          cacheWriteTokens: usageBuckets.cacheWriteTokens,
+        },
+      };
+    }
+
+    function parseBucketList(value) {
+      if (!Array.isArray(value)) {
+        throw new TypeError('cacheWindow view must be an array of [time, cacheRead, billedInput] tuples');
+      }
+      const out = new Array(value.length);
+      let prevBucketId = -1;
+      for (let i = 0; i < value.length; i += 1) {
+        const item = value[i];
+        if (!Array.isArray(item) || item.length !== 3) {
+          throw new TypeError(`cacheWindow bucket[${i}] must be a 3-element tuple`);
+        }
+        const [time, cacheRead, billedInput] = item;
+        if (!isNonNegSafeInt(time) || !isNonNegSafeInt(cacheRead) || !isNonNegSafeInt(billedInput)
+          || billedInput === 0 || cacheRead > billedInput) {
+          throw new TypeError(`cacheWindow bucket[${i}] carries invalid token counts`);
+        }
+        if (time <= prevBucketId) {
+          throw new TypeError(`cacheWindow bucket[${i}] must have strictly increasing timestamps`);
+        }
+        prevBucketId = time;
+        out[i] = [time, cacheRead, billedInput];
+      }
+      return out;
+    }
+
+    const STATE_KEYS = ['watermark', 'buckets', 'last'];
+    const LAST_KEYS = ['turn', 'step', 'bucketId', 'uncachedInputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'];
+
+    function parseCacheWindowState(value) {
+      if (!isPlainObject(value) || !hasExactKeys(value, STATE_KEYS)) {
+        throw new TypeError('cacheWindow state must carry { watermark, buckets, last }');
+      }
+      if (!isNonNegSafeInt(value.watermark)) {
+        throw new TypeError('cacheWindow watermark must be a non-negative safe integer');
+      }
+      const buckets = parseBucketList(value.buckets);
+      let last = null;
+      if (value.last !== null) {
+        if (!isPlainObject(value.last) || !hasExactKeys(value.last, LAST_KEYS)) {
+          throw new TypeError('cacheWindow last must be null or a valid slot object');
+        }
+        const {
+          turn, step, bucketId, uncachedInputTokens, outputTokens, cacheReadTokens, cacheWriteTokens,
+        } = value.last;
+        if (!isNonNegSafeInt(turn) || !isNonNegSafeInt(step) || !isNonNegSafeInt(bucketId)
+          || !isNonNegSafeInt(uncachedInputTokens) || !isNonNegSafeInt(outputTokens)
+          || !isNonNegSafeInt(cacheReadTokens) || !isNonNegSafeInt(cacheWriteTokens)) {
+          throw new TypeError('cacheWindow last fields are invalid');
+        }
+        const billed = uncachedInputTokens + cacheReadTokens + cacheWriteTokens;
+        if (!Number.isSafeInteger(billed)) {
+          throw new TypeError('cacheWindow last billed input overflows safe integer');
+        }
+        if (billed > 0) {
+          const match = buckets.find(entry => entry[0] === bucketId);
+          if (match !== undefined && (match[1] < cacheReadTokens || match[2] < billed)) {
+            throw new TypeError('cacheWindow bucket does not cover last slot contribution');
+          }
+        }
+        last = {
+          turn, step, bucketId, uncachedInputTokens, outputTokens, cacheReadTokens, cacheWriteTokens,
+        };
+      }
+      return { watermark: value.watermark, buckets, last };
+    }
+
+    function makeSchema(parser) {
+      return {
+        parse: parser,
+        safeParse(value) {
+          try {
+            return { success: true, data: parser(value) };
+          } catch (error) {
+            return { success: false, error };
+          }
+        },
+      };
+    }
+
+    const cacheWindowViewSchema = makeSchema(parseBucketList);
+    const cacheWindowStateSchema = makeSchema(parseCacheWindowState);
+
+    function createCacheWindowProjectionDefinition() {
+      return {
+        key: CACHE_WINDOW_PROJECTION_KEY,
+        stateVersion: CACHE_WINDOW_STATE_VERSION,
+        stateSchema: cacheWindowStateSchema,
+        init: createInitialCacheWindowState,
+        apply: foldCacheWindowEvent,
+        wire: {
+          viewSchema: cacheWindowViewSchema,
+          view: state => state.buckets,
+          summary: false,
+        },
+      };
+    }
+
+    /** Exact port of @deepseek-ai/dsh-client-ui-chat/src/client/chat/token-format.ts. */
+    function roundedPercentUnits(cacheReadTokens, denominator, decimalPlaces) {
+      const unitsPerPercent = decimalPlaces === 0 ? 1 : 10;
+      const scale = unitsPerPercent * 100;
+      const doubledScale = scale * 2;
+      const denominatorQuotient = Math.floor(denominator / doubledScale);
+      const denominatorRemainder = denominator % doubledScale;
+      let lower = 0;
+      let upper = scale;
+      while (lower < upper) {
+        const candidate = Math.floor((lower + upper + 1) / 2);
+        const factor = candidate * 2 - 1;
+        const threshold = factor * denominatorQuotient
+          + Math.ceil((factor * denominatorRemainder) / doubledScale);
+        if (cacheReadTokens >= threshold) lower = candidate;
+        else upper = candidate - 1;
+      }
+      return lower;
+    }
+
+    function displayPercentUnits(units, decimalPlaces) {
+      if (decimalPlaces === 0) return String(units);
+      const whole = Math.floor(units / 10);
+      const tenths = units % 10;
+      return tenths === 0 ? String(whole) : `${whole}.${tenths}`;
+    }
+
+    function formatCacheHitPercent(cacheReadTokens, promptTokens, decimalPlaces = 0) {
+      if (!Number.isSafeInteger(promptTokens) || promptTokens <= 0) return null;
+      const clampedRead = !Number.isSafeInteger(cacheReadTokens) || cacheReadTokens <= 0
+        ? 0
+        : Math.min(cacheReadTokens, promptTokens);
+      const missedInputTokens = promptTokens - clampedRead;
+      if (missedInputTokens === 0) return '100';
+
+      const roundedUnits = roundedPercentUnits(clampedRead, promptTokens, decimalPlaces);
+      const fullHitUnits = decimalPlaces === 0 ? 100 : 1_000;
+      if (roundedUnits < fullHitUnits) return displayPercentUnits(roundedUnits, decimalPlaces);
+
+      let distinguishingPlaces = 1;
+      let scaledDoubleGap = missedInputTokens * 200;
+      const denominatorTens = Math.floor(promptTokens / 10);
+      while (scaledDoubleGap <= denominatorTens) {
+        scaledDoubleGap *= 10;
+        distinguishingPlaces += 1;
+      }
+      const denominatorOnes = promptTokens % 10;
+      let roundedLoss = 5;
+      for (let loss = 1; loss < 5; loss += 1) {
+        const factor = loss * 2 + 1;
+        const threshold = factor * denominatorTens + Math.floor((factor * denominatorOnes) / 10);
+        if (scaledDoubleGap <= threshold) {
+          roundedLoss = loss;
+          break;
+        }
+      }
+      return `99.${'9'.repeat(distinguishingPlaces - 1)}${10 - roundedLoss}`;
+    }
+
+    function summarizeCacheWindow(buckets, now, windowMs = CACHE_WINDOW_MS) {
+      if (!Array.isArray(buckets) || !Number.isFinite(now) || !Number.isFinite(windowMs) || windowMs <= 0) {
+        return {
+          cacheReadTokens: 0,
+          billedInputTokens: 0,
+          percent: null,
+          text: CACHE_WINDOW_EMPTY_TEXT,
+          nextExpiryAt: null,
+        };
+      }
+      const cutoff = now - windowMs;
+      let cacheReadTokens = 0;
+      let billedInputTokens = 0;
+      let nextExpiryAt = null;
+
+      for (let i = 0; i < buckets.length; i += 1) {
+        const entry = buckets[i];
+        if (!Array.isArray(entry) || entry.length < 3) continue;
+        const [time, cacheRead, billedInput] = entry;
+        if (!Number.isFinite(time) || !Number.isSafeInteger(billedInput) || billedInput <= 0) continue;
+        if (time < cutoff) continue;
+        if (time > now) {
+          nextExpiryAt = Math.min(nextExpiryAt ?? Infinity, time);
+          continue;
+        }
+        const safeRead = Number.isSafeInteger(cacheRead) && cacheRead > 0 ? Math.min(cacheRead, billedInput) : 0;
+        cacheReadTokens += safeRead;
+        billedInputTokens += billedInput;
+        nextExpiryAt = Math.min(nextExpiryAt ?? Infinity, time + windowMs + 1);
+      }
+
+      const percent = formatCacheHitPercent(cacheReadTokens, billedInputTokens);
+      return {
+        cacheReadTokens,
+        billedInputTokens,
+        percent,
+        text: percent === null ? CACHE_WINDOW_EMPTY_TEXT : `${percent}%`,
+        nextExpiryAt,
+      };
+    }
+
+    const CACHE_WINDOW_SLOT = 'conversation.composer.dock';
+    const CACHE_WINDOW_ENTRY_ID = 'harness-enhanced.cache-window';
+    const CACHE_WINDOW_NS = 'harnessEnhanced.cacheWindow';
+    const CACHE_WINDOW_ATTR = 'data-he-cache-window';
+    const CACHE_WINDOW_MAX_TIMER_MS = 60_000;
+
+    const CACHE_WINDOW_LOCALE = {
+      zh: { label: '缓存命中（2小时）' },
+      en: { label: 'Cache hit (2h)' },
+    };
+
+    function readCssProperty(element, property) {
+      const direct = element?.style?.getPropertyValue?.(property)?.trim();
+      if (direct) return direct;
+      const raw = element?.getAttribute?.('style');
+      if (typeof raw !== 'string') return '';
+      const escaped = property.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const match = new RegExp(`(?:^|;)\\s*${escaped}\\s*:\\s*([^;]+)`, 'i').exec(raw);
+      return match ? match[1].trim() : '';
+    }
+
+    function billedInputFromUsage(usage) {
+      if (!usage || typeof usage !== 'object') return 0;
+      return (usage.uncachedInputTokens ?? 0) + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
+    }
+
+    function countExpandedUsageTriggers(doc) {
+      const root = doc?.body ?? doc;
+      const docks = root?.querySelectorAll?.('[data-composer-dock]');
+      if (!docks) return 0;
+      let count = 0;
+      for (const dock of docks) {
+        const anchor = dock.querySelector?.('[data-composer-stat="usage"]');
+        const btn = anchor?.querySelector?.('button[aria-expanded]');
+        if (btn?.getAttribute?.('aria-expanded') === 'true') count += 1;
+      }
+      return count;
+    }
+
+    /**
+     * Match only the open Token usage dialog anchored to this exact composer dock's
+     * UsagePill trigger so side-by-side sessions never cross-contaminate.
+     * Supports both CSS Anchor Positioning (anchor-name/position-anchor) and
+     * browsers that drop unsupported anchor CSS properties (unambiguous single-open fallback).
+     */
+    function findUsageDialogList(dock, doc) {
+      const usageAnchor = dock?.querySelector?.('[data-composer-stat="usage"]');
+      if (!usageAnchor) return { expanded: false, dl: null };
+      const button = usageAnchor.querySelector?.('button[aria-expanded]');
+      if (!button || button.getAttribute('aria-expanded') !== 'true') {
+        return { expanded: false, dl: null };
+      }
+      const root = doc?.body ?? doc;
+      const lists = root?.querySelectorAll?.('dl[data-session-stats-usage]');
+      if (!lists || lists.length === 0) return { expanded: true, dl: null };
+
+      const anchorName = readCssProperty(usageAnchor, 'anchor-name');
+      if (anchorName) {
+        let anyPanelHasAnchor = false;
+        for (const dl of lists) {
+          const panel = dl.closest?.('[role="dialog"]');
+          const panelAnchor = panel ? readCssProperty(panel, 'position-anchor') : '';
+          if (panelAnchor) anyPanelHasAnchor = true;
+          if (panelAnchor === anchorName) {
+            return { expanded: true, dl };
+          }
+        }
+        if (anyPanelHasAnchor) return { expanded: true, dl: null };
+      }
+      return {
+        expanded: true,
+        dl: lists.length === 1 && countExpandedUsageTriggers(doc) === 1 ? lists[0] : null,
+      };
+    }
+
+    function removeCacheWindowRow(dl) {
+      if (!dl?.children) return;
+      for (const child of [...dl.children]) {
+        if (child.getAttribute?.(CACHE_WINDOW_ATTR)) child.remove();
+      }
+    }
+
+    /**
+     * Insert or update the single native-style <dt>/<dd> row directly under the
+     * official "缓存命中" row inside <dl data-session-stats-usage>, inheriting all
+     * host font, color, alignment, and grid spacing with zero added styles.
+     */
+    function syncCacheWindowRow(dl, { label, value, hasWholeCacheHit, ownerDoc }) {
+      if (!dl || !ownerDoc) return;
+      let labelNode = null;
+      let valueNode = null;
+      const nativeChildren = [];
+      for (const child of [...dl.children]) {
+        const mark = child.getAttribute?.(CACHE_WINDOW_ATTR);
+        if (mark === 'label') {
+          if (labelNode === null) labelNode = child;
+          else child.remove();
+        } else if (mark === 'value') {
+          if (valueNode === null) valueNode = child;
+          else child.remove();
+        } else {
+          nativeChildren.push(child);
+        }
+      }
+
+      const firstIsCacheHit = hasWholeCacheHit
+        && nativeChildren.length >= 2
+        && nativeChildren[0].tagName?.toUpperCase() === 'DT'
+        && nativeChildren[1].tagName?.toUpperCase() === 'DD';
+      const insertBeforeNode = firstIsCacheHit
+        ? (nativeChildren[2] ?? null)
+        : (nativeChildren[0] ?? null);
+
+      if (labelNode === null) {
+        labelNode = ownerDoc.createElement('dt');
+        labelNode.setAttribute(CACHE_WINDOW_ATTR, 'label');
+      }
+      if (valueNode === null) {
+        valueNode = ownerDoc.createElement('dd');
+        valueNode.setAttribute(CACHE_WINDOW_ATTR, 'value');
+      }
+      if (labelNode.textContent !== label) labelNode.textContent = label;
+      if (valueNode.textContent !== value) valueNode.textContent = value;
+
+      const alreadyPlaced = labelNode.parentNode === dl
+        && valueNode.parentNode === dl
+        && labelNode.nextSibling === valueNode
+        && valueNode.nextSibling === insertBeforeNode;
+      if (!alreadyPlaced) {
+        dl.insertBefore(labelNode, insertBeforeNode);
+        dl.insertBefore(valueNode, insertBeforeNode);
+      }
+    }
+
+    function registerCacheWindow(ctx, React, view = window, { now = () => Date.now() } = {}) {
+      const { createElement: h, useEffect, useLayoutEffect, useRef } = React;
+      const useSyncEffect = useLayoutEffect ?? useEffect;
+      const refreshedSessions = new Set();
+
+      ctx.effect(() => ctx.locale.register(CACHE_WINDOW_NS, CACHE_WINDOW_LOCALE), 'harness-enhanced: cache window translations');
+
+      function CacheWindowCompanion({ sessionId, useProjection, t }) {
+        const markerRef = useRef(null);
+        const syncRef = useRef(null);
+        const tokenUsage = useProjection('tokenUsage');
+        const samples = useProjection(CACHE_WINDOW_PROJECTION_KEY);
+        const hasProjectionData = Array.isArray(samples);
+        const hasWholeCacheHit = billedInputFromUsage(tokenUsage) > 0;
+        const translated = typeof t === 'function' ? t('label') : '';
+        const label = translated && translated !== 'label' ? translated : CACHE_WINDOW_LOCALE.zh.label;
+
+        const latestRef = useRef({ samples, hasProjectionData, hasWholeCacheHit, label });
+        latestRef.current = { samples, hasProjectionData, hasWholeCacheHit, label };
+
+        // On HMR reload over an already-open session, pull the newly registered
+        // Host projection once via the public sessions API.
+        useEffect(() => {
+          if (!sessionId || tokenUsage === undefined || samples !== undefined) return;
+          if (refreshedSessions.has(sessionId)) return;
+          if (refreshedSessions.size >= 128) refreshedSessions.clear();
+          refreshedSessions.add(sessionId);
+          try {
+            void Promise.resolve(ctx.sessions?.refreshProjections?.(sessionId)).catch(() => {
+              refreshedSessions.delete(sessionId);
+            });
+          } catch {
+            refreshedSessions.delete(sessionId);
+          }
+        }, [sessionId, tokenUsage, samples]);
+
+        useSyncEffect(() => {
+          const marker = markerRef.current;
+          const doc = marker?.ownerDocument ?? view?.document;
+          const dock = marker?.closest?.('[data-composer-dock]');
+          if (!doc || !dock) return undefined;
+
+          let attachedDl = null;
+          let dlObserver = null;
+          let bodyObserver = null;
+          let timerId = null;
+          let disposed = false;
+          let syncing = false;
+
+          const clearTimer = () => {
+            if (timerId !== null) {
+              view.clearTimeout(timerId);
+              timerId = null;
+            }
+          };
+
+          const stopBodyObserver = () => {
+            if (bodyObserver !== null) {
+              bodyObserver.disconnect();
+              bodyObserver = null;
+            }
+          };
+
+          const detachDl = () => {
+            clearTimer();
+            if (dlObserver !== null) {
+              dlObserver.disconnect();
+              dlObserver = null;
+            }
+            if (attachedDl !== null) {
+              removeCacheWindowRow(attachedDl);
+              attachedDl = null;
+            }
+          };
+
+          const sync = () => {
+            if (disposed || syncing) return;
+            syncing = true;
+            try {
+              clearTimer();
+              const current = latestRef.current;
+              if (!current.hasProjectionData) {
+                stopBodyObserver();
+                detachDl();
+                return;
+              }
+              const { expanded, dl } = findUsageDialogList(dock, doc);
+              if (dl !== attachedDl) {
+                detachDl();
+                if (dl !== null) {
+                  attachedDl = dl;
+                  if (typeof view.MutationObserver === 'function') {
+                    dlObserver = new view.MutationObserver(sync);
+                    dlObserver.observe(dl, { childList: true });
+                  }
+                }
+              }
+              if (expanded && dl === null) {
+                if (bodyObserver === null && doc.body && typeof view.MutationObserver === 'function') {
+                  bodyObserver = new view.MutationObserver(sync);
+                  bodyObserver.observe(doc.body, { childList: true });
+                }
+              } else {
+                stopBodyObserver();
+              }
+              if (attachedDl === null) return;
+
+              const currentNow = now();
+              const summary = summarizeCacheWindow(current.samples, currentNow, CACHE_WINDOW_MS);
+              syncCacheWindowRow(attachedDl, {
+                label: current.label,
+                value: summary.text,
+                hasWholeCacheHit: current.hasWholeCacheHit,
+                ownerDoc: doc,
+              });
+              dlObserver?.takeRecords?.();
+              if (summary.nextExpiryAt !== null && typeof view.setTimeout === 'function') {
+                const delay = Math.min(Math.max(1, summary.nextExpiryAt - currentNow), CACHE_WINDOW_MAX_TIMER_MS);
+                timerId = view.setTimeout(() => {
+                  timerId = null;
+                  sync();
+                }, delay);
+              }
+            } finally {
+              syncing = false;
+            }
+          };
+
+          syncRef.current = sync;
+          const dockObserver = typeof view.MutationObserver === 'function'
+            ? new view.MutationObserver(sync)
+            : null;
+          dockObserver?.observe(dock, {
+            subtree: true,
+            childList: true,
+            attributes: true,
+            attributeFilter: ['aria-expanded', 'style'],
+          });
+          const onVisibilityChange = () => {
+            if (doc.hidden !== true && attachedDl !== null) sync();
+          };
+          doc.addEventListener?.('visibilitychange', onVisibilityChange);
+          sync();
+
+          return () => {
+            disposed = true;
+            if (syncRef.current === sync) syncRef.current = null;
+            dockObserver?.disconnect();
+            stopBodyObserver();
+            doc.removeEventListener?.('visibilitychange', onVisibilityChange);
+            detachDl();
+          };
+        }, [sessionId]);
+
+        useSyncEffect(() => {
+          syncRef.current?.();
+        }, [samples, hasProjectionData, hasWholeCacheHit, label]);
+
+        return h('span', { ref: markerRef, hidden: true, 'aria-hidden': 'true' });
+      }
+
+      return ctx.slots.inject(CACHE_WINDOW_SLOT, () => ctx.slots.register({
+        name: CACHE_WINDOW_SLOT,
+        id: CACHE_WINDOW_ENTRY_ID,
+        order: 2,
+        locale: CACHE_WINDOW_NS,
+      }, props => {
+        if (typeof props?.sessionId !== 'string' || props.sessionId === '' || typeof props.useProjection !== 'function') {
+          return null;
+        }
+        return h(CacheWindowCompanion, { ...props, key: props.sessionId });
+      }));
+    }
 
     const overflow = 'button[type="button"][data-row-key^="overflow:"][aria-expanded]';
     const listArea = '[data-sidebar-list-area]';
@@ -2666,6 +3322,9 @@ window.__ModuleLoader__.load({
         });
         ctx.inject(['sessions', 'uiSession', 'conversation'], scope => {
           attachDraftAttachmentRetention(scope);
+        });
+        ctx.inject(['slots', 'locale', 'sessions'], scope => {
+          registerCacheWindow(scope, require('react'));
         });
         ctx.inject(['slots', 'sessions', 'uiWorkspace', 'sidebarRight', 'locale'], scope => {
           let primitives;

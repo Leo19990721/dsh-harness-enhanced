@@ -175,8 +175,7 @@ export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionA
 
   async function snapshot(record, request, { info, window, calibrate = true } = {}) {
     const session = record.agent.session;
-    const hasToolUpdates = request.provider !== 'codex'
-      && (request.toolHistory?.updates.length || request.tools?.some(tool => tool.deferLoading));
+    const hasToolUpdates = request.toolHistory?.updates.length || request.tools?.some(tool => tool.deferLoading);
     if (!info && (hasToolUpdates || request.messages.some(message => message.content.some(block => block.type === 'image')))) {
       info = await ctx.llm.resolveModelInfo(request.provider, request.model, request.signal);
     }

@@ -117,6 +117,9 @@ function makeAgent(id, { provider = 'codex', model = 'gpt-6.3-astra', header = {
     followup(message) {
       assert.equal(busy, undefined, 'followup arrived during maintenance');
       selfAgent.received.push(message);
+      selfAgent.startTurn(message);
+    },
+    startTurn(message) {
       selfAgent.inbox.nextTurn.push(message);
       log.push({ type: 'agent/inbox/spliced', data: { target: 'next-turn', start: selfAgent.inbox.nextTurn.length - 1, inserted: [message] } });
       turnCounter++;
@@ -419,6 +422,242 @@ test('a settlement turn after native pause must not replace the interrupted goal
   assert.equal(h.goalsMap.get(failed.id).phase,'paused');
   assert.deepEqual(continuation.goals,{expected:3,armed:2});
   assert.equal(continuation.needsReview,1);
+});
+
+function researchGoal(h, id = 'research') {
+  const agent = h.register(makeAgent(id, {
+    status: 'running', userSource: {kind:'goal', goalId:id, revision:11, round:5},
+    onCancel(a) {
+      if (a.cancels.length !== 1) return;
+      const paused = h.services.goals.pause(a);
+      a.log.at(-1).data.goal = {id, phase:'paused', revision:paused.revision};
+    },
+  }));
+  h.goalsMap.set(id, {id, phase:'active', activation:'armed', revision:11, roundsStarted:5, maxGoalRounds:256});
+  return agent;
+}
+
+// Deliver through both queue positions, like two children settling just after
+// the parent was stopped. Do not count a receipt as a restart followup.
+function receipt(a, kind = 'subagent-settled', {complete = false, second = false, turn = 2} = {}) {
+  const message = () => ({...ownerMsg('settled'), source:{kind, form:'notice'}});
+  const first = message();
+  a.startTurn(first);
+  a.inbox.nextTurn.shift();
+  a.log.push({type:'agent/inbox/spliced', data:{target:'next-turn', start:0, removedCount:1, inserted:[]}});
+  if (second) a.inject(message());
+  a.log.push({type:'step/start',data:{turn,step:1}}, {type:'user/message', surfaceOp:'append',data:first},
+    {type:'user/message',surfaceOp:'append',data:{source:{kind:'runtime-context',form:'snapshot'}}});
+  if (complete) {
+    a.log.push({type:'step/end',data:{turn,step:1}}, {type:'turn/end',data:{turn,reason:{kind:'completed'}}});
+    a.status = 'idle';
+  }
+}
+
+test('finalized stop: two child receipts in the quiet window preserve the checkpoint and never cancel the install', async t => {
+  let fired = false, original;
+  const h = await setup(t, { hooks: { beforeLedgerWrite(store) {
+    const row = store.checkpoint?.rows.find(r => r.id === 'research');
+    if (fired || !Number.isSafeInteger(row?.stopSeq)) return;
+    fired = true;
+    original = row;
+    receipt(a, 'subagent-settled', {second:true});
+  }}});
+  const a = researchGoal(h);
+  const batch = await h.queue([await h.pack('late-children')]);
+  await h.current.settled();
+  const final = await h.status(batch.id);
+  assert.equal(fired,true);
+  assert.equal(final.status,'completed');
+  assert.equal(h.calls.length,1);
+  assert.equal(a.cancels.length,2);
+  assert.ok(a.cancels.every(c => c.opts.keepInbox && c.cause.reason === `harness-restart:${original.messageId}`));
+  assert.equal(a.received.length,1);
+  assert.equal(a.received[0].id,original.messageId);
+  assert.equal(a.inbox.nextStep[0].source.kind,'subagent-settled');
+  assert.deepEqual(h.goalResumes,[{sessionId:a.id,goalId:a.id,revision:13}]);
+  assert.deepEqual(final.continuation,{persisted:1,needsReview:0,goals:{expected:1,armed:1}});
+});
+
+test('finalized stop: completed receipts and another running job survive a cancelled or failed restart', async t => {
+  for (const outcome of ['cancelled','helper_failed']) {
+    const h = await setup(t, {
+      install() {
+        receipt(a, 'subagent-settled', {complete:true});
+        receipt(a, 'tool-jobs', {turn:3});
+        return {changed:true,application:'restart-required',stage:'enable'};
+      },
+      desktop: { async restart() {
+        receipt(a, 'tool-jobs', {turn:4, complete:true});
+        return outcome;
+      } },
+    });
+    const a = researchGoal(h);
+    const batch = await h.queue([await h.pack('restart-late')]);
+    await h.current.settled();
+    const result = await h.status(batch.id);
+    assert.equal(result.restart.status,outcome);
+    assert.equal(a.received.length,1);
+    assert.equal(h.goalResumes.length,1);
+    assert.deepEqual(result.continuation.goals,{expected:1,armed:1});
+  }
+});
+
+test('finalized stop: mixed input, manual changes and untrusted wakeups supersede the receipt', async t => {
+  for (const variant of ['owner','queued','manual','changed','foreign','unknown','local','stale-goal','prior-owner']) {
+    const h = await setup(t, {install() {
+      if (variant === 'prior-owner') {
+        a.log.push({type:'turn/start',data:{turn:2}},{type:'user/message',data:ownerMsg()},
+          {type:'turn/end',data:{turn:2,reason:{kind:'completed'}}});
+      }
+      receipt(a,variant === 'unknown' ? 'plugin:unknown' : 'tool-jobs');
+      if (variant === 'owner') a.log.push({type:'user/message',data:ownerMsg()});
+      if (variant === 'queued') a.inject(ownerMsg());
+      if (variant === 'manual') h.services.goals.pause(a);
+      if (variant === 'changed') h.goalsMap.set(a.id,{...h.goalsMap.get(a.id),id:'replacement'});
+      if (variant === 'foreign') a.log.at(-2).data.source.principal = {kind:'guest'};
+      if (variant === 'local') a.log.push({type:'user/message',data:{source:{kind:'user',rpcId:'local-op:other'}}});
+      if (variant === 'stale-goal') a.log.push({type:'user/message',data:{source:{kind:'goal',goalId:a.id,revision:11,round:6}}});
+      return {application:'applied',changed:true};
+    }});
+    const a = researchGoal(h);
+    const batch = await h.queue([await h.pack('first'),await h.pack('second')]);
+    await h.current.settled();
+    assert.equal((await h.status(batch.id)).status,'partial',variant);
+    assert.equal(a.cancels.length,1,variant);
+    assert.equal(a.received.length,0,variant);
+    assert.equal(h.goalResumes.length,0,variant);
+  }
+});
+
+test('finalized stop: another root taking over must not strand a goal processing a late receipt', async t => {
+  const h = await setup(t, {install() {
+    receipt(a);
+    other.startTurn(ownerMsg());
+    return {application:'applied',changed:true};
+  }});
+  const a = researchGoal(h);
+  const other = h.register(makeAgent('takeover',{status:'running'}));
+  const batch = await h.queue([await h.pack('first'),await h.pack('second')]);
+  await h.current.settled();
+  const result = await h.status(batch.id);
+  assert.equal(result.status,'partial');
+  assert.equal(other.cancels.length,1);
+  assert.equal(other.status,'running');
+  assert.equal(a.received.length,1);
+  assert.deepEqual(result.continuation.goals,{expected:1,armed:1});
+});
+
+test('finalized stop: delivery reservation rechecks a just-arrived job receipt, not a new owner steer', async t => {
+  let fired = false;
+  const h = await setup(t, {hooks:{beforeLedgerWrite(store) {
+    if (fired || !store.batches[store.latestId]?.continuation?.needsReview) return;
+    fired = true;
+    receipt(a,'tool-jobs');
+    a.log.push({type:'user/message',data:scheduleChangeNotice()});
+    receipt(b,'tool-jobs');
+    b.inject(ownerMsg());
+    c.log.push({type:'job/settled',data:{jobId:'quiet-job',owner:c.id}});
+    c.inject({...ownerMsg(),source:{kind:'tool-jobs',form:'notice'}});
+  }}});
+  const a = researchGoal(h);
+  const b = researchGoal(h,'other');
+  const c = researchGoal(h,'quiet');
+  const batch = await h.queue([await h.pack('claim-race')]);
+  await h.current.settled();
+  const result = await h.status(batch.id);
+  assert.equal(fired,true);
+  assert.equal(a.cancels.length,2);
+  assert.equal(b.cancels.length,1);
+  assert.equal(b.received.length,0);
+  assert.equal(a.received.length,1);
+  assert.equal(c.received.length,1);
+  assert.deepEqual(result.continuation.goals,{expected:2,armed:2});
+});
+
+test('finalized stop: the exact next goal round of an idle job parent pauses and rearms at its new revision', async t => {
+  const h = await setup(t, {install() {
+    const message = {...ownerMsg(),source:{kind:'goal',goalId:'waiting',revision:7,round:3}};
+    parent.startTurn(message);
+    parent.inbox.nextTurn.shift();
+    parent.log.push({type:'agent/inbox/spliced',data:{target:'next-turn',start:0,removedCount:1,inserted:[]}},
+      {type:'step/start',data:{turn:2,step:1}}, {type:'user/message',data:message});
+    h.goalsMap.get(parent.id).roundsStarted = 3;
+    return {application:'applied',changed:true};
+  }});
+  const parent = h.register(makeAgent('job-parent',{status:'idle',onCancel(a) {
+    const goal = h.services.goals.pause(a);
+    a.log.at(-1).data.goal = goal;
+  }}));
+  parent.log.push({type:'turn/end',data:{turn:1,reason:{kind:'completed'}}});
+  h.goalsMap.set(parent.id,{id:'waiting',phase:'active',activation:'armed',revision:7,roundsStarted:2,maxGoalRounds:16});
+  h.jobs.push({id:'late-job',owner:parent.id,status:'running'});
+  const batch = await h.queue([await h.pack('idle-goal')]);
+  await h.current.settled();
+  assert.equal(parent.cancels.length,1);
+  assert.equal(parent.received.length,1);
+  assert.deepEqual(h.goalResumes,[{sessionId:parent.id,goalId:'waiting',revision:9}]);
+  assert.deepEqual((await h.status(batch.id)).continuation.goals,{expected:1,armed:1});
+});
+
+test('finalized stop: a cold restart retains only unconsumed receipts on an interrupted root', async t => {
+  const h = await setup(t, {
+    install() {
+      receipt(a,'subagent-settled',{second:true});
+      idle.inject({...ownerMsg(),source:{kind:'tool-jobs',form:'notice'}});
+      return {application:'restart-required',changed:true};
+    },
+    desktop:{async restart(check,_signal,invoked) {
+      assert.equal(await check(),true);
+      await invoked();
+      return 'requested';
+    }},
+  });
+  const a = researchGoal(h);
+  const idle = h.register(makeAgent('unrelated',{status:'running'}));
+  idle.cancel({kind:'user'},{keepInbox:true});
+  const batch = await h.queue([await h.pack('cold-settlement')],{waitTimeoutMs:5_000});
+  await h.current.settled();
+  assert.equal((await h.status(batch.id)).restart.status,'requested');
+  const expected = a.inbox.nextStep.map(m => m.id);
+  assert.equal(expected.length,1);
+  h.current.stop();
+  h.bundles.push({name:'cold-settlement',version:'1.0.0',installed:true,enabled:true,rows:[{entryId:'e1',moduleName:'cold-settlement'}]});
+  for (const agent of [a,idle]) {
+    agent.cancel({kind:'disposed'},{keepInbox:false});
+    agent.log.push({type:'session/end-seed',data:{inherited:false}});
+  }
+  h.live.length = 0;
+  const next = h.mount('0.1.33','proc-2');
+  await next.settled();
+  assert.equal(a.received.length,1);
+  assert.deepEqual(a.inbox.nextStep.map(m=>m.id),expected);
+  assert.equal(idle.received.length,0);
+  assert.equal(idle.inbox.nextStep.length,0);
+  await h.services.sessionController.resolveAgent(h.root.id);
+  assert.deepEqual((await h.status(batch.id,next)).continuation,{persisted:1,needsReview:0,goals:{expected:1,armed:1}});
+});
+
+test('fast receipt finishing before the first stop is finalized preserves only the original upgrade pause', async t => {
+  const h = await setup(t);
+  const a = researchGoal(h);
+  const b = researchGoal(h,'manual');
+  const c = researchGoal(h,'owner');
+  for (const root of [a,b,c]) {
+    const cancel = root.cancel;
+    root.cancel = (...args) => {
+      cancel(...args);
+      if (root === b) h.services.goals.pause(b);
+      if (root === c) root.log.push({type:'user/message',data:ownerMsg()});
+      receipt(root,'subagent-settled',{complete:true});
+    };
+  }
+  const batch = await h.queue([await h.pack('fast-receipt')]);
+  await h.current.settled();
+  assert.equal(a.received.length,1);
+  assert.equal(b.received.length,0);
+  assert.equal(c.received.length,0);
+  assert.deepEqual((await h.status(batch.id)).continuation,{persisted:1,needsReview:0,goals:{expected:1,armed:1}});
 });
 
 test('passive [SCHEDULE CHANGE], working-directory, and manually stopped root inboxes never deadlock conservative (interrupt: false) installs or restarts', async t => {

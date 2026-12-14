@@ -206,6 +206,70 @@ test('native goal interrupted before settlement wakeup is rearmed and actually r
   assert.deepEqual(state.batches.test.continuation.goals,{expected:1,armed:1});
 });
 
+for (const mode of ['restart','cancelled','completed-receipt','wake-during-abort','quiet-job']) {
+  test(`native goal resumes after a finalized checkpoint and late settlement: ${mode}`, {timeout:15_000}, async t => {
+    const h = await host(t);
+    const {ctx} = h;
+    await ctx.plugin(goalDriver);
+    const agent = await h.create();
+    const started = Promise.withResolvers(), bounced = Promise.withResolvers(), next = Promise.withResolvers();
+    const hang = req => new Promise(resolve => req.signal.addEventListener('abort',resolve,{once:true}));
+    h.adapter.next.set(agent.id, req => {started.resolve();return hang(req);});
+    ctx.goals.create(agent,{objective:'Resume the same native goal after a late receipt',maxGoalRounds:5});
+    await started.promise;
+    const original = ctx.goals.get(agent);
+    const state = {batches:{test:{}}};
+    const engine = () => restartContinuation({get:name=>ctx.get(name),shared:{},signal:h.signal,pollMs:5,warn:assert.fail,
+      freezeMessage:llm.freezeMessage,ledger:{read:async()=>structuredClone(state),change:fn=>fn(state,async()=>{})}});
+    const activity = {sample:async()=>({active:agent.status==='idle'?[]:[{reason:'agent_busy'}],ticket:1})};
+    const rc = engine();
+    const first = await rc.parkAll('test',{activity,stopTimeoutMs:3_000});
+    assert.equal(first.ok,true);
+    assert.ok(Number.isSafeInteger(first.rows[0].stopSeq));
+    assert.equal(first.rows[0].goal.id,original.id);
+    assert.equal(ctx.goals.get(agent).phase,'paused');
+    const child = () => llm.createUserMessage({source:{kind:'subagent-settled',form:'notice',senderSessionId:randomUUID()},content:text('done')});
+    if (mode === 'quiet-job') {
+      agent.inject(llm.createUserMessage({source:{kind:'tool-jobs',form:'notice'},content:text('quiet job')}));
+    } else {
+      h.adapter.next.set(agent.id, req => {
+        if (mode === 'wake-during-abort') req.signal.addEventListener('abort',()=>agent.steer(child()),{once:true});
+        bounced.resolve();
+        if (mode !== 'completed-receipt') return hang(req);
+      });
+      agent.followup(child());
+      await bounced.promise;
+      if (mode === 'completed-receipt') await agent.whenIdle();
+      else agent.inject(child());
+    }
+    if (mode === 'restart') {
+      const parked = await rc.parkAll('test',{activity,stopTimeoutMs:3_000});
+      assert.equal(parked.ok,true);
+      assert.equal(parked.rows[0].messageId,first.rows[0].messageId);
+      assert.equal(agent.status,'idle');
+      await rc.snapshotPreQuitInboxes('test');
+    }
+    const onWrapper = ()=>{
+      h.adapter.next.set(agent.id,()=>{next.resolve(ctx.goals.get(agent));ctx.goals.disarm(agent);});
+    };
+    h.adapter.next.set(agent.id,mode === 'wake-during-abort' ? req => {
+      h.adapter.next.set(agent.id,onWrapper);
+      return hang(req);
+    } : onWrapper);
+    const recovery = mode === 'restart' ? engine() : rc;
+    await recovery.release('test',{outcome:mode==='restart'?'restart-required':'cancelled',restarted:mode==='restart'});
+    assert.deepEqual(state.batches.test.continuation,{persisted:1,needsReview:0,goals:{expected:1,armed:1}});
+    const resumed = await next.promise;
+    assert.equal(resumed.id,original.id);
+    assert.equal(resumed.activation,'armed');
+    assert.equal(resumed.roundsStarted,2);
+    await agent.whenIdle();
+    await recovery.release('test',{outcome:'cancelled'});
+    assert.equal(events(agent,'user/message').filter(e=>e.data.source.kind==='plugin:harness-restart').length,1);
+    assert.deepEqual(events(agent,'user/message').filter(e=>e.data.source.kind==='goal').map(e=>e.data.source.round),[1,2]);
+  });
+}
+
 // The stock and enhanced hosts receive the same native-steered RPC and call.
 test('installed Native: local steering cannot change goals; direct mixed input can', { timeout: 30_000 }, async t => {
   for (const guarded of [false, true]) {

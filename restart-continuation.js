@@ -315,7 +315,7 @@ function isVerifiedScheduleDelivery(msg, agentId, snapshot) {
   return true;
 }
 
-function snapshotOwnerInboxPointers(agent, scheduleSnapshot = null) {
+function snapshotOwnerInboxPointers(agent, scheduleSnapshot = null, receiptsOnly = false) {
   const buckets = [
     ['next-step', agent.inbox?.nextStep ?? []],
     ['next-turn', agent.inbox?.nextTurn ?? []],
@@ -326,7 +326,9 @@ function snapshotOwnerInboxPointers(agent, scheduleSnapshot = null) {
     for (const msg of queue) {
       if (!msg?.id || seen.has(msg.id)) continue;
       const scheduled = isScheduledDeliveryMessage(msg);
-      if (scheduled) {
+      if (receiptsOnly) {
+        if (!isReceipt(msg.source)) continue;
+      } else if (scheduled) {
         if (!isVerifiedScheduleDelivery(msg, agent.id, scheduleSnapshot)) continue;
       } else if (!isDirectOwnerInput(msg.source) && !isLocalCollaboration(msg.source)) {
         continue;
@@ -388,10 +390,9 @@ function origin(session, seq) {
   }
 }
 
-// A restored session may only have acquired the native lifecycle separator
-// (or passive notices / Desktop teardown inbox clear on restart). Any later
-// user input, turn, goal edit or manual stop supersedes this intent.
-function stoppedHere(agent, row, { restarted = false, allowQueueEdit = false, restoredSeqs } = {}) {
+// The ordinary path admits no subsequent turn. Late internal turns require
+// separate positive proof from the original, immutable checkpoint below.
+function stoppedAtBoundary(agent, row, { restarted = false, allowQueueEdit = false, restoredSeqs } = {}) {
   const { session } = agent;
   if (agent.status !== 'idle' || session.header.createdAt !== row.createdAt) return false;
   if (row.mode === 'interrupt') {
@@ -438,6 +439,89 @@ function stoppedHere(agent, row, { restarted = false, allowQueueEdit = false, re
     if (event.type !== 'session/end-seed' || event.data.inherited) return false;
   }
   return true;
+}
+
+const isReceipt = source => !isForeignSource(source)
+  && (source?.kind === 'subagent-settled' || source?.kind === 'tool-jobs');
+const stepContext = new Set(['runtime-context', 'time-context', 'agent-instructions', 'skill-catalog', 'ptc-mode',
+  'model-selection', 'repeat-tool-reminder', 'working-directory', 'compact-checkpoint']);
+
+// A receipt can arrive during the quiet window, between packages, or while
+// the restart helper is open. Never move stopSeq over it: prove *every* turn
+// since that stop, including completed turns and input still in the queue.
+// This also works after reloading a checkpoint written by the old Host.
+function settlementTail(agent, row, { restarted = false, restoredSeqs } = {}) {
+  const { session } = agent;
+  if (row.mode !== 'interrupt' || !Number.isSafeInteger(row.stopSeq) || row.stopSeq < session.inheritedEventCount
+      || row.stopSeq >= session.seq || session.header.createdAt !== row.createdAt) return;
+  const hook = hookAbortSeq(session, row, row.stopSeq);
+  if (hook < 0 && (row.wasRunning || row.hadHookAbort || !(row.hadSubagents || row.hadJobs))) return;
+  const turns = new Set(hook < 0 ? [] : [session.eventAt(hook).data.turn]);
+  const end = restarted && Number.isSafeInteger(row.exitSeq) ? row.exitSeq : session.seq;
+  if (end < row.stopSeq || end > session.seq) return;
+  let goal = row.goal, turn, admitted = false, sawWake = false, goalRound = false;
+  const pending = new Set();
+  const nextGoal = s => goal?.armed && s?.kind === 'goal' && !isForeignSource(s) && s.goalId === goal.id
+    && s.revision === goal.revision && Number.isSafeInteger(s.round) && s.round > 0 && s.round === goal.nextRound;
+  for (let i = row.stopSeq; i < session.seq; i++) {
+    const event = session.eventAt(i);
+    if (!event) return;
+    const { type, data } = event;
+    if (restoredSeqs?.has(i)) continue;
+    if (type === 'workspace/changes' && turns.has(data.turn)) continue;
+    if (i >= end || type === 'session/end-seed') {
+      if (turn !== undefined || !benignTailEvent(event, { restarted })) return;
+      continue;
+    }
+    if (type === 'job/settled' && data.owner === row.id) continue;
+    if (type === 'agent/inbox/spliced') {
+      if (data.outcome === 'canceled' || (data.removedCount && turn === undefined)) return;
+      for (const msg of data.inserted ?? []) {
+        if (isForeignSource(msg.source)) return;
+        if (isPassiveInboxMessage(msg)) continue;
+        if (!isReceipt(msg.source) && !nextGoal(msg.source)) return;
+        if (isReceipt(msg.source)) sawWake = true;
+        if (msg.id) pending.add(msg.id);
+      }
+    } else if (type === 'turn/start') {
+      if (turn !== undefined || !Number.isSafeInteger(data.turn) || turns.has(data.turn)) return;
+      turn = data.turn;
+      turns.add(turn);
+      admitted = goalRound = false;
+    } else if (type === 'turn/end') {
+      if (turn === undefined || data.turn !== turn || !admitted) return;
+      const reason = data.reason;
+      const ours = reason?.kind === 'aborted' && reason.reason?.kind === 'hook' && reason.reason.reason === reasonFor(row);
+      if (!ours && (reason?.kind !== 'completed' || goalRound)) return;
+      if (goalRound) {
+        // An idle parent waiting for a child can still have an armed goal.
+        // Only the driver's immediate pause of this exact aborted round counts.
+        const pause = i + 1 < end && session.eventAt(i + 1);
+        const actual = pause?.data?.goal;
+        if (pause?.type !== 'goal/change' || pause.data.operation !== 'pause' || actual?.id !== goal.id
+            || actual.phase !== 'paused' || actual.revision !== goal.revision + 1) return;
+        goal = { ...goal, revision: actual.revision, nextRound: goal.nextRound + 1 };
+        i++;
+      }
+      turn = undefined;
+    } else if (turn === undefined || type === 'goal/change' || type === 'command/run' || type === 'workspace/changes') {
+      return;
+    } else if (type === 'user/message') {
+      const source = data.source;
+      if (isForeignSource(source)) return;
+      pending.delete(data.id);
+      if (isReceipt(source)) sawWake = admitted = true;
+      else if (!goalRound && nextGoal(source)) sawWake = admitted = goalRound = true;
+      else if (!stepContext.has(source?.kind) && !isPassiveInboxMessage(data)
+          && !(source?.kind?.startsWith('plugin:') && source.form === 'instructions')) return;
+    }
+  }
+  const open = turn !== undefined;
+  if (open !== (agent.status !== 'idle') || (!sawWake && !(open && pending.size))) return;
+  // A message sent during an abort belongs to the next turn. Pending alone
+  // only permits waiting for admission, never cancelling an unknown turn.
+  if (open && !admitted && !pending.size) return;
+  return { goal, turn, open, preparing: open && !admitted, goalRound: open && goalRound };
 }
 
 // A batched reminder can belong to several tasks. Save only their identities
@@ -525,6 +609,39 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
     } else if (!eligible(agent)) return false;
     const route = agent.model.current();
     return route.provider === row.provider && route.model === row.model;
+  }
+  function lateWake(agent, row, options) {
+    const tail = settlementTail(agent, row, options);
+    if (!tail || !matching(agent, row)) return;
+    if (tail.goal) {
+      const live = get('goals')?.get?.(agent);
+      if (live?.id !== tail.goal.id || live.revision !== tail.goal.revision
+          || !['active', 'paused'].includes(live.phase)) return;
+      if (tail.goalRound && (live.phase !== 'active' || live.activation !== 'armed'
+          || live.roundsStarted !== tail.goal.nextRound)) return;
+    }
+    return tail;
+  }
+  function stoppedHere(agent, row, options) {
+    return stoppedAtBoundary(agent, row, options) || lateWake(agent, row, options)?.open === false;
+  }
+  // A short receipt can both start and finish before finalizeSettledRows
+  // observes idle. Anchor at the first interrupted turn, not its successor.
+  function stopBeforeReceipt(agent, row) {
+    const { session } = agent;
+    if (!row.wasRunning || !Number.isSafeInteger(row.initialSeq) || row.claimedNextStepIds?.length) return;
+    for (let i = row.initialSeq; i < session.seq; i++) {
+      const event = session.eventAt(i);
+      if (event.type === 'turn/start') return;
+      if (event.type !== 'turn/end') continue;
+      if (hookAbortSeq(session, row, i + 1) !== i) return;
+      const early = { ...row, stopSeq: i + 1, hadHookAbort: true, hadCommittedStep: turnHadCommittedStep(session, i) };
+      if (!captureStoppedGoal(early, session, i, get('goals')?.get?.(agent))) return;
+      if (early.goal && goalPauseTiming(session, i).after) early.stopSeq++;
+      delete early.initialSeq;
+      delete early.goalCandidate;
+      return lateWake(agent, early)?.open === false ? early : undefined;
+    }
   }
   const stopped = rows => rows.every(row => {
     const agent = get('agents').get(row.id);
@@ -616,11 +733,10 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
       for (const [agent, flags] of activeMap) {
         const existing = rowsById.get(agent.id);
         if (existing) {
-          // Finalized stopSeq is immutable: if a previously stopped root has
-          // started a brand-new user turn meanwhile, treat it as user takeover,
-          // drop the superseded row, and do NOT interrupt the user's new turn.
+          // Keep the original stop and goal through any number of verified
+          // receipt turns. Everything else supersedes the interruption.
           if (Number.isSafeInteger(existing.stopSeq)) {
-            if (!stoppedHere(agent, existing, { allowQueueEdit: true })) {
+            if (!stoppedAtBoundary(agent, existing, { allowQueueEdit: true }) && !lateWake(agent, existing)) {
               rowsById.delete(agent.id);
               trackedTurns.delete(agent.id);
               dirty = true;
@@ -723,8 +839,9 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
         const hookEndSeq = hookAbortSeq(agent.session, row);
         const hookAborted = hookEndSeq >= 0;
         if (row.wasRunning && !hookAborted) {
-          // User stopped manually or turn completed naturally before our hook.
-          rowsById.delete(agentId);
+          const early = stopBeforeReceipt(agent, row);
+          if (early) rowsById.set(agentId, early);
+          else rowsById.delete(agentId); // manual stop or natural completion
           trackedTurns.delete(agentId);
           changed = true;
           continue;
@@ -823,6 +940,7 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
         let turnSwitched = false;
         for (const agent of snapRoots) {
           if (agent.status === 'idle' || takeoverRoots.has(agent)) continue;
+          if (Number.isSafeInteger(rowsById.get(agent.id)?.stopSeq)) continue; // checked synchronously at cancel
           const tracked = trackedTurns.get(agent.id) ?? snapTurnState.get(agent.id);
           const expectedTurn = tracked?.turnSeq;
           const nowTurn = currentOpenTurnSeq(agent.session);
@@ -910,6 +1028,17 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
               continue;
             }
             const row = rowsById.get(agent.id);
+            if (Number.isSafeInteger(row?.stopSeq)) {
+              // Disk I/O or cancellation of a sibling may have delivered a
+              // user steer even without changing the running turn number.
+              const wake = lateWake(agent, row);
+              if (!wake?.open) {
+                rowsById.delete(agent.id);
+                await persistRows();
+                return { ok: false, takeover: true, rows: [...rowsById.values()], token };
+              }
+              if (wake.preparing) { deferredForPrepare = true; continue; }
+            }
             if (row && !Number.isSafeInteger(row.stopSeq)) {
               // Re-sample any next-step steering claimed while ledger.save()
               // awaited disk I/O, synchronously right before cancel().
@@ -918,7 +1047,7 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
                 row.claimedNextStepIds = [...new Set([...(row.claimedNextStepIds ?? []), ...freshClaims])];
               }
             }
-            const reason = row && !Number.isSafeInteger(row.stopSeq) ? reasonFor(row) : `harness-upgrade:${id}`;
+            const reason = row ? reasonFor(row) : `harness-upgrade:${id}`;
             try { agent.cancel?.({ kind: 'hook', reason }, { keepInbox: true }); }
             catch (error) { warn('safe idle upgrade: failed to cancel root session', error); }
             if (typeof agent.whenIdle === 'function') waiters.push(agent.whenIdle());
@@ -999,7 +1128,10 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
         const snapSeq = rowExitSeqs.get(row.id);
         if (row.mode === 'interrupt' && agent && Number.isSafeInteger(snapSeq)
             && agent.session.seq === snapSeq && stoppedHere(agent, row, { allowQueueEdit: true })) {
-          return { ...row, exitSeq: snapSeq };
+          // Keep pointers only, and only on interrupted roots. Never enqueue
+          // a child result on an unrelated idle session after a restart.
+          const receipts = snapshotOwnerInboxPointers(agent, null, true);
+          return { ...row, exitSeq: snapSeq, receipts: receipts.length ? receipts : undefined };
         }
         return row;
       });
@@ -1045,6 +1177,29 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
     }
   }
 
+  // A failed upgrade, a helper cancellation or a takeover on a different
+  // root can skip the next parkAll pass. Settle ONLY this checkpoint's
+  // positively identified wake, never start a fresh global interrupt here.
+  async function readyForRecovery(agent, row, options, guard) {
+    let cancelledTurn;
+    for (;;) {
+      if (stoppedAtBoundary(agent, row, options)) return true;
+      const wake = lateWake(agent, row, options);
+      if (!wake) return false;
+      if (!wake.open) return true;
+      if (options.restarted) return false;
+      guard.throwIfAborted();
+      if (wake.preparing || cancelledTurn === wake.turn || inUncommittedStepStart(agent.session)) {
+        await delay(Math.min(15, pollMs), undefined, { signal: guard });
+        continue;
+      }
+      cancelledTurn = wake.turn;
+      agent.cancel({ kind: 'hook', reason: reasonFor(row) }, { keepInbox: true });
+      // whenIdle follows subsequent drivers too. Recheck each wake instead
+      // of waiting for a second long request (or user takeover) to finish.
+    }
+  }
+
   async function resolve(row, options) {
     const guard = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
     for (;;) {
@@ -1060,8 +1215,9 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
           if (resolved.error) throw resolved.error;
           agent = resolved.agent;
         }
-        if (!stoppedHere(agent, row, options)) return;
         if ((agent.ctx?.get('llm') ?? get('llm')).listProviders().some(entry => entry.id === row.provider)) {
+          if (!await readyForRecovery(agent, row, options, guard)) return;
+          if (agent.status !== 'idle') continue;
           await observeUntil(agent.whenIdle(), guard);
           if (row.scheduled) {
             const tasks = await observeUntil(schedules(get), guard);
@@ -1091,7 +1247,7 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
     return `${header}，升级期间已暂停${scope}。请核对当前现场与已有结果，继续推进未完成的工作。`;
   }
 
-  function readRestorableOwnerMessages(agent, items, scheduleSnapshot = null) {
+  function readRestorableOwnerMessages(agent, items, scheduleSnapshot = null, receiptsOnly = false) {
     if (!Array.isArray(items) || !items.length) return [];
     const existingIds = new Set([...(agent.inbox?.nextTurn ?? []), ...(agent.inbox?.nextStep ?? [])].map(m => m?.id));
     const admittedIds = new Set();
@@ -1107,7 +1263,9 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
       if (ev?.type !== 'agent/inbox/spliced' || !Array.isArray(ev.data?.inserted)) continue;
       const msg = ev.data.inserted.find(item => item?.id === ptr.id);
       if (!msg || isForeignSource(msg.source)) continue;
-      if (isScheduledDeliveryMessage(msg)) {
+      if (receiptsOnly) {
+        if (!isReceipt(msg.source)) continue;
+      } else if (isScheduledDeliveryMessage(msg)) {
         if (!isVerifiedScheduleDelivery(msg, agent.id, scheduleSnapshot)) continue;
       } else if (!isDirectOwnerInput(msg.source) && !isLocalCollaboration(msg.source)) {
         continue;
@@ -1251,11 +1409,24 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
       }
       try {
         const tasks = row.scheduled ? await observeUntil(schedules(get), AbortSignal.any([signal, AbortSignal.timeout(5000)])) : undefined;
+        const scheduleSnapshot = agent.inbox.nextTurn.some(isScheduledDeliveryMessage) ? await scheduleDeliverySnapshot(get) : null;
+        const options = { restarted, restoredSeqs };
+        // A new receipt may have landed during the durable claim. Recheck
+        // immediately before delivery and keep the replay baseline immutable.
+        if (agent.status !== 'idle' && !restarted) {
+          await readyForRecovery(agent, row, options, AbortSignal.any([signal, AbortSignal.timeout(5000)]));
+        }
         signal.throwIfAborted();
-        if (!matching(agent, row) || !stoppedHere(agent, row, { restarted, restoredSeqs })
+        const stop = stoppedAtBoundary(agent, row, options) ? row : lateWake(agent, row, options);
+        if (!stop || stop.open || !matching(agent, row)
             || (row.scheduled && (!tasks || !deliveryMatches(tasks, row, false)))) {
           await settled(false);
           continue;
+        }
+        if (restarted && row.mode === 'interrupt' && row.receipts?.length) {
+          for (const { msg } of readRestorableOwnerMessages(agent, row.receipts, null, true)) {
+            appendQuietly(agent, 'next-step', msg);
+          }
         }
         if (typeof agent.inbox?.remove === 'function') {
           // Drop stale claimed goal rounds so goal-round-driver does not reject
@@ -1278,16 +1449,13 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
         }
         let pendingTurns = [...(agent.inbox?.nextTurn ?? [])];
         const pendingSteps = [...(agent.inbox?.nextStep ?? [])];
-        if (pendingTurns.some(isScheduledDeliveryMessage)) {
-          const scheduleSnapshot = await scheduleDeliverySnapshot(get);
-          if (scheduleSnapshot !== null) {
-            for (const m of pendingTurns) {
-              if (isScheduledDeliveryMessage(m) && !isVerifiedScheduleDelivery(m, agent.id, scheduleSnapshot)) {
-                try { agent.inbox?.remove?.(m.id); } catch { /* Best-effort cleanup. */ }
-              }
+        if (scheduleSnapshot !== null) {
+          for (const m of pendingTurns) {
+            if (isScheduledDeliveryMessage(m) && !isVerifiedScheduleDelivery(m, agent.id, scheduleSnapshot)) {
+              try { agent.inbox?.remove?.(m.id); } catch { /* Best-effort cleanup. */ }
             }
-            pendingTurns = [...(agent.inbox?.nextTurn ?? [])];
           }
+          pendingTurns = [...(agent.inbox?.nextTurn ?? [])];
         }
         const hasPendingOwnerTurn = pendingTurns.some(m => isDirectOwnerInput(m?.source) || isLocalCollaboration(m?.source));
         const hasPendingOwnerStep = pendingSteps.some(m => isDirectOwnerInput(m?.source) || isLocalCollaboration(m?.source));
@@ -1332,10 +1500,10 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
           sent = true;
         }
         let rearmed = false;
-        if (row.goal?.armed && typeof get('goals')?.get === 'function' && typeof get('goals')?.resume === 'function') {
+        if (stop.goal?.armed && typeof get('goals')?.get === 'function' && typeof get('goals')?.resume === 'function') {
           try {
             const liveGoal = get('goals').get(agent);
-            if (liveGoal && liveGoal.id === row.goal.id && liveGoal.revision === row.goal.revision
+            if (liveGoal && liveGoal.id === stop.goal.id && liveGoal.revision === stop.goal.revision
                 && liveGoal.roundsStarted < liveGoal.maxGoalRounds) {
               if (liveGoal.phase === 'paused' || (liveGoal.phase === 'active' && liveGoal.activation !== 'armed')) {
                 get('goals').resume(agent, { id: liveGoal.id, revision: liveGoal.revision });

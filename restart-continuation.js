@@ -95,24 +95,45 @@ function newTurnOwnerMessage(session, turnStartSeq) {
   return { isOwner: false };
 }
 
-function goalPauseTiming(session, row) {
-  const target = reasonFor(row);
-  let hookEndSeq = -1;
-  let turnStartSeq = session.inheritedEventCount;
+// A native goal reservation already waiting on the subagent tree can wake
+// after the upgrade hook disarmed its goal. The driver rejects it before
+// step/start. Recognize only that exact four-event, zero-work round; never
+// skip an arbitrary blocked turn, admission, owner input or goal mutation.
+function rejectedReservation(session, row, end) {
+  const goal = row.goalCandidate ?? row.goal;
+  if (!goal || end - 4 < session.inheritedEventCount) return false;
+  const [prior, push, start, claim, stop] = [4, 3, 2, 1, 0].map(n => session.eventAt(end - n));
+  const p = push?.data, c = claim?.data, source = p?.inserted?.[0]?.source;
+  return prior?.type === 'turn/end' && prior.data.reason?.kind === 'aborted'
+    && prior.data.reason.reason?.kind === 'hook' && prior.data.reason.reason.reason === reasonFor(row)
+    && push?.type === 'agent/inbox/spliced' && p?.target === 'next-turn' && p.start === 0
+    && !p.removedCount && !p.outcome && p.inserted?.length === 1
+    && source?.kind === 'goal' && source.goalId === goal.id && source.revision === (goal.beforeRevision ?? goal.revision)
+    && Number.isSafeInteger(source.round) && source.round > 0 && source.round === goal.nextRound
+    && start?.type === 'turn/start' && start.data.turn === prior.data.turn + 1
+    && claim?.type === 'agent/inbox/spliced' && c?.target === 'next-turn' && c.start === 0
+    && c.removedCount === 1 && !c.outcome && c.inserted?.length === 0
+    && stop?.type === 'turn/end' && stop.data.turn === start.data.turn && stop.data.reason?.kind === 'blocked';
+}
+
+function hookAbortSeq(session, row) {
   for (let i = session.seq - 1; i >= session.inheritedEventCount; i--) {
+    const event = session.eventAt(i);
+    if (event?.type === 'turn/start') break;
+    if (event?.type !== 'turn/end') continue;
+    const reason = event.data?.reason;
+    if (reason?.kind === 'aborted' && reason.reason?.kind === 'hook' && reason.reason.reason === reasonFor(row)) return i;
+    if (reason?.kind === 'blocked' && rejectedReservation(session, row, i)) return i - 4;
+    break;
+  }
+  return -1;
+}
+
+function goalPauseTiming(session, hookEndSeq) {
+  let turnStartSeq = session.inheritedEventCount;
+  for (let i = hookEndSeq - 1; i >= session.inheritedEventCount; i--) {
     const ev = session.eventAt(i);
-    if (!ev) continue;
-    if (hookEndSeq < 0) {
-      if (ev.type === 'turn/start') return { before: false, after: false };
-      if (ev.type === 'turn/end') {
-        const reason = ev.data?.reason;
-        if (reason?.kind === 'aborted' && reason.reason?.kind === 'hook' && reason.reason.reason === target) {
-          hookEndSeq = i;
-        } else {
-          return { before: false, after: false };
-        }
-      }
-    } else if (ev.type === 'turn/start') {
+    if (ev?.type === 'turn/start') {
       turnStartSeq = i;
       break;
     }
@@ -160,18 +181,6 @@ function inUncommittedStepStart(session) {
     if (event.type === 'step/end' || event.type === 'turn/start' || event.type === 'turn/end') return false;
     if (event.type === 'agent/inbox/spliced' && (event.data?.removedCount ?? 0) > 0 && event.data?.outcome !== 'canceled') {
       return true;
-    }
-  }
-  return false;
-}
-
-function hasHookAbort(session, row) {
-  const target = reasonFor(row);
-  for (const event of ownEventsBackwards(session)) {
-    if (event.type === 'turn/start') return false;
-    if (event.type === 'turn/end') {
-      const { reason } = event.data ?? {};
-      return reason?.kind === 'aborted' && reason.reason?.kind === 'hook' && reason.reason.reason === target;
     }
   }
   return false;
@@ -323,8 +332,9 @@ function snapshotOwnerInboxPointers(agent, scheduleSnapshot = null) {
   return pointers;
 }
 
-function turnHadCommittedStep(session) {
-  for (const event of ownEventsBackwards(session)) {
+function turnHadCommittedStep(session, hookEndSeq) {
+  for (let i = hookEndSeq - 1; i >= session.inheritedEventCount; i--) {
+    const event = session.eventAt(i);
     if (event.type === 'turn/start') return false;
     if (event.type === 'step/start' || event.type === 'user/message') return true;
   }
@@ -369,10 +379,14 @@ function stoppedHere(agent, row, { restarted = false, allowQueueEdit = false, re
   if (row.mode === 'interrupt') {
     if (Number.isSafeInteger(row.stopSeq)) {
       if (row.stopSeq < session.inheritedEventCount || row.stopSeq > session.seq) return false;
-      if ((row.wasRunning || row.hadHookAbort) && !hasHookAbort(session, row)) return false;
+      const hook = hookAbortSeq(session, row);
+      if ((row.wasRunning || row.hadHookAbort) && hook < 0) return false;
+      // The reservation can also settle just after the checkpoint was saved.
+      const first = hook >= 0 && row.stopSeq === hook + 1 && session.seq >= hook + 5
+        && rejectedReservation(session, row, hook + 4) ? hook + 5 : row.stopSeq;
       const exitBoundary = restarted && Number.isSafeInteger(row.exitSeq) && row.exitSeq >= row.stopSeq && row.exitSeq <= session.seq
-        ? row.exitSeq : row.stopSeq;
-      for (let i = row.stopSeq; i < exitBoundary; i++) {
+        ? Math.max(first, row.exitSeq) : first;
+      for (let i = first; i < exitBoundary; i++) {
         if (!benignTailEvent(session.eventAt(i), { restarted: false, allowQueueEdit: true })) return false;
       }
       for (let i = exitBoundary; i < session.seq; i++) {
@@ -383,7 +397,7 @@ function stoppedHere(agent, row, { restarted = false, allowQueueEdit = false, re
     }
     // Recovery after a mid-stop crash before stopSeq was written: require exact
     // proof that our own hook aborted the latest turn and nothing followed it.
-    if (!hasHookAbort(session, row)) return false;
+    if (hookAbortSeq(session, row) < 0) return false;
     const target = reasonFor(row);
     for (let i = session.seq - 1; i >= session.inheritedEventCount; i--) {
       if (restoredSeqs?.has(i)) continue;
@@ -635,7 +649,7 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
           hadJobs: flags.hadJobs,
           ...(claimedNextStepIds.length && { claimedNextStepIds }),
           ...(goal?.phase === 'active' && goal.activation === 'armed' && {
-            goalCandidate: { id: goal.id, beforeRevision: goal.revision, wasGoalRound: isActiveGoalTurn(agent) },
+            goalCandidate: { id: goal.id, beforeRevision: goal.revision, nextRound: goal.roundsStarted + 1, wasGoalRound: isActiveGoalTurn(agent) },
           }),
         });
         dirty = true;
@@ -687,7 +701,8 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
           changed = true;
           continue;
         }
-        const hookAborted = hasHookAbort(agent.session, row);
+        const hookEndSeq = hookAbortSeq(agent.session, row);
+        const hookAborted = hookEndSeq >= 0;
         if (row.wasRunning && !hookAborted) {
           // User stopped manually or turn completed naturally before our hook.
           rowsById.delete(agentId);
@@ -741,7 +756,7 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
         if (row.goalCandidate) {
           const afterGoal = get('goals')?.get?.(agent);
           const { id: goalId, beforeRevision, wasGoalRound } = row.goalCandidate;
-          const timing = hookAborted ? goalPauseTiming(agent.session, row) : { before: false, after: false };
+          const timing = hookAborted ? goalPauseTiming(agent.session, hookEndSeq) : { before: false, after: false };
           if (timing.before) {
             // An explicit external pause occurred BEFORE our hook turn/end settled:
             // treat as user explicit stop/pause — drop row (neither rearm nor wrap).
@@ -755,13 +770,13 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
           const driverPaused = wasGoalRound && timing.after && afterGoal?.id === goalId && afterGoal.phase === 'paused'
             && afterGoal.revision === beforeRevision + 1;
           if (driverDisarmed || driverPaused) {
-            row.goal = { id: afterGoal.id, revision: afterGoal.revision, armed: true };
+            row.goal = { id: afterGoal.id, revision: afterGoal.revision, armed: true, nextRound: row.goalCandidate.nextRound };
           }
           delete row.goalCandidate;
         }
         row.stopSeq = agent.session.seq;
         row.hadHookAbort = hookAborted;
-        row.hadCommittedStep = hookAborted ? turnHadCommittedStep(agent.session) : true;
+        row.hadCommittedStep = hookAborted ? turnHadCommittedStep(agent.session, hookEndSeq) : true;
         delete row.initialSeq;
         trackedTurns.delete(agentId);
         changed = true;
@@ -822,7 +837,7 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
             delete row.claimedNextStepIds;
             const goal = get('goals')?.get?.(agent);
             if (goal?.phase === 'active' && goal.activation === 'armed') {
-              row.goalCandidate = { id: goal.id, beforeRevision: goal.revision, wasGoalRound: isActiveGoalTurn(agent) };
+              row.goalCandidate = { id: goal.id, beforeRevision: goal.revision, nextRound: goal.roundsStarted + 1, wasGoalRound: isActiveGoalTurn(agent) };
             } else {
               delete row.goalCandidate;
             }

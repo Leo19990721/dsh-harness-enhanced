@@ -33,12 +33,30 @@ public static class DshTray {
   }
 }
 '@
+function Test-DesktopCommandLine([string]$CommandLine, [string]$ExePath) {
+    if ([string]::IsNullOrWhiteSpace($CommandLine) -or [string]::IsNullOrWhiteSpace($ExePath) -or $ExePath.IndexOf('"') -ge 0) {
+        return $false
+    }
+    $trimmed = $CommandLine.Trim(' ')
+    $quotedExe = '"' + $ExePath + '"'
+    if ($trimmed.StartsWith('"', [StringComparison]::Ordinal)) {
+        if (!$trimmed.StartsWith($quotedExe, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+        $rest = $trimmed.Substring($quotedExe.Length)
+    } else {
+        if (!$trimmed.StartsWith($ExePath, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+        $rest = $trimmed.Substring($ExePath.Length)
+    }
+    if ($rest.Length -eq 0) { return $true }
+    if (!$rest.StartsWith(' ', [StringComparison]::Ordinal)) { return $false }
+    $flag = $rest.TrimStart(' ')
+    return $flag -ceq '--updated' -or $flag -ceq '"--updated"'
+}
 $node = Get-Process -Id $HostProcess
 $info = Get-CimInstance Win32_Process -Filter "ProcessId = $HostProcess"
 $desktop = Get-Process -Id $info.ParentProcessId
 $main = Get-CimInstance Win32_Process -Filter "ProcessId = $($desktop.Id)"
 $exe = $desktop.Path
-if ($node.Path -ne $exe -or $desktop.ProcessName -ne 'DeepSeek Harness' -or $main.CommandLine.Trim(' "') -ne $exe -or
+if ($node.Path -ne $exe -or $desktop.ProcessName -ne 'DeepSeek Harness' -or !(Test-DesktopCommandLine $main.CommandLine $exe) -or
     $node.SessionId -ne $desktop.SessionId -or $node.StartTime -lt $desktop.StartTime -or
     $info.CommandLine -notlike '*\@deepseek-ai\dsh-desktop-host\lib\index.js*') { throw 'wrong Desktop process' }
 $au = [Windows.Automation.AutomationElement]

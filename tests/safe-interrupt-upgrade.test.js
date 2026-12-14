@@ -1574,6 +1574,46 @@ test('R4-2: next-step steer claimed during initial ledger.save() is captured syn
   assert.deepEqual(nextStepAtWakeup, [steerMsg.id], 'late-claimed steer must be in nextStep ahead of wrapper');
 });
 
+test('resume the initiating owner after an exact denied goal reservation, never a manual takeover or a different round', async t => {
+  const g = { id: 'in-flight', phase: 'active', activation: 'armed', revision: 2, roundsStarted: 0, maxGoalRounds: 10 };
+  function rejected(agent, variant) {
+    const source = {kind: 'goal', goalId: g.id, revision: 2, round: 1};
+    if (variant === 'other goal') source.goalId = 'changed';
+    if (variant === 'new revision') source.revision++;
+    if (variant === 'wrong round') source.round++;
+    const message = variant === 'owner' ? ownerMsg('new request') : {...ownerMsg('reserved'), source};
+    agent.log.push(
+      {type: 'agent/inbox/spliced', data: {target: 'next-turn', start: 0, inserted: [message]}},
+      {type: 'turn/start', data: {turn: 2}},
+      {type: 'agent/inbox/spliced', data: {target: 'next-turn', start: 0, removedCount: 1, inserted: [],
+        ...(variant === 'withdrawn' && {outcome: 'canceled'})}},
+    );
+    if (variant === 'admitted') agent.log.push({type: 'step/start', data: {turn: 2, step: 1}});
+    agent.log.push({type: 'turn/end', data: {turn: 2, reason: {kind: variant === 'manual' ? 'aborted' : 'blocked'}}});
+    if (variant === 'paused') h.services.goals.pause(agent);
+  }
+  const create = variant => makeAgent(variant, {status: 'running', onCancel(agent) {
+    h.goalsMap.set(agent.id, {...g, activation: 'disarmed'});
+    if (variant !== 'late') rejected(agent, variant);
+  }});
+  const root = create('initiator');
+  const h = await setup(t, {root, install: async () => { rejected(late, 'late'); return {application:'applied', changed:true}; }});
+  const late = h.register(create('late'));
+  const negative = ['new revision', 'other goal', 'wrong round', 'admitted', 'owner', 'withdrawn', 'manual', 'paused'].map(v => h.register(create(v)));
+  for (const a of [root, late, ...negative]) h.goalsMap.set(a.id, {...g});
+  const batch = await h.queue([await h.pack('hot-goal-race')]);
+  await h.settled(batch.id);
+  await h.current.settled();
+  for (const agent of [root, late]) {
+    assert.equal(agent.received.filter(m => m.source.kind === 'plugin:harness-restart').length, 1, agent.id);
+    assert.equal(h.goalsMap.get(agent.id).activation, 'armed');
+  }
+  for (const agent of negative) {
+    assert.equal(agent.received.length, 0, agent.id);
+    assert.equal(h.goalsMap.get(agent.id).activation, 'disarmed', agent.id);
+  }
+});
+
 test('R4-3: auto-goal round aborted in pre-step (hadCommittedStep=false) is rearmed via goals.resume without a redundant wrapper', async t => {
   const h = await setup(t);
   const goalMsg = {

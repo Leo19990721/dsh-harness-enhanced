@@ -9,6 +9,7 @@ import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import * as awareness from '../../goal-awareness-host.js';
 import { createLocalSessionsRuntime } from '../../local-sessions-host.js';
+import { restartContinuation } from '../../restart-continuation.js';
 
 const anchorPath = join(process.argv[2], 'package.json');
 const anchor = pathToFileURL(anchorPath).href;
@@ -113,6 +114,51 @@ async function host(t, { guarded = true } = {}) {
 }
 
 const events = (agent, type) => agent.session.snapshotEvents().filter(event => event.type === type);
+
+test('upgrade handoff survives native goal rejection after cancellation of an owner turn', { timeout: 15_000 }, async t => {
+  const h = await host(t);
+  const { ctx } = h;
+  await ctx.plugin(goalDriver);
+  const agent = await h.create();
+  const entered = Promise.withResolvers();
+  h.adapter.next.set(agent.id, async req => {
+    ctx.goals.create(agent, {objective: 'Keep working through upgrade', maxGoalRounds: 3});
+    entered.resolve();
+    await new Promise(resolve => req.signal.addEventListener('abort', resolve, {once:true}));
+  });
+  await h.send(agent, randomUUID(), 'Continue work across the upgrade', 'queue');
+  await entered.promise;
+  const g = ctx.goals.get(agent);
+  assert.equal(g.activation, 'armed');
+  // A reservation created before cancellation lands after the hook disarms
+  // the goal. The installed pre-step guard must reject it, not run the model.
+  const rejected = Promise.withResolvers();
+  let submitted = false;
+  const off = ctx.on('agent/status', ({agent: a, status}) => {
+    if (a !== agent || status !== 'idle') return;
+    if (submitted) { rejected.resolve(); return; }
+    submitted = true;
+    queueMicrotask(() => agent.followup(llm.createUserMessage({source:{kind:'goal',goalId:g.id,revision:g.revision,round:1},content:text('stale')})));
+  });
+  const state = {batches: {test: {}}};
+  const rc = restartContinuation({get: name => ctx.get(name), shared:{}, signal:h.signal, pollMs:5, warn:assert.fail,
+    freezeMessage:llm.freezeMessage, ledger:{read:async()=>state, change:fn=>fn(state,async()=>{})}});
+  const activity = {sample:async()=>{await rejected.promise; return {active:[],ticket:1};}};
+  const result = await rc.parkAll('test', {activity,stopTimeoutMs:5_000});
+  off();
+  assert.equal(events(agent,'turn/end').at(-1).data.reason.kind, 'blocked');
+  assert.equal(ctx.goals.get(agent).activation, 'disarmed');
+  assert.equal(result.ok, true);
+  assert.equal(result.rows.length, 1);
+  assert.equal(result.rows[0].hadCommittedStep, true);
+  const resumed = Promise.withResolvers();
+  h.adapter.next.set(agent.id, () => {resumed.resolve(ctx.goals.get(agent).activation);ctx.goals.disarm(agent);});
+  await rc.release('test',{outcome:'restart-required',restarted:true});
+  assert.equal(await resumed.promise,'armed');
+  await agent.whenIdle();
+  assert.equal(events(agent,'user/message').filter(e=>e.data.source.kind==='plugin:harness-restart').length,1);
+  assert.equal(state.batches.test.continuation.persisted,1);
+});
 
 // The stock and enhanced hosts receive the same native-steered RPC and call.
 test('installed Native: local steering cannot change goals; direct mixed input can', { timeout: 30_000 }, async t => {

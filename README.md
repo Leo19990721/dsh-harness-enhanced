@@ -116,6 +116,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 ## 插件升级自动暂停并续跑
 
+`0.1.28` 起，识别官方更新器带 `--updated` 的主进程。若升级暂停后，原生目标驱动刚好补发了同一目标、版本和轮次的请求，又在进入第一步之前拒绝它，仍从被暂停的原任务续跑。新输入已被接手、手动停止或目标已改变时不套用此例外。
+
 `safe_idle_plugin_upgrade` 默认开启直接暂停续跑模式（`interrupt: true`）：
 
 1. 收到 `install_bundle` 后，先按原生权限核对整批本地 `.tgz`（Harness Enhanced 排在最后），并在 `ledger.json` 记下当前运行中的主会话（含 Codex、DeepSeek、Antigravity、`/goal` 以及拥有运行中子代理或后台作业的主会话，排除已归档和非 owner 远程轮次）。

@@ -1,6 +1,6 @@
 # Desktop's main-window close action only hides to tray. Use the application's
 # own Quit command so its task inspection, cancel button and shutdown all run.
-param([Parameter(Mandatory)][int]$HostProcess, [switch]$Inspect)
+param([Parameter(Mandatory)][int]$HostProcess, [switch]$Inspect, [switch]$ManagedQuit)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 Add-Type @'
@@ -68,7 +68,7 @@ if (!$Inspect) {
     $relay = Get-CimInstance Win32_Process -Filter "ProcessId = $($helper.ParentProcessId)"
     $script = Join-Path $PSScriptRoot 'desktop-restart-relay.cjs'
     if ($relay.ParentProcessId -ne $node.Id -or $relay.ExecutablePath -ne $exe -or
-        !$relay.CommandLine.TrimEnd('"').EndsWith($script, [StringComparison]::OrdinalIgnoreCase) -or
+        !($relay.CommandLine -match ('(?:^|[ "])' + [regex]::Escape($script) + '"?' + $(if ($ManagedQuit) { ' "?--managed-quit"?' } else { '' }) + '$')) -or
         $env:ELECTRON_RUN_AS_NODE -or $node.SessionId -ne $helper.SessionId -or $node.SessionId -ne $relay.SessionId) {
         throw 'not the Desktop Host helper'
     }
@@ -90,7 +90,34 @@ function Get-Invoke($element) {
     if ($element.Current.ProcessId -ne $desktop.Id -or !$element.Current.IsEnabled -or $element.Current.IsOffscreen) { throw 'command unavailable' }
     return $element.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
 }
-$before = @(Get-Windows | ForEach-Object { $_.Current.NativeWindowHandle })
+function Test-QuitCopy($title, $body, $yes, $no) {
+    $zhCopy = '{"title":"\u9000\u51fa DeepSeek Harness\uff1f","yes":"\u9000\u51fa","no":"\u53d6\u6d88","details":["\u5f53\u524d\u6b63\u5728\u8fd0\u884c\u7684\u4efb\u52a1\u5c06\u4f1a\u4e2d\u65ad","\u5e94\u7528\u5173\u95ed\u671f\u95f4\uff0c\u5b9a\u65f6\u4efb\u52a1\u4e0d\u4f1a\u8fd0\u884c","\u5f53\u524d\u6b63\u5728\u8fd0\u884c\u7684\u4efb\u52a1\u5c06\u4f1a\u4e2d\u65ad\uff0c\u4e14\u5e94\u7528\u5173\u95ed\u671f\u95f4\uff0c\u5b9a\u65f6\u4efb\u52a1\u4e0d\u4f1a\u8fd0\u884c"]}' | ConvertFrom-Json
+    $enCopy = @{title='Quit DeepSeek Harness?'; yes='Quit'; no='Cancel'; details=@(
+        'Running tasks will be interrupted.', 'Scheduled tasks will not run while the app is closed.',
+        'Running tasks will be interrupted, and scheduled tasks will not run while the app is closed.'
+    )}
+    foreach ($copy in @($zhCopy, $enCopy)) {
+        if ($title -ceq $copy.title -and $body -cin $copy.details -and $yes -ceq $copy.yes -and $no -ceq $copy.no) { return $true }
+    }
+    return $false
+}
+function Get-QuitDecision($win) {
+    if ($win.Current.ClassName -cne '#32770' -or $win.Current.Name -cne 'DeepSeek Harness' -or
+        $win.Current.ProcessId -ne $desktop.Id -or $before -contains $win.Current.NativeWindowHandle) { return }
+    $parts = @{}
+    foreach ($key in @('MainInstruction','ContentText','CommandButton_100','CommandButton_101')) {
+        $prop = [Windows.Automation.PropertyCondition]::new($au::AutomationIdProperty, $key)
+        $found = $win.FindAll([Windows.Automation.TreeScope]::Descendants,$prop)
+        if ($found.Count -ne 1 -or $found[0].Current.ProcessId -ne $desktop.Id) { return }
+        $parts[$key] = $found[0]
+    }
+    if (Test-QuitCopy $parts.MainInstruction.Current.Name $parts.ContentText.Current.Name $parts.CommandButton_100.Current.Name $parts.CommandButton_101.Current.Name) {
+        return $parts
+    }
+}
+$initial = @(Get-Windows)
+if ($ManagedQuit -and ($initial | Where-Object { $_.Current.ClassName -eq '#32770' })) { exit 2 }
+$before = @($initial | ForEach-Object { $_.Current.NativeWindowHandle })
 if ($desktop.HasExited -or $node.HasExited -or ![DshTray]::Open($desktop.Id)) { throw 'tray not available' }
 $timer = [Diagnostics.Stopwatch]::StartNew()
 try {
@@ -123,14 +150,29 @@ try {
 } finally {
     if ($popup) { [DshTray]::Dismiss($popup,$desktop.Id) }
 }
-# Desktop owns every confirmation. If a prompt closes and the app stays open,
-# stop watching so a later, unrelated user exit cannot relaunch the app.
+# Never approve an existing, unrelated, replaced or already dismissed prompt.
 $decision = [Diagnostics.Stopwatch]::StartNew()
 $prompt = $null
+$decided = $false
 while (!$node.HasExited -and !$desktop.HasExited -and $decision.ElapsedMilliseconds -lt 30000) {
     if ($node.WaitForExit(200)) { break }
     $dialogs = @(Get-Windows | Where-Object { $_.Current.ClassName -eq '#32770' -and $before -notcontains $_.Current.NativeWindowHandle })
-    if ($dialogs.Count -gt 0) { $prompt = $true }
+    if ($dialogs.Count -gt 0) {
+        $prompt = $true
+        if (!$decided -and $ManagedQuit -and $dialogs.Count -eq 1 -and $decision.ElapsedMilliseconds -lt 7000) {
+            $parts = Get-QuitDecision $dialogs[0]
+            if (!$parts) { continue }
+            $decided = $true
+            $handle = $dialogs[0].Current.NativeWindowHandle
+            $allow = Confirm-Idle 'confirm'
+            $again = @(Get-Windows | Where-Object { $_.Current.ClassName -eq '#32770' })
+            if ($again.Count -ne 1 -or $again[0].Current.NativeWindowHandle -ne $handle) { exit 2 }
+            $parts = Get-QuitDecision $again[0]
+            if (!$parts) { exit 2 }
+            if (!$allow) { (Get-Invoke $parts.CommandButton_101).Invoke(); exit 2 }
+            (Get-Invoke $parts.CommandButton_100).Invoke()
+        }
+    }
     elseif ($prompt) { break }
 }
 # The native decision resolves just after the dialog disappears. Wait for the

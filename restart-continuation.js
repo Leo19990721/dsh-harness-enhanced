@@ -7,8 +7,11 @@ const SOURCE = 'plugin:harness-restart';
 const reasonFor = row => `harness-restart:${row.messageId}`;
 const empty = agent => !agent.inbox.nextTurn.length && !agent.inbox.nextStep.length;
 
-function benignTailEvent(event, { restarted = false, allowQueueEdit = false } = {}) {
+function benignTailEvent(event, { restarted = false, allowQueueEdit = false, stoppedTurn } = {}) {
   if (!event) return false;
+  // Native file summaries are posted asynchronously *after* turn/end. They
+  // do not represent new input. Only accept the exact interrupted turn.
+  if (event.type === 'workspace/changes') return Number.isSafeInteger(stoppedTurn) && event.data?.turn === stoppedTurn;
   if (event.type === 'session/end-seed' && !event.data?.inherited) return true;
   if (event.type === 'agent/inbox/spliced') {
     const inserted = event.data?.inserted ?? [];
@@ -381,32 +384,32 @@ function stoppedHere(agent, row, { restarted = false, allowQueueEdit = false, re
       if (row.stopSeq < session.inheritedEventCount || row.stopSeq > session.seq) return false;
       const hook = hookAbortSeq(session, row);
       if ((row.wasRunning || row.hadHookAbort) && hook < 0) return false;
+      const stoppedTurn = hook >= 0 ? session.eventAt(hook).data.turn : undefined;
       // The reservation can also settle just after the checkpoint was saved.
       const first = hook >= 0 && row.stopSeq === hook + 1 && session.seq >= hook + 5
         && rejectedReservation(session, row, hook + 4) ? hook + 5 : row.stopSeq;
       const exitBoundary = restarted && Number.isSafeInteger(row.exitSeq) && row.exitSeq >= row.stopSeq && row.exitSeq <= session.seq
         ? Math.max(first, row.exitSeq) : first;
       for (let i = first; i < exitBoundary; i++) {
-        if (!benignTailEvent(session.eventAt(i), { restarted: false, allowQueueEdit: true })) return false;
+        if (!benignTailEvent(session.eventAt(i), { restarted: false, allowQueueEdit: true, stoppedTurn })) return false;
       }
       for (let i = exitBoundary; i < session.seq; i++) {
         if (restoredSeqs?.has(i)) continue;
-        if (!benignTailEvent(session.eventAt(i), { restarted, allowQueueEdit })) return false;
+        if (!benignTailEvent(session.eventAt(i), { restarted, allowQueueEdit, stoppedTurn })) return false;
       }
       return true;
     }
     // Recovery after a mid-stop crash before stopSeq was written: require exact
     // proof that our own hook aborted the latest turn and nothing followed it.
-    if (hookAbortSeq(session, row) < 0) return false;
-    const target = reasonFor(row);
-    for (let i = session.seq - 1; i >= session.inheritedEventCount; i--) {
+    const hook = hookAbortSeq(session, row);
+    if (hook < 0) return false;
+    const stoppedTurn = session.eventAt(hook).data.turn;
+    const first = session.seq >= hook + 5 && rejectedReservation(session, row, hook + 4) ? hook + 5 : hook + 1;
+    for (let i = first; i < session.seq; i++) {
       if (restoredSeqs?.has(i)) continue;
-      const event = session.eventAt(i);
-      if (event.type === 'turn/end' && event.data?.reason?.kind === 'aborted'
-          && event.data.reason.reason?.kind === 'hook' && event.data.reason.reason.reason === target) return true;
-      if (!benignTailEvent(event, { restarted, allowQueueEdit })) return false;
+      if (!benignTailEvent(session.eventAt(i), { restarted, allowQueueEdit, stoppedTurn })) return false;
     }
-    return false;
+    return true;
   }
   if (!empty(agent) || row.seq <= session.inheritedEventCount || row.seq >= session.seq) return false;
   const step = session.eventAt(row.seq - 1), end = session.eventAt(row.seq);
@@ -416,6 +419,7 @@ function stoppedHere(agent, row, { restarted = false, allowQueueEdit = false, re
       || reason.reason?.kind !== 'hook' || reason.reason.reason !== reasonFor(row)) return false;
   for (let i = row.seq + 1; i < session.seq; i++) {
     const event = session.eventAt(i);
+    if (event.type === 'workspace/changes' && event.data?.turn === row.turn) continue;
     if (event.type !== 'session/end-seed' || event.data.inherited) return false;
   }
   return true;

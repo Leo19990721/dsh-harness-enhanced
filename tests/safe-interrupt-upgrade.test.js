@@ -461,6 +461,9 @@ test('default interrupt mode restart-required holds checkpoint across install, b
   assert.equal((await h.status(batch.id)).restart.status, 'requested');
   assert.equal(codexRoot.received.length, 0);
 
+  // The asynchronous native workspace recorder may finish after the exit snapshot.
+  h.root.log.push({type: 'workspace/changes', data: {turn: 1}});
+
   // Verify ledger NEVER contains private prompt text (only { seq, id } pointer!)
   const preRestartLedger = await readFile(join(h.dataDir, 'ledger.json'), 'utf8');
   assert.doesNotMatch(preRestartLedger, /secret queued human follow-up/);
@@ -495,21 +498,31 @@ test('default interrupt mode restart-required holds checkpoint across install, b
 
 test('failed or cancelled Desktop restart immediately resumes stopped roots in the same process', async t => {
   for (const outcome of ['cancelled', 'helper_failed']) {
+    const root = makeAgent('initiator', {status: 'running'});
     const h = await setup(t, {
+      root,
       desktop: {
         notify: async () => false,
         ready: async () => false,
         restart: async () => outcome,
       },
-      install: () => ({ changed: true, application: 'restart-required', stage: 'enable' }),
+      install: () => {
+        for (const agent of [root, peer]) agent.log.push({type: 'workspace/changes', data: {turn: 1}});
+        foreign.log.push({type: 'workspace/changes', data: {turn: 2}});
+        return { changed: true, application: 'restart-required', stage: 'enable' };
+      },
     });
     const peer = h.register(makeAgent('peer', { status: 'running' }));
+    const foreign = h.register(makeAgent('unrelated-turn', {status:'running'}));
     const batch = await h.queue([await h.pack('cold')]);
     await until(() => peer.received.length === 1, Boolean);
     await h.current.settled();
     const st = await h.status(batch.id);
     assert.equal(st.restart.status, outcome);
     assert.equal(peer.received.length, 1);
+    assert.equal(root.received.length, 1);
+    assert.equal(foreign.received.length, 0);
+    assert.deepEqual(st.continuation, {persisted: 2, needsReview: 0});
   }
 });
 
@@ -1747,13 +1760,21 @@ test('R4-4: tray-menu forceCheck detects withdrawal during its own refresh ledge
     commit: async () => true,
     invoked: async () => {},
     desktop: {
-      async restart(check, _sig, invoked) {
+      async restart(check, _sig, invoked, confirm) {
         // Tray menu opens with [Q, T]; user withdraws T to trigger refresh snapshot inside check()!
         assert.equal(a.inbox.remove(tMsg.id), true);
         ticketVal++;
         const ok = await check();
         assert.equal(ok, true, 'retry loop inside captureExitSnapshot must settle on clean post-withdrawal snapshot');
+        assert.equal(await confirm(), false, 'no warning confirmation before native Quit invocation');
         await invoked();
+        assert.equal(await confirm(), true, 'confirmed when the activity ticket and queues are unchanged');
+        ticketVal++;
+        assert.equal(await confirm(), false, 'an activity change after Quit revokes confirmation');
+        ticketVal--;
+        a.inbox.append('next-turn', ownerMsg('new input', 'new-message'));
+        assert.equal(await confirm(), false, 'even an unobserved queue edit revokes confirmation');
+        a.inbox.remove('new-message');
         return 'requested';
       },
     },

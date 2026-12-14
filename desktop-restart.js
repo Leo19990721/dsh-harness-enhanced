@@ -64,13 +64,14 @@ export function draftProbe() {
   };
 }
 
-// Ask the still-live Host again at the opened Quit menu. Desktop retains
-// control of any subsequent confirmation. EOF, timeout and unload mean stop.
-export async function requestQuit(check, signal, invoked, relay = fileURLToPath(new URL('./desktop-restart-relay.cjs', import.meta.url))) {
+// A direct upgrade can encounter the native scheduled-task warning even
+// when no tasks are running. Authorize that decision only after a *second*
+// live check; passive updates, EOF, timeout and unload never authorize it.
+export async function requestQuit(check, signal, invoked, relay = fileURLToPath(new URL('./desktop-restart-relay.cjs', import.meta.url)), confirm) {
   signal.throwIfAborted();
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:DSH_|ELECTRON_|NODE_|ORIGINAL_XDG_)|KEY|SECRET|TOKEN|PASSWORD/i.test(key)));
   env.ELECTRON_RUN_AS_NODE = '1';
-  const child = spawn(process.execPath, [relay],
+  const child = spawn(process.execPath, [relay, ...(confirm ? ['--managed-quit'] : [])],
     { env, cwd: process.env.SystemRoot, stdio: ['pipe', 'pipe', 'ignore'], detached: true, windowsHide: true });
   const done = Promise.withResolvers();
   let received = '', phase = 'start', deadline, acknowledgement;
@@ -89,23 +90,29 @@ export async function requestQuit(check, signal, invoked, relay = fileURLToPath(
   const timeout = setTimeout(stop, 50_000);
   try {
     child.stdout.setEncoding('utf8');
-    child.stdout.on('data', data => {
-      received += data;
-      if (!received.endsWith('\n')) return;
-      const marker = received.trim(); received = '';
+    function receive(marker) {
       if (phase === 'go' && marker === 'invoked') {
         phase = 'invoked';
         acknowledgement = Promise.resolve().then(invoked).catch(failed);
         return;
       }
-      if (phase !== 'start' || marker !== 'menu') return failed();
+      const decision = phase === 'invoked' && marker === 'confirm' && confirm;
+      if (!decision && (phase !== 'start' || marker !== 'menu')) return failed();
       phase = 'checking';
       deadline = setTimeout(stop, 5_000);
-      void check().then(ok => {
+      const validate = decision ? acknowledgement.then(confirm) : Promise.resolve().then(check);
+      void validate.then(ok => {
         clearTimeout(deadline);
-        phase = ok ? 'go' : 'stop';
-        if (!signal.aborted && !child.stdin.destroyed) child.stdin.end(`${phase}\n`);
+        if (signal.aborted || child.stdin.destroyed) return;
+        phase = !ok ? 'stop' : decision ? 'confirmed' : 'go';
+        if (ok && confirm && !decision) child.stdin.write('go\n');
+        else child.stdin.end(ok ? 'go\n' : 'stop\n');
       }, stop);
+    }
+    child.stdout.on('data', data => {
+      const lines = (received + data).split('\n');
+      received = lines.pop();
+      for (const line of lines) receive(line.trim());
     });
     // On successful restart, THIS process exits before the helper. No child
     // exit code seen by a surviving Host can confirm a successful relaunch.
@@ -124,7 +131,8 @@ export function attachDesktop(scope) {
       return () => { off(); probe.close(); };
     }, 'harness-enhanced: Desktop readiness');
   });
-  return { notify: probe.notify, ready: probe.ready, restart: requestQuit };
+  return { notify: probe.notify, ready: probe.ready,
+    restart: (check, signal, invoked, confirm) => requestQuit(check, signal, invoked, undefined, confirm) };
 }
 
 // The market and built-in UI both delegate to the native manager. Its settled
@@ -285,6 +293,11 @@ export async function waitForDesktop({ desktop, activity, continuation, get, id,
         let acknowledged = false;
         const status = await desktop.restart(forceCheck, signal, async () => {
           await invoked?.(); acknowledged = true;
+        }, async () => {
+          if (!acknowledged || signal.aborted || !valid() || stateChanged()) return false;
+          const latest = await activity.sample(signal, { force: true });
+          return valid() && !signal.aborted && latest.ticket === exitTicket && !latest.active.length
+            && activity.restartIdle(exitTicket, { force: true }) && !stateChanged();
         });
         finalStatus = status === 'requested' && !acknowledged ? 'helper_failed' : status;
         return finalStatus;

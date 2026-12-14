@@ -45,6 +45,36 @@ if ($parent.WaitForExit(5000) -and $parent.ExitCode -eq 0) { Set-Content (Join-P
     }
   });
 
+test('managed restart checks again after the native warning; passive mode never sends a second go',
+  {skip:process.platform !== 'win32', timeout:20_000}, async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh confirmation '));
+    t.after(() => rm(dir, {recursive:true, force:true}));
+    const relay = join(dir, 'desktop-restart-relay.cjs');
+    await copyFile(new URL('../desktop-restart-relay.cjs', import.meta.url), relay);
+    await writeFile(join(dir, 'desktop-restart.ps1'), `param([int]$HostProcess,[switch]$ManagedQuit)
+[Console]::Out.WriteLine('menu')
+if ([Console]::ReadLine() -cne 'go') {exit 3}
+if (!$ManagedQuit) {
+  if ($null -ne [Console]::ReadLine()) {exit 4}
+  [Console]::Out.WriteLine('invoked')
+  exit 2
+}
+[Console]::Out.Write("invoked\nconfirm\n")
+$reply = [Console]::ReadLine()
+if ($reply -cnotin @('go','stop')) {exit 5}
+Set-Content -Path (Join-Path $PSScriptRoot $reply) -Value 'seen' -Encoding ASCII
+exit 2`);
+    for (const mode of [true, false, undefined]) {
+      const calls = [];
+      const check = async () => { calls.push('menu'); return true; };
+      const invoked = async () => { await delay(10); calls.push('invoked'); };
+      const confirm = mode === undefined ? undefined : async () => {calls.push('confirm'); return mode;};
+      assert.equal(await requestQuit(check, AbortSignal.timeout(5_000), invoked, relay, confirm), 'cancelled');
+      assert.deepEqual(calls, mode === undefined ? ['menu','invoked'] : ['menu','invoked','confirm']);
+      if (mode !== undefined) assert.equal((await readFile(join(dir, mode ? 'go':'stop'), 'ascii')).trim(), 'seen');
+    }
+  });
+
 async function mount(t) {
   const probe = draftProbe(), browserPeer = { principal: { kind: 'owner' } };
   const route = probe.route({ browserPeer, admit: req => req.headers['x-fixture'] === 'app' ? { peer: browserPeer } : { rejection: 401 } });

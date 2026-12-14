@@ -125,6 +125,11 @@ if ($calls.Count -lt 1) {
   throw 'Expected desktop-restart.ps1 to call Test-DesktopCommandLine'
 }
 . ([scriptblock]::Create($defs[0].Extent.Text))
+$copy = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-QuitCopy' }, $false)
+. ([scriptblock]::Create($copy.Extent.Text))
+foreach ($row in $payload.dialogs) {
+  if ((Test-QuitCopy $row.title $row.body $row.yes $row.no) -ne $row.allowed) { throw 'incorrect dialog decision' }
+}
 $results = foreach ($c in $payload.cases) {
   $value = Test-DesktopCommandLine $c.cmd $c.exe
   if ($value -isnot [bool]) {
@@ -196,6 +201,14 @@ test('Windows: extracted Test-DesktopCommandLine from real desktop-restart.ps1 p
     const ps5 = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
     const payload = {
       scriptPath: SCRIPT_PATH,
+      dialogs: [
+        {title:'退出 DeepSeek Harness？',body:'当前正在运行的任务将会中断，且应用关闭期间，定时任务不会运行',yes:'退出',no:'取消',allowed:true},
+        {title:'退出 DeepSeek Harness？',body:'应用关闭期间，定时任务不会运行',yes:'退出',no:'取消',allowed:true},
+        {title:'Quit DeepSeek Harness?',body:'Running tasks will be interrupted.',yes:'Quit',no:'Cancel',allowed:true},
+        {title:'Quit DeepSeek Harness?',body:'Unexpected confirmation',yes:'Quit',no:'Cancel',allowed:false},
+        {title:'Quit DeepSeek Harness?',body:'Running tasks will be interrupted.',yes:'Cancel',no:'Quit',allowed:false},
+        {title:'退出其他应用？',body:'当前正在运行的任务将会中断',yes:'退出',no:'取消',allowed:false},
+      ],
       cases: CASES.map(({ name, cmd, exe }) => ({ name, cmd, exe })),
     };
 

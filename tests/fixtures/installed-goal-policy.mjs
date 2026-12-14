@@ -151,6 +151,10 @@ test('upgrade handoff survives native goal rejection after cancellation of an ow
   assert.equal(result.ok, true);
   assert.equal(result.rows.length, 1);
   assert.equal(result.rows[0].hadCommittedStep, true);
+  const interrupted = events(agent,'turn/end').at(-2).data.turn;
+  agent.session.append('workspace/changes', {turn: interrupted});
+  await rc.snapshotPreQuitInboxes('test');
+  assert.equal(state.checkpoint.rows[0].exitSeq, agent.session.seq);
   const resumed = Promise.withResolvers();
   h.adapter.next.set(agent.id, () => {resumed.resolve(ctx.goals.get(agent).activation);ctx.goals.disarm(agent);});
   await rc.release('test',{outcome:'restart-required',restarted:true});

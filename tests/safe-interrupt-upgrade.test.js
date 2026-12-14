@@ -379,6 +379,48 @@ test('settlement bounce-back: child/job wakeups during stop are caught and re-ca
   assert.ok(parent.cancels.every(c => c.opts.keepInbox === true));
 });
 
+test('a settlement turn after native pause must not replace the interrupted goal or rearm a later manual pause', async t => {
+  const h = await setup(t);
+  const add = (id, kind, variant) => {
+    const goal = {id, phase:'active', activation:'armed', revision:6, roundsStarted:2, maxGoalRounds:256};
+    const agent = h.register(makeAgent(`root-${id}`, {
+      status:'running', userSource:{kind:'goal', goalId:id, revision:6, round:2},
+      onCancel(a) {
+        if (a.cancels.length !== 1) return;
+        if (variant === 'foreign') a.log.at(-1).data.reason.reason = {kind:'hook',reason:'other'};
+        if (variant === 'late') a.log.push({type:'workspace/changes',data:{turn:1}});
+        const paused = h.services.goals.pause(a);
+        a.log.at(-1).data.goal = {id, phase:'paused', revision:paused.revision};
+        if (variant === 'replaced') h.goalsMap.set(a.id,{...paused,id:'replacement'});
+        a.log.push({type:'workspace/changes',data:{turn:1}}, {type:'turn/start',data:{turn:2}},
+          {type:'step/start',data:{turn:2,step:1}}, {type:'user/message',surfaceOp:'append',data:{source:{kind}}});
+        a.status = 'running';
+      },
+    }));
+    h.goalsMap.set(agent.id,goal);
+    return agent;
+  };
+  const good = [add('child','subagent-settled'),add('job','tool-jobs')];
+  const failed = add('resume-noop','tool-jobs');
+  const resume = h.services.goals.resume;
+  h.services.goals.resume = (agent, ref) => agent === failed ? undefined : resume(agent, ref);
+  const untouched = ['foreign','late','replaced'].map(v=>add(v,'subagent-settled',v));
+  const batch = await h.queue([await h.pack('settled-goal')]);
+  await h.current.settled();
+  for (const a of good) {
+    assert.equal(a.received.length,1);
+    assert.equal(a.cancels.length,2);
+    assert.equal(h.goalsMap.get(a.id).activation,'armed');
+    assert.equal(h.goalsMap.get(a.id).revision,8);
+  }
+  for (const a of untouched) assert.equal(h.goalsMap.get(a.id).phase,'paused');
+  const {continuation} = await h.status(batch.id);
+  assert.equal(failed.received.length,1,'wrapper delivery cannot stand in for activation');
+  assert.equal(h.goalsMap.get(failed.id).phase,'paused');
+  assert.deepEqual(continuation.goals,{expected:3,armed:2});
+  assert.equal(continuation.needsReview,1);
+});
+
 test('passive [SCHEDULE CHANGE], working-directory, and manually stopped root inboxes never deadlock conservative (interrupt: false) installs or restarts', async t => {
   let restarted = 0;
   const h = await setup(t, {
@@ -452,6 +494,9 @@ test('default interrupt mode restart-required holds checkpoint across install, b
     { type: 'step/start', data: { turn: 2, step: 1 } },
   );
   h.goalsMap.set(goalRoot.id, { id: 'goal-2', phase: 'active', activation: 'armed', revision: 1, roundsStarted: 1, maxGoalRounds: 10 });
+  const awaitingJob = h.register(makeAgent('waiting-job', {status:'idle'}));
+  h.goalsMap.set(awaitingJob.id, {id:'pending-goal',phase:'active',activation:'armed',revision:3,roundsStarted:2,maxGoalRounds:8});
+  h.jobs.push({id:'job-waited-on',owner:awaitingJob.id,status:'running'});
 
   const batch = await h.queue([await h.pack('cold-pkg', '2.0.0')]);
   await until(() => restartCalls, n => n === 1);
@@ -471,14 +516,15 @@ test('default interrupt mode restart-required holds checkpoint across install, b
   // Simulate REAL dsh-agent-loop Desktop teardown: ready agents run cancel({ kind: 'disposed' }, { keepInbox: false })!
   h.current.stop();
   h.bundles.push({ name: 'cold-pkg', version: '2.0.0', installed: true, enabled: true, rows: [{ entryId: 'e1', moduleName: 'cold-pkg' }] });
-  for (const a of [h.root, codexRoot, agyRoot, goalRoot]) {
+  h.goalsMap.get(awaitingJob.id).activation = 'disarmed';
+  for (const a of [h.root, codexRoot, agyRoot, goalRoot, awaitingJob]) {
     a.cancel({ kind: 'disposed' }, { keepInbox: false });
     a.log.push({ type: 'session/end-seed', data: { inherited: false } });
   }
   assert.equal(agyRoot.inbox.nextTurn.length, 0, 'real Desktop teardown wipes ready agents inboxes');
   h.live.length = 0;
   const next = h.mount('0.1.26', 'proc-2');
-  await until(() => [h.root, codexRoot, agyRoot, goalRoot].every(a => a.received.length === 1), Boolean);
+  await until(() => [h.root, codexRoot, agyRoot, goalRoot, awaitingJob].every(a => a.received.length === 1), Boolean);
   await next.settled();
 
   // agyRoot received continuation FIRST, and its restored queued human message stays queued right behind it in nextTurn!
@@ -491,7 +537,8 @@ test('default interrupt mode restart-required holds checkpoint across install, b
   const verified = await h.status(batch.id, next);
   assert.equal(verified.status, 'completed');
   assert.equal(verified.restart.status, 'verified');
-  assert.deepEqual(verified.continuation, { persisted: 4, needsReview: 0 });
+  assert.equal(h.goalsMap.get(awaitingJob.id).activation,'armed');
+  assert.deepEqual(verified.continuation, { persisted: 5, needsReview: 0, goals: {expected:2,armed:2} });
   const stored = JSON.parse(await readFile(join(h.dataDir, 'ledger.json'), 'utf8'));
   assert.equal(stored.checkpoint, undefined);
 });

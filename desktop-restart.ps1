@@ -6,6 +6,7 @@ Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 public static class DshTray {
   [StructLayout(LayoutKind.Sequential)] struct Icon { public int size; public IntPtr window; public uint id; public Guid guid; }
   [StructLayout(LayoutKind.Sequential)] struct Rect { public int left,top,right,bottom; }
@@ -13,6 +14,16 @@ public static class DshTray {
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr win,out int id);
   [DllImport("shell32.dll")] static extern int Shell_NotifyIconGetRect(ref Icon icon, out Rect rect);
   [DllImport("user32.dll")] static extern bool PostMessage(IntPtr win,uint msg,IntPtr w,IntPtr l);
+  [DllImport("user32.dll")] static extern bool IsWindow(IntPtr win);
+  [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr win);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr win);
+  [DllImport("user32.dll")] static extern bool IsIconic(IntPtr win);
+  [DllImport("user32.dll")] static extern bool IsChild(IntPtr parent,IntPtr child);
+  [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr win,uint flags);
+  [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr win,StringBuilder name,int max);
+  [DllImport("user32.dll",EntryPoint="GetWindowLongW")] static extern int GetWindowLong(IntPtr win,int index);
+  [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr win,uint msg,IntPtr w,IntPtr l,uint flags,uint timeout,out IntPtr result);
+  [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr win,uint msg,IntPtr w,StringBuilder l,uint flags,uint timeout,out IntPtr result);
   public static bool Open(int pid) { return FindTray(pid,true); }
   public static bool Present(int pid) { return FindTray(pid,false); }
   static bool FindTray(int pid, bool open) {
@@ -30,6 +41,66 @@ public static class DshTray {
   public static void Dismiss(IntPtr popup, int pid) {
     int owner; GetWindowThreadProcessId(popup, out owner);
     if (owner==pid) PostMessage(popup,0x001f,IntPtr.Zero,IntPtr.Zero);
+  }
+  static string ClassOf(IntPtr win) {
+    StringBuilder sb = new StringBuilder(64);
+    int len = GetClassName(win, sb, sb.Capacity);
+    return len > 0 ? sb.ToString(0, len) : string.Empty;
+  }
+  static bool OwnedBy(IntPtr win, int pid) {
+    int owner;
+    return GetWindowThreadProcessId(win, out owner) != 0 && owner == pid;
+  }
+  static string StripMnemonic(string text) {
+    if (string.IsNullOrEmpty(text) || text.IndexOf('&') < 0) return text;
+    StringBuilder sb = new StringBuilder(text.Length);
+    for (int i = 0; i < text.Length; i++) {
+      if (text[i] == '&') {
+        if (i + 1 < text.Length && text[i + 1] == '&') { sb.Append('&'); i++; }
+        continue;
+      }
+      sb.Append(text[i]);
+    }
+    return sb.ToString();
+  }
+  static bool ButtonTextMatches(IntPtr button, string expected) {
+    if (string.IsNullOrEmpty(expected)) return false;
+    StringBuilder sb = new StringBuilder(128);
+    IntPtr copied;
+    if (SendMessageTimeout(button, 0x000Du, (IntPtr)sb.Capacity, sb, 0x0022u, 1000u, out copied) == IntPtr.Zero) return false;
+    long len = copied.ToInt64();
+    if (len <= 0 || len >= sb.Capacity - 1 || sb.Length != (int)len) return false;
+    string actual = sb.ToString();
+    return string.Equals(actual, expected, StringComparison.Ordinal) ||
+      string.Equals(StripMnemonic(actual), expected, StringComparison.Ordinal);
+  }
+  public static bool VerifyDialogButton(IntPtr dialog, IntPtr button, int pid, string expectedText) {
+    if (pid <= 0 || dialog == IntPtr.Zero || button == IntPtr.Zero || dialog == button || string.IsNullOrEmpty(expectedText)) return false;
+    if (!IsWindow(dialog) || !IsWindow(button)) return false;
+    if (!OwnedBy(dialog, pid) || !OwnedBy(button, pid)) return false;
+    if (!string.Equals(ClassOf(dialog), "#32770", StringComparison.Ordinal)) return false;
+    if (!string.Equals(ClassOf(button), "Button", StringComparison.OrdinalIgnoreCase)) return false;
+    if (!IsWindowVisible(dialog) || !IsWindowEnabled(dialog) || IsIconic(dialog)) return false;
+    if (!IsWindowVisible(button) || !IsWindowEnabled(button)) return false;
+    uint style = (uint)GetWindowLong(button, -16);
+    if ((style & 0x40000000u) == 0) return false;
+    uint buttonType = style & 0x0Fu;
+    if (buttonType != 0u && buttonType != 1u && buttonType != 0x0Bu && buttonType != 0x0Eu && buttonType != 0x0Fu) return false;
+    if (!IsChild(dialog, button) || GetAncestor(button, 2u) != dialog) return false;
+    IntPtr cur = GetAncestor(button, 1u);
+    int depth = 0;
+    while (cur != IntPtr.Zero && cur != dialog && depth < 16) {
+      if (!OwnedBy(cur, pid) || !IsWindowVisible(cur) || !IsWindowEnabled(cur)) return false;
+      cur = GetAncestor(cur, 1u);
+      depth++;
+    }
+    if (cur != dialog) return false;
+    return ButtonTextMatches(button, expectedText);
+  }
+  public static bool ClickDialogButton(IntPtr dialog, IntPtr button, int pid, string expectedText) {
+    if (!VerifyDialogButton(dialog, button, pid, expectedText)) return false;
+    IntPtr result;
+    return SendMessageTimeout(button, 0x00F5u, IntPtr.Zero, IntPtr.Zero, 0x0022u, 5000u, out result) != IntPtr.Zero;
   }
 }
 '@
@@ -101,9 +172,54 @@ function Test-QuitCopy($title, $body, $yes, $no) {
     }
     return $false
 }
+function Invoke-QuitDialogButton($dialog, $button, [int]$expectedPid, [string]$expectedAutomationId, [string]$expectedLabel) {
+    if ($null -eq $dialog -or $null -eq $button -or $expectedPid -le 0 -or [string]::IsNullOrEmpty($expectedLabel)) {
+        throw 'command unavailable'
+    }
+    if ($expectedAutomationId -cnotin @('CommandButton_100', 'CommandButton_101')) { throw 'command unavailable' }
+    $allowedLabels = '{"CommandButton_100":["\u9000\u51fa","Quit"],"CommandButton_101":["\u53d6\u6d88","Cancel"]}' | ConvertFrom-Json
+    if ($expectedLabel -cnotin @($allowedLabels.$expectedAutomationId)) { throw 'command unavailable' }
+    $dialogCurrent = $dialog.Current
+    $buttonCurrent = $button.Current
+    if ($dialogCurrent.ProcessId -ne $expectedPid -or $dialogCurrent.ClassName -cne '#32770' -or $dialogCurrent.NativeWindowHandle -eq 0) {
+        throw 'command unavailable'
+    }
+    if ($buttonCurrent.ProcessId -ne $expectedPid -or $buttonCurrent.AutomationId -cne $expectedAutomationId -or
+        $buttonCurrent.Name -cne $expectedLabel -or !$buttonCurrent.IsEnabled -or $buttonCurrent.IsOffscreen -or
+        $buttonCurrent.NativeWindowHandle -eq 0) {
+        throw 'command unavailable'
+    }
+    $dialogHwnd = [IntPtr]$dialogCurrent.NativeWindowHandle
+    $buttonHwnd = [IntPtr]$buttonCurrent.NativeWindowHandle
+    if (![DshTray]::VerifyDialogButton($dialogHwnd, $buttonHwnd, $expectedPid, $expectedLabel)) {
+        throw 'command unavailable'
+    }
+    $pattern = $null
+    $hasInvoke = $false
+    try {
+        $hasInvoke = $button.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)
+    } catch [InvalidOperationException] {
+        $hasInvoke = $false
+        $pattern = $null
+    } catch [NotSupportedException] {
+        $hasInvoke = $false
+        $pattern = $null
+    }
+    if ($hasInvoke -and $null -ne $pattern) {
+        # Never replay via native BM_CLICK once UIA InvokePattern has been dispatched.
+        $pattern.Invoke()
+        return 'uia'
+    }
+    if (![DshTray]::ClickDialogButton($dialogHwnd, $buttonHwnd, $expectedPid, $expectedLabel)) {
+        throw 'command unavailable'
+    }
+    return 'native'
+}
 function Get-QuitDecision($win) {
-    if ($win.Current.ClassName -cne '#32770' -or $win.Current.Name -cne 'DeepSeek Harness' -or
-        $win.Current.ProcessId -ne $desktop.Id -or $before -contains $win.Current.NativeWindowHandle) { return }
+    $winCurrent = $win.Current
+    if ($winCurrent.ClassName -cne '#32770' -or $winCurrent.Name -cne 'DeepSeek Harness' -or
+        $winCurrent.ProcessId -ne $desktop.Id -or $winCurrent.NativeWindowHandle -eq 0 -or
+        $before -contains $winCurrent.NativeWindowHandle) { return }
     $parts = @{}
     foreach ($key in @('MainInstruction','ContentText','CommandButton_100','CommandButton_101')) {
         $prop = [Windows.Automation.PropertyCondition]::new($au::AutomationIdProperty, $key)
@@ -111,7 +227,18 @@ function Get-QuitDecision($win) {
         if ($found.Count -ne 1 -or $found[0].Current.ProcessId -ne $desktop.Id) { return }
         $parts[$key] = $found[0]
     }
-    if (Test-QuitCopy $parts.MainInstruction.Current.Name $parts.ContentText.Current.Name $parts.CommandButton_100.Current.Name $parts.CommandButton_101.Current.Name) {
+    $yesName = $parts.CommandButton_100.Current.Name
+    $noName = $parts.CommandButton_101.Current.Name
+    $yesHwnd = $parts.CommandButton_100.Current.NativeWindowHandle
+    $noHwnd = $parts.CommandButton_101.Current.NativeWindowHandle
+    if ($yesHwnd -eq 0 -or $noHwnd -eq 0 -or $yesHwnd -eq $noHwnd -or
+        $yesHwnd -eq $winCurrent.NativeWindowHandle -or $noHwnd -eq $winCurrent.NativeWindowHandle) { return }
+    if (Test-QuitCopy $parts.MainInstruction.Current.Name $parts.ContentText.Current.Name $yesName $noName) {
+        $winHwnd = [IntPtr]$winCurrent.NativeWindowHandle
+        if (![DshTray]::VerifyDialogButton($winHwnd, [IntPtr]$yesHwnd, $desktop.Id, $yesName) -or
+            ![DshTray]::VerifyDialogButton($winHwnd, [IntPtr]$noHwnd, $desktop.Id, $noName)) { return }
+        $parts['YesLabel'] = $yesName
+        $parts['NoLabel'] = $noName
         return $parts
     }
 }
@@ -139,10 +266,13 @@ try {
             $quit = Get-Invoke $items[1]
             break
         }
-    } until ($popup -or $timer.ElapsedMilliseconds -gt 4000)
+    # Give the Electron accessibility tree time to materialize on a busy
+    # desktop. Do not post another tray request or reuse an existing window.
+    } until ($popup -or $timer.ElapsedMilliseconds -gt 10000 -or $node.HasExited -or $desktop.HasExited)
     if (!$popup) { throw 'quit command unavailable' }
     if ($Inspect) { Write-Output 'Verified Desktop tray open/quit pair and Invoke pattern'; return }
     if (!(Confirm-Idle 'menu')) { exit 2 }
+    if ($ManagedQuit -and (Get-Windows | Where-Object { $_.Current.ClassName -eq '#32770' })) { exit 2 }
     if ($items[1].Current.Name -cne $labels.exit) { exit 2 }
     $quit.Invoke()
     $popup = $null
@@ -164,13 +294,18 @@ while (!$node.HasExited -and !$desktop.HasExited -and $decision.ElapsedMilliseco
             if (!$parts) { continue }
             $decided = $true
             $handle = $dialogs[0].Current.NativeWindowHandle
+            $yesHandle = $parts.CommandButton_100.Current.NativeWindowHandle
+            $noHandle = $parts.CommandButton_101.Current.NativeWindowHandle
+            $detail = $parts.ContentText.Current.Name
             $allow = Confirm-Idle 'confirm'
             $again = @(Get-Windows | Where-Object { $_.Current.ClassName -eq '#32770' })
             if ($again.Count -ne 1 -or $again[0].Current.NativeWindowHandle -ne $handle) { exit 2 }
             $parts = Get-QuitDecision $again[0]
-            if (!$parts) { exit 2 }
-            if (!$allow) { (Get-Invoke $parts.CommandButton_101).Invoke(); exit 2 }
-            (Get-Invoke $parts.CommandButton_100).Invoke()
+            if (!$parts -or $desktop.HasExited -or $node.HasExited -or $parts.ContentText.Current.Name -cne $detail -or
+                $parts.CommandButton_100.Current.NativeWindowHandle -ne $yesHandle -or
+                $parts.CommandButton_101.Current.NativeWindowHandle -ne $noHandle) { exit 2 }
+            if (!$allow) { $null = Invoke-QuitDialogButton $again[0] $parts.CommandButton_101 $desktop.Id 'CommandButton_101' $parts.NoLabel; exit 2 }
+            $null = Invoke-QuitDialogButton $again[0] $parts.CommandButton_100 $desktop.Id 'CommandButton_100' $parts.YesLabel
         }
     }
     elseif ($prompt) { break }

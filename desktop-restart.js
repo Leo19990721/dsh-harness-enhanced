@@ -87,7 +87,7 @@ export async function requestQuit(check, signal, invoked, relay = fileURLToPath(
   child.stdin.on('error', failed);
   child.stdout.on('error', failed);
   signal.addEventListener('abort', stop, { once: true });
-  const timeout = setTimeout(stop, 50_000);
+  const timeout = setTimeout(stop, 65_000);
   try {
     child.stdout.setEncoding('utf8');
     function receive(marker) {

@@ -164,6 +164,48 @@ test('upgrade handoff survives native goal rejection after cancellation of an ow
   assert.equal(state.batches.test.continuation.persisted,1);
 });
 
+test('native goal interrupted before settlement wakeup is rearmed and actually runs its next round', {timeout:15_000}, async t => {
+  const h = await host(t);
+  const {ctx} = h;
+  await ctx.plugin(goalDriver);
+  const agent = await h.create();
+  const started = Promise.withResolvers(), bounced = Promise.withResolvers(), next = Promise.withResolvers();
+  const hang = async req => new Promise(resolve => req.signal.addEventListener('abort', resolve, {once:true}));
+  h.adapter.next.set(agent.id, req => { started.resolve(); return hang(req); });
+  ctx.goals.create(agent, {objective:'Finish after an upgrade', maxGoalRounds:5});
+  await started.promise;
+  const original = ctx.goals.get(agent);
+  assert.equal(original.roundsStarted,1);
+  const off = ctx.on('agent/status', ({agent:a,status}) => {
+    if (a !== agent || status !== 'idle') return;
+    off();
+    queueMicrotask(() => {
+      agent.session.append('workspace/changes',{turn:events(agent,'turn/end').at(-1).data.turn});
+      h.adapter.next.set(agent.id,req=>{bounced.resolve();return hang(req);});
+      agent.followup(llm.createUserMessage({source:{kind:'subagent-settled',senderSessionId:'child'},content:text('settled')}));
+    });
+  });
+  const state = {batches:{test:{}}};
+  const rc = restartContinuation({get:name=>ctx.get(name),shared:{},signal:h.signal,pollMs:5,warn:assert.fail,
+    freezeMessage:llm.freezeMessage,ledger:{read:async()=>state,change:fn=>fn(state,async()=>{})}});
+  const activity = {sample:async()=>{await bounced.promise;return {active:agent.status==='idle'?[]:[{reason:'agent_busy'}],ticket:1};}};
+  const parked = await rc.parkAll('test',{activity,stopTimeoutMs:5_000});
+  assert.equal(parked.ok,true);
+  assert.equal(ctx.goals.get(agent).phase,'paused');
+  assert.equal(parked.rows[0]?.goal?.id,original.id);
+  await rc.snapshotPreQuitInboxes('test');
+  h.adapter.next.set(agent.id,()=>{
+    h.adapter.next.set(agent.id,()=>{ next.resolve(ctx.goals.get(agent));ctx.goals.disarm(agent); });
+  });
+  await rc.release('test',{outcome:'restart-required',restarted:true});
+  const resumed = await next.promise;
+  assert.equal(resumed.activation,'armed');
+  assert.equal(resumed.roundsStarted,2);
+  await agent.whenIdle();
+  assert.deepEqual(events(agent,'user/message').filter(e=>e.data.source.kind==='goal').map(e=>e.data.source.round),[1,2]);
+  assert.deepEqual(state.batches.test.continuation.goals,{expected:1,armed:1});
+});
+
 // The stock and enhanced hosts receive the same native-steered RPC and call.
 test('installed Native: local steering cannot change goals; direct mixed input can', { timeout: 30_000 }, async t => {
   for (const guarded of [false, true]) {

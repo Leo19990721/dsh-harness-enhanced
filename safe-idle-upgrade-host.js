@@ -108,7 +108,9 @@ function projectBatch(batch, redact) {
   return { id, status, deadline, enabled, reportMessageId, report: {
     status: report.status, ...(safeCode(report.reason) && { reason: report.reason }), ...(safeCode(report.code) && { code: report.code }),
   }, ...(batch.restart && { restart: { status: safeCode(batch.restart.status) } }),
-  ...(batch.continuation && { continuation: { persisted: batch.continuation.persisted, needsReview: batch.continuation.needsReview } }),
+  ...(batch.continuation && { continuation: { persisted: batch.continuation.persisted, needsReview: batch.continuation.needsReview,
+    ...(batch.continuation.goals && { goals: { expected: batch.continuation.goals.expected, armed: batch.continuation.goals.armed } }),
+  } }),
   ...(blockers && { blockers: redact(blockers) }), items: items.map(item => {
     const result = projectResult(item.result), error = safeCode(item.error?.code);
     return { ...archiveFacts(item), status: item.status, ...(result && { result }), ...(error && { error: { code: error } }),

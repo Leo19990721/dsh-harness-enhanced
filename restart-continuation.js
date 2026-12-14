@@ -119,8 +119,8 @@ function rejectedReservation(session, row, end) {
     && stop?.type === 'turn/end' && stop.data.turn === start.data.turn && stop.data.reason?.kind === 'blocked';
 }
 
-function hookAbortSeq(session, row) {
-  for (let i = session.seq - 1; i >= session.inheritedEventCount; i--) {
+function hookAbortSeq(session, row, end = session.seq) {
+  for (let i = end - 1; i >= session.inheritedEventCount; i--) {
     const event = session.eventAt(i);
     if (event?.type === 'turn/start') break;
     if (event?.type !== 'turn/end') continue;
@@ -142,16 +142,31 @@ function goalPauseTiming(session, hookEndSeq) {
     }
   }
   if (hookEndSeq < 0) return { before: false, after: false };
-  let before = false, after = false;
+  let before = false;
   for (let i = turnStartSeq; i < hookEndSeq; i++) {
     const ev = session.eventAt(i);
     if (ev?.type === 'goal/change' && ev.data?.operation === 'pause') before = true;
   }
-  for (let i = hookEndSeq + 1; i < session.seq; i++) {
-    const ev = session.eventAt(i);
-    if (ev?.type === 'goal/change' && ev.data?.operation === 'pause') after = true;
-  }
-  return { before, after };
+  // The native driver pauses on transition to idle immediately after turn/end.
+  // A later manual pause is not evidence of an upgrade pause.
+  const next = hookEndSeq + 1 < session.seq ? session.eventAt(hookEndSeq + 1) : undefined;
+  return { before, after: next?.type === 'goal/change' && next.data.operation === 'pause', goal: next?.data?.goal };
+}
+
+// A child/job settlement can wake the parent before it becomes quiescent.
+// Capture the goal from the original aborted turn, not the subsequent wakeup.
+function captureStoppedGoal(row, session, end, live) {
+  const candidate = row.goalCandidate;
+  if (!candidate || end < 0) return true;
+  const timing = goalPauseTiming(session, end);
+  if (timing.before) return false;
+  const { id, beforeRevision, wasGoalRound, nextRound } = candidate;
+  if (live?.id !== id) return true;
+  const disarmed = live.phase === 'active' && live.activation !== 'armed' && live.revision === beforeRevision;
+  const paused = wasGoalRound && timing.after && live.phase === 'paused' && live.revision === beforeRevision + 1
+    && (!timing.goal || (timing.goal.id === id && timing.goal.revision === live.revision && timing.goal.phase === 'paused'));
+  if (disarmed || paused) row.goal = { id, revision: live.revision, armed: true, nextRound };
+  return true;
 }
 
 function isActiveGoalTurn(agent) {
@@ -757,27 +772,21 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
           }
           delete row.claimedNextStepIds;
         }
-        if (row.goalCandidate) {
-          const afterGoal = get('goals')?.get?.(agent);
-          const { id: goalId, beforeRevision, wasGoalRound } = row.goalCandidate;
-          const timing = hookAborted ? goalPauseTiming(agent.session, hookEndSeq) : { before: false, after: false };
-          if (timing.before) {
-            // An explicit external pause occurred BEFORE our hook turn/end settled:
-            // treat as user explicit stop/pause — drop row (neither rearm nor wrap).
-            rowsById.delete(agentId);
-            trackedTurns.delete(agentId);
-            changed = true;
-            continue;
-          }
-          const driverDisarmed = afterGoal?.id === goalId && afterGoal.phase === 'active'
-            && afterGoal.activation !== 'armed' && afterGoal.revision === beforeRevision;
-          const driverPaused = wasGoalRound && timing.after && afterGoal?.id === goalId && afterGoal.phase === 'paused'
-            && afterGoal.revision === beforeRevision + 1;
-          if (driverDisarmed || driverPaused) {
-            row.goal = { id: afterGoal.id, revision: afterGoal.revision, armed: true, nextRound: row.goalCandidate.nextRound };
-          }
-          delete row.goalCandidate;
+        const liveGoal = row.goalCandidate && get('goals')?.get?.(agent);
+        if (!captureStoppedGoal(row, agent.session, hookEndSeq, liveGoal)) {
+          rowsById.delete(agentId);
+          trackedTurns.delete(agentId);
+          changed = true;
+          continue;
         }
+        // A parent waiting for a child/job can already be idle. Its native
+        // activation survives hot apply but not disposal of the old Host.
+        if (!hookAborted && !row.wasRunning && (row.hadSubagents || row.hadJobs)
+            && liveGoal?.phase === 'active' && liveGoal.activation === 'armed'
+            && liveGoal.id === row.goalCandidate.id && liveGoal.revision === row.goalCandidate.beforeRevision) {
+          row.goal = { id: liveGoal.id, revision: liveGoal.revision, armed: true, nextRound: row.goalCandidate.nextRound };
+        }
+        delete row.goalCandidate;
         row.stopSeq = agent.session.seq;
         row.hadHookAbort = hookAborted;
         row.hadCommittedStep = hookAborted ? turnHadCommittedStep(agent.session, hookEndSeq) : true;
@@ -837,10 +846,18 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
           trackedTurns.set(agent.id, { turnSeq: nowTurn, preQueuedIds: queueIdSet(agent) });
           const row = rowsById.get(agent.id);
           if (row && !Number.isSafeInteger(row.stopSeq)) {
+            const goal = get('goals')?.get?.(agent);
+            const prior = hookAbortSeq(agent.session, row, nowTurn);
+            if (!captureStoppedGoal(row, agent.session, prior, goal)) {
+              rowsById.delete(agent.id);
+              trackedTurns.delete(agent.id);
+              await persistRows();
+              return { ok: false, takeover: true, rows: [...rowsById.values()], token };
+            }
             row.initialSeq = nowTurn;
             delete row.claimedNextStepIds;
-            const goal = get('goals')?.get?.(agent);
-            if (goal?.phase === 'active' && goal.activation === 'armed') {
+            if (row.goal && (row.goal.id !== goal?.id || row.goal.revision !== goal.revision)) delete row.goal;
+            if (!row.goal && goal?.phase === 'active' && goal.activation === 'armed') {
               row.goalCandidate = { id: goal.id, beforeRevision: goal.revision, nextRound: goal.roundsStarted + 1, wasGoalRound: isActiveGoalTurn(agent) };
             } else {
               delete row.goalCandidate;
@@ -1216,16 +1233,18 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
         if (batch && (agent || unavailable)) {
           const result = batch.continuation ??= { persisted: 0, needsReview: 0 };
           result.needsReview++;
+          if (row.goal?.armed) (result.goals ??= { expected: 0, armed: 0 }).expected++;
         }
         await save();
         return true;
       }, signal);
       if (!claimed || !agent) continue;
-      async function settled(persisted) {
+      async function settled(persisted, armed = false) {
         await ledger.change(async (store, save) => {
           const result = store.batches[checkpoint.id]?.continuation;
           if (!result) return;
-          result.needsReview--;
+          if (!row.goal?.armed || armed) result.needsReview--;
+          if (armed) result.goals.armed++;
           if (persisted) result.persisted++;
           await save();
         }, signal);
@@ -1317,10 +1336,12 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
           try {
             const liveGoal = get('goals').get(agent);
             if (liveGoal && liveGoal.id === row.goal.id && liveGoal.revision === row.goal.revision
-                && (liveGoal.phase === 'paused' || (liveGoal.phase === 'active' && liveGoal.activation !== 'armed'))
                 && liveGoal.roundsStarted < liveGoal.maxGoalRounds) {
-              get('goals').resume(agent, { id: liveGoal.id, revision: liveGoal.revision });
-              rearmed = true;
+              if (liveGoal.phase === 'paused' || (liveGoal.phase === 'active' && liveGoal.activation !== 'armed')) {
+                get('goals').resume(agent, { id: liveGoal.id, revision: liveGoal.revision });
+              }
+              const actual = get('goals').get(agent);
+              rearmed = actual?.id === liveGoal.id && actual.phase === 'active' && actual.activation === 'armed';
             }
           } catch (error) {
             warn('Desktop restart: could not rearm active goal', error);
@@ -1331,7 +1352,7 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
           continue;
         }
         const flushed = await observeUntil(get('sessions').flush(agent.session), AbortSignal.any([signal, AbortSignal.timeout(5000)]));
-        if (flushed === true) await settled(true);
+        if (flushed === true) await settled(true, rearmed);
         else warn('Desktop restart: continuation persistence not confirmed');
       } catch (error) {
         signal.throwIfAborted();

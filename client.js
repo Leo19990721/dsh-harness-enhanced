@@ -2512,7 +2512,7 @@ window.__ModuleLoader__.load({
       }, 'harness-enhanced: retain sessions with draft attachments');
     }
     const CACHE_WINDOW_PROJECTION_KEY = 'harnessEnhancedCacheWindow2h';
-    const CACHE_WINDOW_STATE_VERSION = 1;
+    const CACHE_WINDOW_STATE_VERSION = 2;
     const CACHE_WINDOW_MS = 2 * 60 * 60 * 1000;
     // Keep a small deterministic clock-skew buffer beyond the 2-hour display window.
     // Never merge across milliseconds: a cold rebuild can outweigh a whole minute.
@@ -2547,26 +2547,65 @@ window.__ModuleLoader__.load({
       return Number.isSafeInteger(billed);
     }
 
+    function classifyAgyUsage(event) {
+      if (event.type !== 'assistant/message') return undefined;
+      const source = event.data.message?.source;
+      if (!isPlainObject(source) || source.kind !== 'model' || source.provider !== 'antigravity') return undefined;
+      const agy = source.replayState?.response?.agyUsage;
+      if (!isPlainObject(agy) || agy.v !== 1) return undefined;
+      if (agy.kind !== 'reported') return { kind: 'exclude' };
+      if (agy.cacheReadKnown !== undefined) {
+        if (typeof agy.cacheReadKnown !== 'boolean' || agy.cacheReadKnown === false) return { kind: 'exclude' };
+      }
+      if (!isNonNegSafeInt(agy.inputTokens) || !isNonNegSafeInt(agy.outputTokens)
+        || !isNonNegSafeInt(agy.cacheReadTokens) || !isNonNegSafeInt(agy.cacheWriteTokens)) {
+        return { kind: 'exclude' };
+      }
+      const billed = agy.inputTokens + agy.cacheReadTokens + agy.cacheWriteTokens;
+      const totalSum = billed + agy.outputTokens;
+      if (!Number.isSafeInteger(billed) || !Number.isSafeInteger(totalSum)) return { kind: 'exclude' };
+      if (agy.totalTokens !== undefined) {
+        if (!isNonNegSafeInt(agy.totalTokens) || agy.totalTokens !== totalSum) return { kind: 'exclude' };
+      }
+      return {
+        kind: 'usage',
+        usage: {
+          inputTokens: agy.inputTokens,
+          outputTokens: agy.outputTokens,
+          cacheReadTokens: agy.cacheReadTokens,
+          cacheWriteTokens: agy.cacheWriteTokens,
+        },
+      };
+    }
+
+    function classifyAssistantUsage(event) {
+      if (!event || typeof event !== 'object' || !event.data || typeof event.data !== 'object') return { kind: 'none' };
+      const agy = classifyAgyUsage(event);
+      if (agy !== undefined) return agy;
+      if (event.type === 'assistant/message' && event.data.usage !== undefined) {
+        return isValidUsage(event.data.usage) ? { kind: 'usage', usage: event.data.usage } : { kind: 'none' };
+      }
+      if (event.type !== 'assistant/message' && event.type !== 'assistant/attempt') return { kind: 'none' };
+      const { stream } = event.data;
+      if (!Array.isArray(stream)) return { kind: 'none' };
+      for (let index = stream.length - 1; index >= 0; index -= 1) {
+        const record = stream[index];
+        if (record?.type === 'chunk' && record.chunk?.type === 'usage') {
+          return isValidUsage(record.chunk.usage) ? { kind: 'usage', usage: record.chunk.usage } : { kind: 'none' };
+        }
+      }
+      return { kind: 'none' };
+    }
+
     /**
-     * Mirror @deepseek-ai/dsh-token-meter/src/usage-projection.ts:81-86.
+     * Mirror @deepseek-ai/dsh-token-meter/src/usage-projection.ts:81-86,
+     * preferring verified adapter-private Antigravity v1 cumulative usage when present.
      * Accepts only durable assistant/message and assistant/attempt settlements,
      * excluding standalone compaction/summary and every other event type.
      */
     function extractAssistantUsage(event) {
-      if (!event || typeof event !== 'object' || !event.data || typeof event.data !== 'object') return undefined;
-      if (event.type === 'assistant/message' && event.data.usage !== undefined) {
-        return isValidUsage(event.data.usage) ? event.data.usage : undefined;
-      }
-      if (event.type !== 'assistant/message' && event.type !== 'assistant/attempt') return undefined;
-      const { stream } = event.data;
-      if (!Array.isArray(stream)) return undefined;
-      for (let index = stream.length - 1; index >= 0; index -= 1) {
-        const record = stream[index];
-        if (record?.type === 'chunk' && record.chunk?.type === 'usage') {
-          return isValidUsage(record.chunk.usage) ? record.chunk.usage : undefined;
-        }
-      }
-      return undefined;
+      const classified = classifyAssistantUsage(event);
+      return classified.kind === 'usage' ? classified.usage : undefined;
     }
 
     function bucketsFromUsage(usage) {
@@ -2609,13 +2648,36 @@ window.__ModuleLoader__.load({
       if (event.type !== 'assistant/message' && event.type !== 'assistant/attempt') {
         return state;
       }
-      const usage = extractAssistantUsage(event);
-      if (usage === undefined) return state;
+      const classified = classifyAssistantUsage(event);
+      if (classified.kind === 'none') return state;
       const { turn, step } = event.data;
       const { time } = event;
       if (!isNonNegSafeInt(turn) || !isNonNegSafeInt(step) || !isNonNegSafeInt(time)) return state;
 
-      const usageBuckets = bucketsFromUsage(usage);
+      if (classified.kind === 'exclude') {
+        if (state.last === null || state.last.turn !== turn || state.last.step !== step) return state;
+        const watermark = Math.max(state.watermark, time);
+        const retainCutoff = watermark > CACHE_WINDOW_RETENTION_MS ? watermark - CACHE_WINDOW_RETENTION_MS : 0;
+        const prevBilled = billedInputOf(state.last);
+        const prevBucketId = state.last.bucketId;
+        let start = 0;
+        while (start < state.buckets.length && state.buckets[start][0] < retainCutoff) start++;
+        let nextBuckets = state.buckets;
+        if (start || prevBilled) {
+          nextBuckets = state.buckets.slice(start);
+          if (prevBilled) {
+            const i = nextBuckets.findLastIndex(row => row[0] === prevBucketId);
+            if (i >= 0) {
+              const [, read, billed] = nextBuckets[i];
+              if (billed === prevBilled) nextBuckets.splice(i, 1);
+              else nextBuckets[i] = [prevBucketId, read - state.last.cacheReadTokens, billed - prevBilled];
+            }
+          }
+        }
+        return { watermark, buckets: nextBuckets, last: null };
+      }
+
+      const usageBuckets = bucketsFromUsage(classified.usage);
       const replacing = state.last !== null && state.last.turn === turn && state.last.step === step;
       if (replacing && bucketsEqual(state.last, usageBuckets)) return state;
 
@@ -2643,8 +2705,14 @@ window.__ModuleLoader__.load({
           let i = nextBuckets.length;
           while (i > 0 && nextBuckets[i - 1][0] > time) i--;
           const before = nextBuckets[i - 1];
-          if (before?.[0] === time) nextBuckets[i - 1] = [time, before[1] + usageBuckets.cacheReadTokens, before[2] + newBilled];
-          else nextBuckets.splice(i, 0, [time, usageBuckets.cacheReadTokens, newBilled]);
+          if (before?.[0] === time) {
+            const mergedRead = before[1] + usageBuckets.cacheReadTokens;
+            const mergedBilled = before[2] + newBilled;
+            if (!Number.isSafeInteger(mergedRead) || !Number.isSafeInteger(mergedBilled)) return state;
+            nextBuckets[i - 1] = [time, mergedRead, mergedBilled];
+          } else {
+            nextBuckets.splice(i, 0, [time, usageBuckets.cacheReadTokens, newBilled]);
+          }
         }
       }
 

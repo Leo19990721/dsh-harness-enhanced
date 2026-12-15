@@ -1147,3 +1147,162 @@ test('generated client.js wires cache window companion into conversation.compose
   assert.equal(el.props.sessionId, 'sess-1');
   assert.equal(el.props.key, 'sess-1');
 });
+
+test('consumes exact Antigravity replayState.response.agyUsage v1, skips context-only and unknown cache reads, and falls back safely', () => {
+  assert.equal(CACHE_WINDOW_STATE_VERSION, 2);
+  const base = Date.parse('2026-12-16T01:00:00+08:00');
+  const agyMessage = (turn, step, time, usage, agyUsage, sourceOverride) => ({
+    type: 'assistant/message',
+    time,
+    data: {
+      turn,
+      step,
+      ...(usage === undefined ? {} : { usage }),
+      message: {
+        role: 'assistant',
+        content: [],
+        source: sourceOverride ?? {
+          kind: 'model',
+          provider: 'antigravity',
+          model: 'gemini-4-neon',
+          replayState: { response: { agyUsage } },
+        },
+      },
+      stream: [],
+    },
+  });
+
+  // 1. Multi-loop Antigravity turn: native usage is window-scaled (345k), while agyUsage holds true cumulative (1.65M).
+  const multiLoop = agyMessage(
+    1, 0, base,
+    { inputTokens: 209_091, outputTokens: 10_000, cacheReadTokens: 135_909, cacheWriteTokens: 0, totalTokens: 355_000 },
+    { v: 1, kind: 'reported', inputTokens: 1_000_000, outputTokens: 10_000, cacheReadTokens: 650_000, cacheWriteTokens: 0, totalTokens: 1_660_000 },
+  );
+  assert.deepEqual(extractAssistantUsage(multiLoop), {
+    inputTokens: 1_000_000,
+    outputTokens: 10_000,
+    cacheReadTokens: 650_000,
+    cacheWriteTokens: 0,
+  });
+
+  // 2. Background context-only update MUST be skipped (never counted as 0% cold miss).
+  const contextOnly = agyMessage(
+    2, 0, base + 10_000,
+    { inputTokens: 350_000, outputTokens: 0, totalTokens: 350_000 },
+    { v: 1, kind: 'context-only', contextUsed: 350_000, contextSize: 1_000_000 },
+  );
+  assert.equal(extractAssistantUsage(contextOnly), undefined);
+
+  // 3. Reported without cacheReadKnown (cacheReadKnown: false) MUST be skipped.
+  const unknownRead = agyMessage(
+    3, 0, base + 20_000,
+    { inputTokens: 100_000, outputTokens: 500, totalTokens: 100_500 },
+    { v: 1, kind: 'reported', inputTokens: 100_000, outputTokens: 500, cacheReadTokens: 0, cacheWriteTokens: 0, cacheReadKnown: false },
+  );
+  assert.equal(extractAssistantUsage(unknownRead), undefined);
+
+  // 4. Explicit zero cacheReadTokens (cold cache) IS counted as 0%.
+  const cold = agyMessage(
+    4, 0, base + 30_000,
+    { inputTokens: 350_000, outputTokens: 1_000, cacheReadTokens: 0, totalTokens: 351_000 },
+    { v: 1, kind: 'reported', inputTokens: 350_000, outputTokens: 1_000, cacheReadTokens: 0, cacheWriteTokens: 0 },
+  );
+  assert.deepEqual(extractAssistantUsage(cold), {
+    inputTokens: 350_000,
+    outputTokens: 1_000,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+  });
+
+  // 5. Malformed v1 agyUsage fails closed (undefined), while non-antigravity or legacy/unknown-version falls back to native usage.
+  const malformed = agyMessage(
+    5, 0, base + 40_000,
+    { inputTokens: 500, outputTokens: 10, cacheReadTokens: 500 },
+    { v: 1, kind: 'reported', inputTokens: -1, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+  );
+  assert.equal(extractAssistantUsage(malformed), undefined);
+
+  const nonAgyProvider = agyMessage(
+    6, 0, base + 50_000,
+    { inputTokens: 100, outputTokens: 10, cacheReadTokens: 900 },
+    { v: 1, kind: 'context-only' },
+    { kind: 'model', provider: 'codex', model: 'gpt-6.3-astra', replayState: { response: { agyUsage: { v: 1, kind: 'context-only' } } } },
+  );
+  assert.deepEqual(extractAssistantUsage(nonAgyProvider), { inputTokens: 100, outputTokens: 10, cacheReadTokens: 900 });
+
+  const futureVersion = agyMessage(
+    7, 0, base + 60_000,
+    { inputTokens: 200, outputTokens: 10, cacheReadTokens: 800 },
+    { v: 99, kind: 'reported', inputTokens: 1, outputTokens: 1, cacheReadTokens: 1, cacheWriteTokens: 1 },
+  );
+  assert.deepEqual(extractAssistantUsage(futureVersion), { inputTokens: 200, outputTokens: 10, cacheReadTokens: 800 });
+
+  // 6. Token-weighted fold across multiLoop (650k / 1650k) + skipped contextOnly + skipped unknownRead + cold (0 / 350k) = 650k / 2000k = 32.5% -> 33%.
+  const state = foldAll([multiLoop, contextOnly, unknownRead, cold]);
+  const summary = summarizeCacheWindow(state.buckets, base + 60_000);
+  assert.equal(summary.cacheReadTokens, 650_000);
+  assert.equal(summary.billedInputTokens, 2_000_000);
+  assert.equal(summary.percent, '33');
+
+  // 7. Strict v1 validation: unknown kind, non-boolean cacheReadKnown, and totalTokens mismatch are explicitly excluded (never fall back to native usage).
+  const unknownKind = agyMessage(
+    8, 0, base + 70_000,
+    { inputTokens: 200, outputTokens: 10, cacheReadTokens: 800 },
+    { v: 1, kind: 'mystery-kind', inputTokens: 200, outputTokens: 10, cacheReadTokens: 800, cacheWriteTokens: 0 },
+  );
+  assert.equal(extractAssistantUsage(unknownKind), undefined);
+
+  const stringKnown = agyMessage(
+    9, 0, base + 80_000,
+    { inputTokens: 200, outputTokens: 10, cacheReadTokens: 800 },
+    { v: 1, kind: 'reported', inputTokens: 200, outputTokens: 10, cacheReadTokens: 800, cacheWriteTokens: 0, cacheReadKnown: 'false' },
+  );
+  assert.equal(extractAssistantUsage(stringKnown), undefined);
+
+  const badTotal = agyMessage(
+    10, 0, base + 90_000,
+    { inputTokens: 200, outputTokens: 10, cacheReadTokens: 800 },
+    { v: 1, kind: 'reported', inputTokens: 200, outputTokens: 10, cacheReadTokens: 800, cacheWriteTokens: 0, totalTokens: 1 },
+  );
+  assert.equal(extractAssistantUsage(badTotal), undefined);
+
+  // 8. Same-slot revocation: assistant/attempt scaled contribution followed by excluded v1 message revokes prior slot while preserving same-ms peer and retry boundary.
+  const sameMs = base + 120_000;
+  let seq = createInitialCacheWindowState();
+  seq = foldCacheWindowEvent(seq, assistantMessage(10, 0, sameMs, { inputTokens: 100, outputTokens: 5, cacheReadTokens: 400 }));
+  seq = foldCacheWindowEvent(seq, assistantAttempt(11, 0, sameMs, [{ inputTokens: 90, outputTokens: 1, cacheReadTokens: 10 }]));
+  assert.deepEqual(seq.buckets, [[sameMs, 410, 600]]);
+  // Settle (11, 0) with context-only -> revokes (10, 100) cleanly while preserving turn 10's (400, 500)!
+  seq = foldCacheWindowEvent(seq, agyMessage(11, 0, sameMs + 100, { inputTokens: 100, outputTokens: 0 }, { v: 1, kind: 'context-only', contextUsed: 100 }));
+  assert.deepEqual(seq.buckets, [[sameMs, 400, 500]]);
+  assert.equal(seq.last, null);
+  assert.doesNotThrow(() => cacheWindowStateSchema.parse(seq));
+
+  // Also test revocation for cacheReadKnown:false and malformed reported on solo bucket.
+  for (const excluded of [
+    agyMessage(12, 0, sameMs + 200, { inputTokens: 90, outputTokens: 1, cacheReadTokens: 10 }, { v: 1, kind: 'reported', inputTokens: 90, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, cacheReadKnown: false }),
+    agyMessage(12, 0, sameMs + 200, { inputTokens: 90, outputTokens: 1, cacheReadTokens: 10 }, { v: 1, kind: 'reported', inputTokens: 90, outputTokens: 1, cacheReadTokens: 10, cacheWriteTokens: 0, totalTokens: 1 }),
+  ]) {
+    let solo = foldCacheWindowEvent(createInitialCacheWindowState(), assistantAttempt(12, 0, sameMs + 150, [{ inputTokens: 90, outputTokens: 1, cacheReadTokens: 10 }]));
+    assert.deepEqual(solo.buckets, [[sameMs + 150, 10, 100]]);
+    solo = foldCacheWindowEvent(solo, excluded);
+    assert.deepEqual(solo.buckets, []);
+    assert.equal(solo.last, null);
+  }
+
+  // Retry boundary isolates prior failed attempt from subsequent excluded settlement.
+  let retried = foldCacheWindowEvent(createInitialCacheWindowState(), assistantAttempt(13, 0, sameMs + 300, [{ inputTokens: 90, outputTokens: 1, cacheReadTokens: 10 }]));
+  retried = foldCacheWindowEvent(retried, retryStarted(13, 0, sameMs + 310, 1));
+  retried = foldCacheWindowEvent(retried, agyMessage(13, 0, sameMs + 320, { inputTokens: 100, outputTokens: 0 }, { v: 1, kind: 'context-only', contextUsed: 100 }));
+  assert.deepEqual(retried.buckets, [[sameMs + 300, 10, 100]]);
+
+  // 9. Same-ms safe-integer overflow guard prevents producing an invalid bucket.
+  let nearMax = foldCacheWindowEvent(createInitialCacheWindowState(), assistantMessage(20, 0, sameMs + 500, {
+    inputTokens: Number.MAX_SAFE_INTEGER, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
+  }));
+  const afterOverflow = foldCacheWindowEvent(nearMax, assistantMessage(21, 0, sameMs + 500, {
+    inputTokens: 1, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
+  }));
+  assert.equal(afterOverflow, nearMax);
+  assert.doesNotThrow(() => cacheWindowStateSchema.parse(afterOverflow));
+});

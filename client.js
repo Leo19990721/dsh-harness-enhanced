@@ -2512,12 +2512,34 @@ window.__ModuleLoader__.load({
       }, 'harness-enhanced: retain sessions with draft attachments');
     }
     const CACHE_WINDOW_PROJECTION_KEY = 'harnessEnhancedCacheWindow2h';
-    const CACHE_WINDOW_STATE_VERSION = 2;
+    const CACHE_WINDOW_STATE_VERSION = 3;
+    const TPS_WINDOW_PROJECTION_KEY = 'harnessEnhancedTpsWindow2h';
     const CACHE_WINDOW_MS = 2 * 60 * 60 * 1000;
     // Keep a small deterministic clock-skew buffer beyond the 2-hour display window.
     // Never merge across milliseconds: a cold rebuild can outweigh a whole minute.
     const CACHE_WINDOW_RETENTION_MS = CACHE_WINDOW_MS + 5 * 60 * 1000;
     const CACHE_WINDOW_EMPTY_TEXT = '—';
+
+    function windowRoute(selection) {
+      const { provider, model } = selection ?? {};
+      return typeof provider === 'string' && provider && typeof model === 'string' && model
+        ? JSON.stringify([provider, model]) : null;
+    }
+
+    function validWindowRoute(key) {
+      if (key === null) return true; // Unattributed legacy sample, never credited to a selected route.
+      if (typeof key !== 'string') return false;
+      const [provider, model] = JSON.parse(key);
+      return windowRoute({ provider, model }) === key;
+    }
+
+    function currentWindowRoute(selection, cache, tps) {
+      const selected = windowRoute(selection?.next);
+      if (selected !== null) return selected;
+      const lastCache = Array.isArray(cache) && cache.findLast(row => row?.[3] != null);
+      const lastTps = Array.isArray(tps) && tps.findLast(row => row?.[3] != null);
+      return lastTps && (!lastCache || lastTps[0] > lastCache[0]) ? lastTps[3] : lastCache?.[3] ?? null;
+    }
 
     function isPlainObject(value) {
       if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -2629,19 +2651,25 @@ window.__ModuleLoader__.load({
     }
 
     function createInitialCacheWindowState() {
-      return { watermark: 0, buckets: [], last: null };
+      return { watermark: 0, buckets: [], last: null, requestRoute: null };
     }
 
     /**
      * Pure deterministic fold mirroring @deepseek-ai/dsh-token-meter/src/usage-projection.ts:116-141.
-     * Only [timeMs, cacheReadTokens, billedInputTokens] crosses the wire. Expire
+     * Only [timeMs, cacheReadTokens, billedInputTokens, route] crosses the wire. Expire
      * against event.time, not Date.now(), so cold replay is deterministic.
      */
     function foldCacheWindowEvent(state, event) {
       if (!event || typeof event !== 'object' || !event.data || typeof event.data !== 'object') return state;
+      // Attempts have no message/source. Headers are reused until config changes;
+      // model/selection can be a pending choice for a different request.
+      if (event.type === 'request/header') {
+        const requestRoute = windowRoute(event.data.header?.config);
+        return requestRoute === state.requestRoute ? state : { ...state, requestRoute };
+      }
       if (event.type === 'llm/retry-started') {
         if (state.last !== null && state.last.turn === event.data.turn && state.last.step === event.data.step) {
-          return { watermark: state.watermark, buckets: state.buckets, last: null };
+          return { ...state, last: null };
         }
         return state;
       }
@@ -2654,36 +2682,15 @@ window.__ModuleLoader__.load({
       const { time } = event;
       if (!isNonNegSafeInt(turn) || !isNonNegSafeInt(step) || !isNonNegSafeInt(time)) return state;
 
-      if (classified.kind === 'exclude') {
-        if (state.last === null || state.last.turn !== turn || state.last.step !== step) return state;
-        const watermark = Math.max(state.watermark, time);
-        const retainCutoff = watermark > CACHE_WINDOW_RETENTION_MS ? watermark - CACHE_WINDOW_RETENTION_MS : 0;
-        const prevBilled = billedInputOf(state.last);
-        const prevBucketId = state.last.bucketId;
-        let start = 0;
-        while (start < state.buckets.length && state.buckets[start][0] < retainCutoff) start++;
-        let nextBuckets = state.buckets;
-        if (start || prevBilled) {
-          nextBuckets = state.buckets.slice(start);
-          if (prevBilled) {
-            const i = nextBuckets.findLastIndex(row => row[0] === prevBucketId);
-            if (i >= 0) {
-              const [, read, billed] = nextBuckets[i];
-              if (billed === prevBilled) nextBuckets.splice(i, 1);
-              else nextBuckets[i] = [prevBucketId, read - state.last.cacheReadTokens, billed - prevBilled];
-            }
-          }
-        }
-        return { watermark, buckets: nextBuckets, last: null };
-      }
-
-      const usageBuckets = bucketsFromUsage(classified.usage);
       const replacing = state.last !== null && state.last.turn === turn && state.last.step === step;
-      if (replacing && bucketsEqual(state.last, usageBuckets)) return state;
+      const route = windowRoute(event.data.message?.source) ?? state.requestRoute;
+      const usageBuckets = classified.kind === 'usage' ? bucketsFromUsage(classified.usage) : null;
+      if (!usageBuckets && !replacing) return state;
+      if (usageBuckets && replacing && state.last.route === route && bucketsEqual(state.last, usageBuckets)) return state;
 
       const watermark = Math.max(state.watermark, time);
       const retainCutoff = watermark > CACHE_WINDOW_RETENTION_MS ? watermark - CACHE_WINDOW_RETENTION_MS : 0;
-      const newBilled = billedInputOf(usageBuckets);
+      const newBilled = usageBuckets ? billedInputOf(usageBuckets) : 0;
       const keepNew = newBilled > 0 && time >= retainCutoff;
       const prevBilled = replacing ? billedInputOf(state.last) : 0;
       const prevBucketId = replacing ? state.last.bucketId : -1;
@@ -2694,74 +2701,72 @@ window.__ModuleLoader__.load({
       if (start || prevBilled || keepNew) {
         nextBuckets = state.buckets.slice(start);
         if (prevBilled) {
-          const i = nextBuckets.findLastIndex(row => row[0] === prevBucketId);
+          const i = nextBuckets.findLastIndex(row => row[0] === prevBucketId && row[3] === state.last.route);
           if (i >= 0) {
             const [, read, billed] = nextBuckets[i];
             if (billed === prevBilled) nextBuckets.splice(i, 1);
-            else nextBuckets[i] = [prevBucketId, read - state.last.cacheReadTokens, billed - prevBilled];
+            else nextBuckets[i] = [prevBucketId, read - state.last.cacheReadTokens, billed - prevBilled, state.last.route];
           }
         }
         if (keepNew) {
           let i = nextBuckets.length;
           while (i > 0 && nextBuckets[i - 1][0] > time) i--;
-          const before = nextBuckets[i - 1];
-          if (before?.[0] === time) {
-            const mergedRead = before[1] + usageBuckets.cacheReadTokens;
-            const mergedBilled = before[2] + newBilled;
-            if (!Number.isSafeInteger(mergedRead) || !Number.isSafeInteger(mergedBilled)) return state;
-            nextBuckets[i - 1] = [time, mergedRead, mergedBilled];
-          } else {
-            nextBuckets.splice(i, 0, [time, usageBuckets.cacheReadTokens, newBilled]);
+          let read = usageBuckets.cacheReadTokens, billed = newBilled;
+          for (let j = i - 1; j >= 0 && nextBuckets[j][0] === time; j--) {
+            if (nextBuckets[j][3] !== route) continue;
+            read += nextBuckets[j][1];
+            billed += nextBuckets[j][2];
+            if (!Number.isSafeInteger(read) || !Number.isSafeInteger(billed)) return state;
+            nextBuckets.splice(j, 1);
+            i--;
+            break;
           }
+          nextBuckets.splice(i, 0, [time, read, billed, route]);
         }
       }
 
       return {
+        requestRoute: state.requestRoute,
         watermark,
         buckets: nextBuckets,
-        last: {
-          turn,
-          step,
-          bucketId: time,
-          uncachedInputTokens: usageBuckets.uncachedInputTokens,
-          outputTokens: usageBuckets.outputTokens,
-          cacheReadTokens: usageBuckets.cacheReadTokens,
-          cacheWriteTokens: usageBuckets.cacheWriteTokens,
-        },
+        last: usageBuckets && { turn, step, bucketId: time, route, ...usageBuckets },
       };
     }
 
     function parseBucketList(value) {
       if (!Array.isArray(value)) {
-        throw new TypeError('cacheWindow view must be an array of [time, cacheRead, billedInput] tuples');
+        throw new TypeError('cacheWindow view must be an array of [time, cacheRead, billedInput, route] tuples');
       }
       const out = new Array(value.length);
       let prevBucketId = -1;
+      const routes = new Set();
       for (let i = 0; i < value.length; i += 1) {
         const item = value[i];
-        if (!Array.isArray(item) || item.length !== 3) {
-          throw new TypeError(`cacheWindow bucket[${i}] must be a 3-element tuple`);
+        if (!Array.isArray(item) || item.length !== 4 || !validWindowRoute(item[3])) {
+          throw new TypeError(`cacheWindow bucket[${i}] must be a routed tuple`);
         }
         const [time, cacheRead, billedInput] = item;
         if (!isNonNegSafeInt(time) || !isNonNegSafeInt(cacheRead) || !isNonNegSafeInt(billedInput)
           || billedInput === 0 || cacheRead > billedInput) {
           throw new TypeError(`cacheWindow bucket[${i}] carries invalid token counts`);
         }
-        if (time <= prevBucketId) {
-          throw new TypeError(`cacheWindow bucket[${i}] must have strictly increasing timestamps`);
+        if (time !== prevBucketId) routes.clear();
+        if (time < prevBucketId || routes.has(item[3])) {
+          throw new TypeError(`cacheWindow bucket[${i}] out of order or duplicated route`);
         }
+        routes.add(item[3]);
         prevBucketId = time;
-        out[i] = [time, cacheRead, billedInput];
+        out[i] = [...item];
       }
       return out;
     }
 
-    const STATE_KEYS = ['watermark', 'buckets', 'last'];
-    const LAST_KEYS = ['turn', 'step', 'bucketId', 'uncachedInputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'];
+    const STATE_KEYS = ['watermark', 'buckets', 'last', 'requestRoute'];
+    const LAST_KEYS = ['turn', 'step', 'bucketId', 'route', 'uncachedInputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'];
 
     function parseCacheWindowState(value) {
-      if (!isPlainObject(value) || !hasExactKeys(value, STATE_KEYS)) {
-        throw new TypeError('cacheWindow state must carry { watermark, buckets, last }');
+      if (!isPlainObject(value) || !hasExactKeys(value, STATE_KEYS) || !validWindowRoute(value.requestRoute)) {
+        throw new TypeError('cacheWindow state must carry { watermark, buckets, last, requestRoute }');
       }
       if (!isNonNegSafeInt(value.watermark)) {
         throw new TypeError('cacheWindow watermark must be a non-negative safe integer');
@@ -2769,7 +2774,7 @@ window.__ModuleLoader__.load({
       const buckets = parseBucketList(value.buckets);
       let last = null;
       if (value.last !== null) {
-        if (!isPlainObject(value.last) || !hasExactKeys(value.last, LAST_KEYS)) {
+        if (!isPlainObject(value.last) || !hasExactKeys(value.last, LAST_KEYS) || !validWindowRoute(value.last.route)) {
           throw new TypeError('cacheWindow last must be null or a valid slot object');
         }
         const {
@@ -2785,16 +2790,16 @@ window.__ModuleLoader__.load({
           throw new TypeError('cacheWindow last billed input overflows safe integer');
         }
         if (billed > 0) {
-          const match = buckets.find(entry => entry[0] === bucketId);
+          const match = buckets.find(entry => entry[0] === bucketId && entry[3] === value.last.route);
           if (match !== undefined && (match[1] < cacheReadTokens || match[2] < billed)) {
             throw new TypeError('cacheWindow bucket does not cover last slot contribution');
           }
         }
         last = {
-          turn, step, bucketId, uncachedInputTokens, outputTokens, cacheReadTokens, cacheWriteTokens,
+          turn, step, bucketId, route: value.last.route, uncachedInputTokens, outputTokens, cacheReadTokens, cacheWriteTokens,
         };
       }
-      return { watermark: value.watermark, buckets, last };
+      return { watermark: value.watermark, buckets, last, requestRoute: value.requestRoute };
     }
 
     function makeSchema(parser) {
@@ -2887,7 +2892,7 @@ window.__ModuleLoader__.load({
       return `99.${'9'.repeat(distinguishingPlaces - 1)}${10 - roundedLoss}`;
     }
 
-    function summarizeCacheWindow(buckets, now, windowMs = CACHE_WINDOW_MS) {
+    function summarizeCacheWindow(buckets, now, windowMs = CACHE_WINDOW_MS, route = currentWindowRoute(null, buckets)) {
       if (!Array.isArray(buckets) || !Number.isFinite(now) || !Number.isFinite(windowMs) || windowMs <= 0) {
         return {
           cacheReadTokens: 0,
@@ -2904,7 +2909,7 @@ window.__ModuleLoader__.load({
 
       for (let i = 0; i < buckets.length; i += 1) {
         const entry = buckets[i];
-        if (!Array.isArray(entry) || entry.length < 3) continue;
+        if (!Array.isArray(entry) || entry.length < 3 || (entry[3] ?? null) !== route) continue;
         const [time, cacheRead, billedInput] = entry;
         if (!Number.isFinite(time) || !Number.isSafeInteger(billedInput) || billedInput <= 0) continue;
         if (time < cutoff) continue;
@@ -2928,6 +2933,21 @@ window.__ModuleLoader__.load({
       };
     }
 
+    function summarizeTpsWindow(samples, now, route = currentWindowRoute(null, null, samples)) {
+      let tokens = 0, ms = 0, nextExpiryAt = null;
+      for (const [time, output, duration, key] of samples) {
+        if (key !== route || time < now - CACHE_WINDOW_MS) continue;
+        nextExpiryAt = Math.min(nextExpiryAt ?? Infinity, time > now ? time : time + CACHE_WINDOW_MS + 1);
+        if (time > now) continue;
+        tokens += output;
+        ms += duration;
+      }
+      if (ms <= 0) return { text: CACHE_WINDOW_EMPTY_TEXT, nextExpiryAt };
+      const speed = tokens / (ms / 1000);
+      const formatted = speed >= 10 ? Math.round(speed) : Math.round(speed * 10) / 10;
+      return { text: `${formatted} tok/s`, nextExpiryAt };
+    }
+
     const CACHE_WINDOW_SLOT = 'conversation.composer.dock';
     const CACHE_WINDOW_ENTRY_ID = 'harness-enhanced.cache-window';
     const CACHE_WINDOW_NS = 'harnessEnhanced.cacheWindow';
@@ -2935,8 +2955,8 @@ window.__ModuleLoader__.load({
     const CACHE_WINDOW_MAX_TIMER_MS = 60_000;
 
     const CACHE_WINDOW_LOCALE = {
-      zh: { label: '缓存命中（2小时）' },
-      en: { label: 'Cache hit (2h)' },
+      zh: { label: '缓存命中（2小时）', speed: '输出速度（2小时）', scope: '当前会话所选模型最近 2 小时' },
+      en: { label: 'Cache hit (2h)', speed: 'Output speed (2h)', scope: 'Selected model in this session over the last 2 hours' },
     };
 
     function readCssProperty(element, property) {
@@ -2954,13 +2974,13 @@ window.__ModuleLoader__.load({
       return (usage.uncachedInputTokens ?? 0) + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
     }
 
-    function countExpandedUsageTriggers(doc) {
+    function countExpandedTriggers(doc, selector) {
       const root = doc?.body ?? doc;
       const docks = root?.querySelectorAll?.('[data-composer-dock]');
       if (!docks) return 0;
       let count = 0;
       for (const dock of docks) {
-        const anchor = dock.querySelector?.('[data-composer-stat="usage"]');
+        const anchor = dock.querySelector?.(selector);
         const btn = anchor?.querySelector?.('button[aria-expanded]');
         if (btn?.getAttribute?.('aria-expanded') === 'true') count += 1;
       }
@@ -2968,20 +2988,20 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Match only the open Token usage dialog anchored to this exact composer dock's
-     * UsagePill trigger so side-by-side sessions never cross-contaminate.
+     * Match only the dialog anchored to this dock and stat in split views.
      * Supports both CSS Anchor Positioning (anchor-name/position-anchor) and
      * browsers that drop unsupported anchor CSS properties (unambiguous single-open fallback).
      */
-    function findUsageDialogList(dock, doc) {
-      const usageAnchor = dock?.querySelector?.('[data-composer-stat="usage"]');
+    function findUsageDialogList(dock, doc, stat = 'usage') {
+      const selector = `[data-composer-stat="${stat}"]`;
+      const usageAnchor = dock?.querySelector?.(selector);
       if (!usageAnchor) return { expanded: false, dl: null };
       const button = usageAnchor.querySelector?.('button[aria-expanded]');
       if (!button || button.getAttribute('aria-expanded') !== 'true') {
         return { expanded: false, dl: null };
       }
       const root = doc?.body ?? doc;
-      const lists = root?.querySelectorAll?.('dl[data-session-stats-usage]');
+      const lists = root?.querySelectorAll?.(stat === 'usage' ? 'dl[data-session-stats-usage]' : 'dl[data-session-stats-details]');
       if (!lists || lists.length === 0) return { expanded: true, dl: null };
 
       const anchorName = readCssProperty(usageAnchor, 'anchor-name');
@@ -2999,14 +3019,14 @@ window.__ModuleLoader__.load({
       }
       return {
         expanded: true,
-        dl: lists.length === 1 && countExpandedUsageTriggers(doc) === 1 ? lists[0] : null,
+        dl: lists.length === 1 && countExpandedTriggers(doc, selector) === 1 ? lists[0] : null,
       };
     }
 
-    function removeCacheWindowRow(dl) {
+    function removeCacheWindowRow(dl, attr = CACHE_WINDOW_ATTR) {
       if (!dl?.children) return;
       for (const child of [...dl.children]) {
-        if (child.getAttribute?.(CACHE_WINDOW_ATTR)) child.remove();
+        if (child.getAttribute?.(attr)) child.remove();
       }
     }
 
@@ -3015,13 +3035,13 @@ window.__ModuleLoader__.load({
      * official "缓存命中" row inside <dl data-session-stats-usage>, inheriting all
      * host font, color, alignment, and grid spacing with zero added styles.
      */
-    function syncCacheWindowRow(dl, { label, value, hasWholeCacheHit, ownerDoc }) {
+    function syncCacheWindowRow(dl, { label, value, hasWholeCacheHit, ownerDoc, title, attr = CACHE_WINDOW_ATTR }) {
       if (!dl || !ownerDoc) return;
       let labelNode = null;
       let valueNode = null;
       const nativeChildren = [];
       for (const child of [...dl.children]) {
-        const mark = child.getAttribute?.(CACHE_WINDOW_ATTR);
+        const mark = child.getAttribute?.(attr);
         if (mark === 'label') {
           if (labelNode === null) labelNode = child;
           else child.remove();
@@ -3037,19 +3057,19 @@ window.__ModuleLoader__.load({
         && nativeChildren.length >= 2
         && nativeChildren[0].tagName?.toUpperCase() === 'DT'
         && nativeChildren[1].tagName?.toUpperCase() === 'DD';
-      const insertBeforeNode = firstIsCacheHit
-        ? (nativeChildren[2] ?? null)
-        : (nativeChildren[0] ?? null);
+      // Official ActivityPill puts TPS last (when present).
+      const insertBeforeNode = attr !== CACHE_WINDOW_ATTR ? null : nativeChildren[firstIsCacheHit ? 2 : 0] ?? null;
 
       if (labelNode === null) {
         labelNode = ownerDoc.createElement('dt');
-        labelNode.setAttribute(CACHE_WINDOW_ATTR, 'label');
+        labelNode.setAttribute(attr, 'label');
       }
       if (valueNode === null) {
         valueNode = ownerDoc.createElement('dd');
-        valueNode.setAttribute(CACHE_WINDOW_ATTR, 'value');
+        valueNode.setAttribute(attr, 'value');
       }
       if (labelNode.textContent !== label) labelNode.textContent = label;
+      if (title && labelNode.title !== title) labelNode.title = title;
       if (valueNode.textContent !== value) valueNode.textContent = value;
 
       const alreadyPlaced = labelNode.parentNode === dl
@@ -3071,21 +3091,20 @@ window.__ModuleLoader__.load({
 
       function CacheWindowCompanion({ sessionId, useProjection, t }) {
         const markerRef = useRef(null);
-        const syncRef = useRef(null);
         const tokenUsage = useProjection('tokenUsage');
         const samples = useProjection(CACHE_WINDOW_PROJECTION_KEY);
-        const hasProjectionData = Array.isArray(samples);
+        const speedSamples = useProjection(TPS_WINDOW_PROJECTION_KEY);
+        const route = currentWindowRoute(useProjection('modelSelection'), samples, speedSamples);
         const hasWholeCacheHit = billedInputFromUsage(tokenUsage) > 0;
-        const translated = typeof t === 'function' ? t('label') : '';
-        const label = translated && translated !== 'label' ? translated : CACHE_WINDOW_LOCALE.zh.label;
-
-        const latestRef = useRef({ samples, hasProjectionData, hasWholeCacheHit, label });
-        latestRef.current = { samples, hasProjectionData, hasWholeCacheHit, label };
+        const translate = key => {
+          const text = t?.(key);
+          return text && text !== key ? text : CACHE_WINDOW_LOCALE.zh[key];
+        };
 
         // On HMR reload over an already-open session, pull the newly registered
         // Host projection once via the public sessions API.
         useEffect(() => {
-          if (!sessionId || tokenUsage === undefined || samples !== undefined) return;
+          if (!sessionId || tokenUsage === undefined || (samples !== undefined && speedSamples !== undefined)) return;
           if (refreshedSessions.has(sessionId)) return;
           if (refreshedSessions.size >= 128) refreshedSessions.clear();
           refreshedSessions.add(sessionId);
@@ -3096,7 +3115,19 @@ window.__ModuleLoader__.load({
           } catch {
             refreshedSessions.delete(sessionId);
           }
-        }, [sessionId, tokenUsage, samples]);
+        }, [sessionId, tokenUsage, samples, speedSamples]);
+
+        const title = translate('scope');
+        useWindowRow(markerRef, sessionId, 'usage', samples, route, translate('label'), title, hasWholeCacheHit);
+        useWindowRow(markerRef, sessionId, 'activity', speedSamples, route, translate('speed'), title);
+        return h('span', { ref: markerRef, hidden: true, 'aria-hidden': 'true' });
+      }
+
+      function useWindowRow(markerRef, sessionId, stat, samples, route, label, title, hasWholeCacheHit) {
+        const attr = stat === 'usage' ? CACHE_WINDOW_ATTR : 'data-he-tps-window';
+        const syncRef = useRef(null);
+        const latestRef = useRef(null);
+        latestRef.current = { samples, hasWholeCacheHit, label, title, route };
 
         useSyncEffect(() => {
           const marker = markerRef.current;
@@ -3132,7 +3163,7 @@ window.__ModuleLoader__.load({
               dlObserver = null;
             }
             if (attachedDl !== null) {
-              removeCacheWindowRow(attachedDl);
+                removeCacheWindowRow(attachedDl, attr);
               attachedDl = null;
             }
           };
@@ -3143,12 +3174,12 @@ window.__ModuleLoader__.load({
             try {
               clearTimer();
               const current = latestRef.current;
-              if (!current.hasProjectionData) {
+              if (!Array.isArray(current.samples)) {
                 stopBodyObserver();
                 detachDl();
                 return;
               }
-              const { expanded, dl } = findUsageDialogList(dock, doc);
+              const { expanded, dl } = findUsageDialogList(dock, doc, stat);
               if (dl !== attachedDl) {
                 detachDl();
                 if (dl !== null) {
@@ -3170,8 +3201,11 @@ window.__ModuleLoader__.load({
               if (attachedDl === null) return;
 
               const currentNow = now();
-              const summary = summarizeCacheWindow(current.samples, currentNow, CACHE_WINDOW_MS);
+              const summary = stat === 'usage'
+                ? summarizeCacheWindow(current.samples, currentNow, CACHE_WINDOW_MS, current.route)
+                : summarizeTpsWindow(current.samples, currentNow, current.route);
               syncCacheWindowRow(attachedDl, {
+                attr, title: current.title,
                 label: current.label,
                 value: summary.text,
                 hasWholeCacheHit: current.hasWholeCacheHit,
@@ -3214,13 +3248,11 @@ window.__ModuleLoader__.load({
             doc.removeEventListener?.('visibilitychange', onVisibilityChange);
             detachDl();
           };
-        }, [sessionId]);
+        }, [sessionId, stat]);
 
         useSyncEffect(() => {
           syncRef.current?.();
-        }, [samples, hasProjectionData, hasWholeCacheHit, label]);
-
-        return h('span', { ref: markerRef, hidden: true, 'aria-hidden': 'true' });
+        }, [samples, route, hasWholeCacheHit, label, title]);
       }
 
       return ctx.slots.inject(CACHE_WINDOW_SLOT, () => ctx.slots.register({

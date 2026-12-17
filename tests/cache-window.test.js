@@ -9,6 +9,9 @@ import {
   CACHE_WINDOW_PROJECTION_KEY,
   CACHE_WINDOW_RETENTION_MS,
   CACHE_WINDOW_STATE_VERSION,
+  TPS_WINDOW_PROJECTION_KEY,
+  currentWindowRoute,
+  windowRoute,
   cacheWindowStateSchema,
   cacheWindowViewSchema,
   createCacheWindowProjectionDefinition,
@@ -208,7 +211,7 @@ test('mirrors official tokenUsage for stream fallback, dedup, same/cross-minute 
     { inputTokens: 200, outputTokens: 0, cacheReadTokens: 800 },
   ]));
   assert.equal(shared.buckets.length, 1);
-  assert.deepEqual(shared.buckets[0], [t0, 1200, 1500]);
+  assert.deepEqual(shared.buckets[0], [t0, 1200, 1500, null]);
   // Replace turn 2 step 0 with zero-input settlement -> turn 1 step 0's (400 / 500) remains intact
   shared = foldCacheWindowEvent(shared, assistantMessage(2, 0, t0 + 2_000, {
     inputTokens: 0, outputTokens: 150, cacheReadTokens: 0, cacheWriteTokens: 0,
@@ -330,16 +333,17 @@ test('state and view schemas reject malformed persisted or wire payloads', () =>
     {},
     { watermark: -1, buckets: [], last: null },
     { watermark: -0, buckets: [], last: null },
-    { watermark: t, buckets: [[t, 200, 100]], last: null }, // cacheRead > billedInput
-    { watermark: t, buckets: [[t, 0, 0]], last: null }, // zero billedInput
-    { watermark: t, buckets: [[t, 50, 100], [t, 50, 100]], last: null }, // duplicate timestamp
-    { watermark: t, buckets: [[t + 60_000, 50, 100], [t, 50, 100]], last: null }, // out-of-order buckets
+    { watermark: t, buckets: [[t, 50, 100]], last: null }, // v2
+    { watermark: t, requestRoute: null, buckets: [[t, 200, 100, null]], last: null }, // cacheRead > billedInput
+    { watermark: t, requestRoute: null, buckets: [[t, 0, 0, null]], last: null }, // zero billedInput
+    { watermark: t, requestRoute: null, buckets: [[t, 50, 100, null], [t, 50, 100, null]], last: null },
+    { watermark: t, requestRoute: null, buckets: [[t + 60_000, 50, 100, null], [t, 50, 100, null]], last: null },
     { watermark: t, buckets: [], last: null, extra: true },
     {
       watermark: t,
-      buckets: [[t, 5, 10]],
+      requestRoute: null, buckets: [[t, 5, 10, null]],
       last: {
-        turn: 1, step: 0, bucketId: t,
+        turn: 1, step: 0, bucketId: t, route: null,
         uncachedInputTokens: 50, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0,
       },
     }, // bucket does not cover last contribution
@@ -352,7 +356,7 @@ test('state and view schemas reject malformed persisted or wire payloads', () =>
 });
 
 test('Host registers the projection unit via optional sessionProjections injection and survives absent service', async () => {
-  let registeredDef;
+  const registered = [];
   let awaited = false;
   registerCacheWindowHost({
     inject(keys, mount) {
@@ -360,7 +364,7 @@ test('Host registers the projection unit via optional sessionProjections injecti
       return mount({
         sessionProjections: {
           async register(def) {
-            registeredDef = def;
+            registered.push(def);
             awaited = true;
             return { stateOf() {}, readerFor() {}, async dispose() {} };
           },
@@ -370,24 +374,27 @@ test('Host registers the projection unit via optional sessionProjections injecti
   });
   await Promise.resolve();
   assert.equal(awaited, true);
+  const [registeredDef, tps] = registered;
+  assert.equal(tps.key, TPS_WINDOW_PROJECTION_KEY);
+  assert.equal(tps.wire.summary, false);
   assert.equal(registeredDef.key, CACHE_WINDOW_PROJECTION_KEY);
   assert.equal(registeredDef.stateVersion, CACHE_WINDOW_STATE_VERSION);
   assert.equal(registeredDef.wire.summary, false);
 
-  let fromIndexDef;
+  const fromIndex = [];
   apply({
     inject(keys, mount) {
       if (keys.includes('sessionProjections')) {
         void mount({
           sessionProjections: {
-            async register(def) { fromIndexDef = def; },
+            async register(def) { fromIndex.push(def.key); },
           },
         });
       }
     },
   });
   await Promise.resolve();
-  assert.equal(fromIndexDef.key, CACHE_WINDOW_PROJECTION_KEY);
+  assert.deepEqual(fromIndex, [CACHE_WINDOW_PROJECTION_KEY, TPS_WINDOW_PROJECTION_KEY]);
 
   assert.doesNotThrow(() => registerCacheWindowHost({ inject() {} }));
 });
@@ -708,11 +715,11 @@ function createDomHarness(initialNow) {
     return { React, mount };
   }
 
-  function createSessionDock(anchorName, { compact = false } = {}) {
+  function createSessionDock(anchorName, { compact = false, stat = 'usage' } = {}) {
     const dock = document.createElement('div');
     dock.setAttribute('data-composer-dock', 'true');
     const anchor = document.createElement('span');
-    anchor.setAttribute('data-composer-stat', 'usage');
+    anchor.setAttribute('data-composer-stat', stat);
     if (anchorName) anchor.style.setProperty('anchor-name', anchorName);
     let button = null;
     if (!compact) {
@@ -735,7 +742,8 @@ function createDomHarness(initialNow) {
     panel.setAttribute('role', 'dialog');
     if (anchorName) panel.style.setProperty('position-anchor', anchorName);
     const dl = document.createElement('dl');
-    dl.setAttribute('data-session-stats-usage', 'true');
+    const activity = sessionDock.anchor.getAttribute('data-composer-stat') === 'activity';
+    dl.setAttribute(activity ? 'data-session-stats-details' : 'data-session-stats-usage', 'true');
 
     const addRow = (k, v) => {
       const dt = document.createElement('dt');
@@ -746,6 +754,13 @@ function createDomHarness(initialNow) {
       dl.appendChild(dd);
       return [dt, dd];
     };
+    if (activity) {
+      addRow('首 token 耗时', '1s');
+      addRow('输出速度（TPS）', '12 tok/s');
+      panel.appendChild(dl);
+      document.body.appendChild(panel);
+      return { panel, dl, addRow };
+    }
     if (cacheHitText !== null) addRow('缓存命中', cacheHitText);
     const [inputDt] = addRow('未缓存输入', '1,500 tok');
     addRow('缓存读取', '8,500 tok');
@@ -1093,6 +1108,83 @@ test('handles output-only dialog without whole-session cacheHit row, then reposi
   assert.equal(dlg.dl.children.filter(c => c.getAttribute('data-he-cache-window')).length, 0);
 });
 
+test('same-ms buckets, header-only attempts, corrections and retry boundaries remain route-local', () => {
+  const a = { provider: 'company-epai', model: 'a/b' }, b = { provider: 'company-epai/a', model: 'b' };
+  const ka = windowRoute(a), kb = windowRoute(b);
+  assert.notEqual(ka, kb);
+  const header = config => ({ type: 'request/header', time: 1, data: { header: { config } } });
+  const usage = { inputTokens: 10, outputTokens: 1, cacheReadTokens: 90 };
+  const message = (turn, source) => {
+    const event = assistantMessage(turn, 1, 5, usage);
+    event.data.message = { source: { kind: 'model', ...source } };
+    return event;
+  };
+  const events = [header(a), message(1, a), header(b), message(2, b), header(a),
+    { type: 'model/selection', time: 4, data: b }, assistantAttempt(3, 1, 5, [usage])];
+  const state = foldAll(events);
+  assert.deepEqual(state.buckets, [[5, 90, 100, kb], [5, 180, 200, ka]]);
+  assert.equal(currentWindowRoute(undefined, state.buckets), ka);
+  assert.equal(currentWindowRoute({ next: b }, state.buckets), kb);
+  const restored = cacheWindowStateSchema.parse(JSON.parse(JSON.stringify(state)));
+  const replaced = foldCacheWindowEvent(restored, message(3, b));
+  assert.deepEqual(replaced.buckets, [[5, 90, 100, ka], [5, 180, 200, kb]]);
+  assert.equal(foldCacheWindowEvent(replaced, message(3, b)), replaced);
+  const excluded = message(3, { provider: 'antigravity', model: 'x', replayState: { response: { agyUsage: { v: 1, kind: 'context-only' } } } });
+  assert.deepEqual(foldCacheWindowEvent(state, excluded).buckets, [[5, 90, 100, kb], [5, 90, 100, ka]]);
+  assert.deepEqual(foldAll([retryStarted(3, 1, 6), excluded], state).buckets, state.buckets);
+  assert.equal(cacheWindowViewSchema.safeParse([...state.buckets, state.buckets[0]]).success, false);
+  assert.equal(cacheWindowViewSchema.safeParse([[1, 1, 2, 'a/b/c']]).success, false);
+});
+
+test('both dialogs follow modelSelection.next without a send, keep anchors and clean up on expiry', () => {
+  const h = createDomHarness(1000);
+  const { React, mount } = h.createMiniReact();
+  let render, locale, pulls = 0;
+  registerCacheWindow({ effect(fn) { fn(); }, locale: { register(_, dict) { locale = dict; } },
+    sessions: { refreshProjections() { pulls++; } }, slots: {
+      inject(_, fn) { fn(); }, register(_, renderer) { render = renderer; },
+    } }, React, h.view, { now: h.now });
+  const usage = h.createSessionDock('--u');
+  const activity = h.createSessionDock('--a', { stat: 'activity' });
+  usage.dock.appendChild(activity.anchor);
+  const other = h.createSessionDock('--b', { stat: 'activity' });
+  const unrelated = h.openUsageDialog(other, '--b');
+  const mounted = mount(render, usage.slotAnchor);
+  const a = { provider: 'codex', model: 'a' }, b = { provider: 'antigravity', model: 'b' };
+  const ka = windowRoute(a), kb = windowRoute(b);
+  const proj = { tokenUsage: { uncachedInputTokens: 10 }, [CACHE_WINDOW_PROJECTION_KEY]: [[500, 2, 10, ka], [600, 8, 10, kb]] };
+  function select(next, lang = 'zh') {
+    proj.modelSelection = next ? { lastUsed: a, next } : undefined;
+    mounted.render({ sessionId: 'same', useProjection: k => proj[k], t: k => locale[lang][k] });
+  }
+  select(a); select(b);
+  assert.equal(pulls, 1);
+  proj[TPS_WINDOW_PROJECTION_KEY] = [[500, 5, 500, ka], [600, 16, 500, kb]];
+  select(a);
+  const u = h.openUsageDialog(usage, '--u'), s = h.openUsageDialog(activity, '--a');
+  const read = () => [u.dl.children[3].textContent, s.dl.children[5].textContent];
+  assert.deepEqual(h.rowsOf(s.dl).slice(-2), [['DT', '输出速度（TPS）', 'DD', '12 tok/s'], ['DT', '输出速度（2小时）', 'DD', '10 tok/s']]);
+  assert.deepEqual(read(), ['20%', '10 tok/s']);
+  select(b, 'en');
+  assert.deepEqual(read(), ['80%', '32 tok/s']);
+  assert.equal(s.dl.children[4].textContent, 'Output speed (2h)');
+  select({ ...a, provider: 'deepseek' });
+  assert.deepEqual(read(), ['—', '—']);
+  select(undefined);
+  assert.deepEqual(read(), ['80%', '32 tok/s']);
+  select({ ...a, reasoningEffort: 'high' });
+  assert.deepEqual(read(), ['20%', '10 tok/s']);
+  assert.equal(s.dl.children.length, 6);
+  assert.equal(s.dl.children[4].getAttribute('style'), null);
+  assert.equal(unrelated.dl.children.length, 4);
+  h.advanceTo(501 + CACHE_WINDOW_MS);
+  assert.deepEqual(read(), ['—', '—']);
+  mounted.unmount();
+  assert.equal(s.dl.children.length, 4);
+  assert.equal(h.observers.size, 0);
+  assert.equal(h.timers.size, 0);
+});
+
 test('generated client.js wires cache window companion into conversation.composer.dock', async () => {
   const compiled = await readFile(new URL('../client.js', import.meta.url), 'utf8');
   let loaded;
@@ -1149,7 +1241,7 @@ test('generated client.js wires cache window companion into conversation.compose
 });
 
 test('consumes exact Antigravity replayState.response.agyUsage v1, skips context-only and unknown cache reads, and falls back safely', () => {
-  assert.equal(CACHE_WINDOW_STATE_VERSION, 2);
+  assert.equal(CACHE_WINDOW_STATE_VERSION, 3);
   const base = Date.parse('2026-12-16T01:00:00+08:00');
   const agyMessage = (turn, step, time, usage, agyUsage, sourceOverride) => ({
     type: 'assistant/message',
@@ -1271,10 +1363,10 @@ test('consumes exact Antigravity replayState.response.agyUsage v1, skips context
   let seq = createInitialCacheWindowState();
   seq = foldCacheWindowEvent(seq, assistantMessage(10, 0, sameMs, { inputTokens: 100, outputTokens: 5, cacheReadTokens: 400 }));
   seq = foldCacheWindowEvent(seq, assistantAttempt(11, 0, sameMs, [{ inputTokens: 90, outputTokens: 1, cacheReadTokens: 10 }]));
-  assert.deepEqual(seq.buckets, [[sameMs, 410, 600]]);
+  assert.deepEqual(seq.buckets, [[sameMs, 410, 600, null]]);
   // Settle (11, 0) with context-only -> revokes (10, 100) cleanly while preserving turn 10's (400, 500)!
   seq = foldCacheWindowEvent(seq, agyMessage(11, 0, sameMs + 100, { inputTokens: 100, outputTokens: 0 }, { v: 1, kind: 'context-only', contextUsed: 100 }));
-  assert.deepEqual(seq.buckets, [[sameMs, 400, 500]]);
+  assert.deepEqual(seq.buckets, [[sameMs, 400, 500, null]]);
   assert.equal(seq.last, null);
   assert.doesNotThrow(() => cacheWindowStateSchema.parse(seq));
 
@@ -1284,7 +1376,7 @@ test('consumes exact Antigravity replayState.response.agyUsage v1, skips context
     agyMessage(12, 0, sameMs + 200, { inputTokens: 90, outputTokens: 1, cacheReadTokens: 10 }, { v: 1, kind: 'reported', inputTokens: 90, outputTokens: 1, cacheReadTokens: 10, cacheWriteTokens: 0, totalTokens: 1 }),
   ]) {
     let solo = foldCacheWindowEvent(createInitialCacheWindowState(), assistantAttempt(12, 0, sameMs + 150, [{ inputTokens: 90, outputTokens: 1, cacheReadTokens: 10 }]));
-    assert.deepEqual(solo.buckets, [[sameMs + 150, 10, 100]]);
+    assert.deepEqual(solo.buckets, [[sameMs + 150, 10, 100, null]]);
     solo = foldCacheWindowEvent(solo, excluded);
     assert.deepEqual(solo.buckets, []);
     assert.equal(solo.last, null);
@@ -1294,7 +1386,7 @@ test('consumes exact Antigravity replayState.response.agyUsage v1, skips context
   let retried = foldCacheWindowEvent(createInitialCacheWindowState(), assistantAttempt(13, 0, sameMs + 300, [{ inputTokens: 90, outputTokens: 1, cacheReadTokens: 10 }]));
   retried = foldCacheWindowEvent(retried, retryStarted(13, 0, sameMs + 310, 1));
   retried = foldCacheWindowEvent(retried, agyMessage(13, 0, sameMs + 320, { inputTokens: 100, outputTokens: 0 }, { v: 1, kind: 'context-only', contextUsed: 100 }));
-  assert.deepEqual(retried.buckets, [[sameMs + 300, 10, 100]]);
+  assert.deepEqual(retried.buckets, [[sameMs + 300, 10, 100, null]]);
 
   // 9. Same-ms safe-integer overflow guard prevents producing an invalid bucket.
   let nearMax = foldCacheWindowEvent(createInitialCacheWindowState(), assistantMessage(20, 0, sameMs + 500, {

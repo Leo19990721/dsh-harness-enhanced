@@ -1,4 +1,4 @@
-import { CACHE_WINDOW_MS, CACHE_WINDOW_PROJECTION_KEY, summarizeCacheWindow } from './cache-window.js';
+import { CACHE_WINDOW_MS, CACHE_WINDOW_PROJECTION_KEY, TPS_WINDOW_PROJECTION_KEY, currentWindowRoute, summarizeCacheWindow, summarizeTpsWindow } from './cache-window.js';
 
 const CACHE_WINDOW_SLOT = 'conversation.composer.dock';
 const CACHE_WINDOW_ENTRY_ID = 'harness-enhanced.cache-window';
@@ -7,8 +7,8 @@ const CACHE_WINDOW_ATTR = 'data-he-cache-window';
 const CACHE_WINDOW_MAX_TIMER_MS = 60_000;
 
 const CACHE_WINDOW_LOCALE = {
-  zh: { label: '缓存命中（2小时）' },
-  en: { label: 'Cache hit (2h)' },
+  zh: { label: '缓存命中（2小时）', speed: '输出速度（2小时）', scope: '当前会话所选模型最近 2 小时' },
+  en: { label: 'Cache hit (2h)', speed: 'Output speed (2h)', scope: 'Selected model in this session over the last 2 hours' },
 };
 
 function readCssProperty(element, property) {
@@ -26,13 +26,13 @@ function billedInputFromUsage(usage) {
   return (usage.uncachedInputTokens ?? 0) + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0);
 }
 
-function countExpandedUsageTriggers(doc) {
+function countExpandedTriggers(doc, selector) {
   const root = doc?.body ?? doc;
   const docks = root?.querySelectorAll?.('[data-composer-dock]');
   if (!docks) return 0;
   let count = 0;
   for (const dock of docks) {
-    const anchor = dock.querySelector?.('[data-composer-stat="usage"]');
+    const anchor = dock.querySelector?.(selector);
     const btn = anchor?.querySelector?.('button[aria-expanded]');
     if (btn?.getAttribute?.('aria-expanded') === 'true') count += 1;
   }
@@ -40,20 +40,20 @@ function countExpandedUsageTriggers(doc) {
 }
 
 /**
- * Match only the open Token usage dialog anchored to this exact composer dock's
- * UsagePill trigger so side-by-side sessions never cross-contaminate.
+ * Match only the dialog anchored to this dock and stat in split views.
  * Supports both CSS Anchor Positioning (anchor-name/position-anchor) and
  * browsers that drop unsupported anchor CSS properties (unambiguous single-open fallback).
  */
-export function findUsageDialogList(dock, doc) {
-  const usageAnchor = dock?.querySelector?.('[data-composer-stat="usage"]');
+export function findUsageDialogList(dock, doc, stat = 'usage') {
+  const selector = `[data-composer-stat="${stat}"]`;
+  const usageAnchor = dock?.querySelector?.(selector);
   if (!usageAnchor) return { expanded: false, dl: null };
   const button = usageAnchor.querySelector?.('button[aria-expanded]');
   if (!button || button.getAttribute('aria-expanded') !== 'true') {
     return { expanded: false, dl: null };
   }
   const root = doc?.body ?? doc;
-  const lists = root?.querySelectorAll?.('dl[data-session-stats-usage]');
+  const lists = root?.querySelectorAll?.(stat === 'usage' ? 'dl[data-session-stats-usage]' : 'dl[data-session-stats-details]');
   if (!lists || lists.length === 0) return { expanded: true, dl: null };
 
   const anchorName = readCssProperty(usageAnchor, 'anchor-name');
@@ -71,14 +71,14 @@ export function findUsageDialogList(dock, doc) {
   }
   return {
     expanded: true,
-    dl: lists.length === 1 && countExpandedUsageTriggers(doc) === 1 ? lists[0] : null,
+    dl: lists.length === 1 && countExpandedTriggers(doc, selector) === 1 ? lists[0] : null,
   };
 }
 
-export function removeCacheWindowRow(dl) {
+export function removeCacheWindowRow(dl, attr = CACHE_WINDOW_ATTR) {
   if (!dl?.children) return;
   for (const child of [...dl.children]) {
-    if (child.getAttribute?.(CACHE_WINDOW_ATTR)) child.remove();
+    if (child.getAttribute?.(attr)) child.remove();
   }
 }
 
@@ -87,13 +87,13 @@ export function removeCacheWindowRow(dl) {
  * official "缓存命中" row inside <dl data-session-stats-usage>, inheriting all
  * host font, color, alignment, and grid spacing with zero added styles.
  */
-export function syncCacheWindowRow(dl, { label, value, hasWholeCacheHit, ownerDoc }) {
+export function syncCacheWindowRow(dl, { label, value, hasWholeCacheHit, ownerDoc, title, attr = CACHE_WINDOW_ATTR }) {
   if (!dl || !ownerDoc) return;
   let labelNode = null;
   let valueNode = null;
   const nativeChildren = [];
   for (const child of [...dl.children]) {
-    const mark = child.getAttribute?.(CACHE_WINDOW_ATTR);
+    const mark = child.getAttribute?.(attr);
     if (mark === 'label') {
       if (labelNode === null) labelNode = child;
       else child.remove();
@@ -109,19 +109,19 @@ export function syncCacheWindowRow(dl, { label, value, hasWholeCacheHit, ownerDo
     && nativeChildren.length >= 2
     && nativeChildren[0].tagName?.toUpperCase() === 'DT'
     && nativeChildren[1].tagName?.toUpperCase() === 'DD';
-  const insertBeforeNode = firstIsCacheHit
-    ? (nativeChildren[2] ?? null)
-    : (nativeChildren[0] ?? null);
+  // Official ActivityPill puts TPS last (when present).
+  const insertBeforeNode = attr !== CACHE_WINDOW_ATTR ? null : nativeChildren[firstIsCacheHit ? 2 : 0] ?? null;
 
   if (labelNode === null) {
     labelNode = ownerDoc.createElement('dt');
-    labelNode.setAttribute(CACHE_WINDOW_ATTR, 'label');
+    labelNode.setAttribute(attr, 'label');
   }
   if (valueNode === null) {
     valueNode = ownerDoc.createElement('dd');
-    valueNode.setAttribute(CACHE_WINDOW_ATTR, 'value');
+    valueNode.setAttribute(attr, 'value');
   }
   if (labelNode.textContent !== label) labelNode.textContent = label;
+  if (title && labelNode.title !== title) labelNode.title = title;
   if (valueNode.textContent !== value) valueNode.textContent = value;
 
   const alreadyPlaced = labelNode.parentNode === dl
@@ -143,21 +143,20 @@ export function registerCacheWindow(ctx, React, view = window, { now = () => Dat
 
   function CacheWindowCompanion({ sessionId, useProjection, t }) {
     const markerRef = useRef(null);
-    const syncRef = useRef(null);
     const tokenUsage = useProjection('tokenUsage');
     const samples = useProjection(CACHE_WINDOW_PROJECTION_KEY);
-    const hasProjectionData = Array.isArray(samples);
+    const speedSamples = useProjection(TPS_WINDOW_PROJECTION_KEY);
+    const route = currentWindowRoute(useProjection('modelSelection'), samples, speedSamples);
     const hasWholeCacheHit = billedInputFromUsage(tokenUsage) > 0;
-    const translated = typeof t === 'function' ? t('label') : '';
-    const label = translated && translated !== 'label' ? translated : CACHE_WINDOW_LOCALE.zh.label;
-
-    const latestRef = useRef({ samples, hasProjectionData, hasWholeCacheHit, label });
-    latestRef.current = { samples, hasProjectionData, hasWholeCacheHit, label };
+    const translate = key => {
+      const text = t?.(key);
+      return text && text !== key ? text : CACHE_WINDOW_LOCALE.zh[key];
+    };
 
     // On HMR reload over an already-open session, pull the newly registered
     // Host projection once via the public sessions API.
     useEffect(() => {
-      if (!sessionId || tokenUsage === undefined || samples !== undefined) return;
+      if (!sessionId || tokenUsage === undefined || (samples !== undefined && speedSamples !== undefined)) return;
       if (refreshedSessions.has(sessionId)) return;
       if (refreshedSessions.size >= 128) refreshedSessions.clear();
       refreshedSessions.add(sessionId);
@@ -168,7 +167,19 @@ export function registerCacheWindow(ctx, React, view = window, { now = () => Dat
       } catch {
         refreshedSessions.delete(sessionId);
       }
-    }, [sessionId, tokenUsage, samples]);
+    }, [sessionId, tokenUsage, samples, speedSamples]);
+
+    const title = translate('scope');
+    useWindowRow(markerRef, sessionId, 'usage', samples, route, translate('label'), title, hasWholeCacheHit);
+    useWindowRow(markerRef, sessionId, 'activity', speedSamples, route, translate('speed'), title);
+    return h('span', { ref: markerRef, hidden: true, 'aria-hidden': 'true' });
+  }
+
+  function useWindowRow(markerRef, sessionId, stat, samples, route, label, title, hasWholeCacheHit) {
+    const attr = stat === 'usage' ? CACHE_WINDOW_ATTR : 'data-he-tps-window';
+    const syncRef = useRef(null);
+    const latestRef = useRef(null);
+    latestRef.current = { samples, hasWholeCacheHit, label, title, route };
 
     useSyncEffect(() => {
       const marker = markerRef.current;
@@ -204,7 +215,7 @@ export function registerCacheWindow(ctx, React, view = window, { now = () => Dat
           dlObserver = null;
         }
         if (attachedDl !== null) {
-          removeCacheWindowRow(attachedDl);
+            removeCacheWindowRow(attachedDl, attr);
           attachedDl = null;
         }
       };
@@ -215,12 +226,12 @@ export function registerCacheWindow(ctx, React, view = window, { now = () => Dat
         try {
           clearTimer();
           const current = latestRef.current;
-          if (!current.hasProjectionData) {
+          if (!Array.isArray(current.samples)) {
             stopBodyObserver();
             detachDl();
             return;
           }
-          const { expanded, dl } = findUsageDialogList(dock, doc);
+          const { expanded, dl } = findUsageDialogList(dock, doc, stat);
           if (dl !== attachedDl) {
             detachDl();
             if (dl !== null) {
@@ -242,8 +253,11 @@ export function registerCacheWindow(ctx, React, view = window, { now = () => Dat
           if (attachedDl === null) return;
 
           const currentNow = now();
-          const summary = summarizeCacheWindow(current.samples, currentNow, CACHE_WINDOW_MS);
+          const summary = stat === 'usage'
+            ? summarizeCacheWindow(current.samples, currentNow, CACHE_WINDOW_MS, current.route)
+            : summarizeTpsWindow(current.samples, currentNow, current.route);
           syncCacheWindowRow(attachedDl, {
+            attr, title: current.title,
             label: current.label,
             value: summary.text,
             hasWholeCacheHit: current.hasWholeCacheHit,
@@ -286,13 +300,11 @@ export function registerCacheWindow(ctx, React, view = window, { now = () => Dat
         doc.removeEventListener?.('visibilitychange', onVisibilityChange);
         detachDl();
       };
-    }, [sessionId]);
+    }, [sessionId, stat]);
 
     useSyncEffect(() => {
       syncRef.current?.();
-    }, [samples, hasProjectionData, hasWholeCacheHit, label]);
-
-    return h('span', { ref: markerRef, hidden: true, 'aria-hidden': 'true' });
+    }, [samples, route, hasWholeCacheHit, label, title]);
   }
 
   return ctx.slots.inject(CACHE_WINDOW_SLOT, () => ctx.slots.register({

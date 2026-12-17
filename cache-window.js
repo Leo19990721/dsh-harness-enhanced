@@ -1,10 +1,32 @@
 export const CACHE_WINDOW_PROJECTION_KEY = 'harnessEnhancedCacheWindow2h';
-export const CACHE_WINDOW_STATE_VERSION = 2;
+export const CACHE_WINDOW_STATE_VERSION = 3;
+export const TPS_WINDOW_PROJECTION_KEY = 'harnessEnhancedTpsWindow2h';
 export const CACHE_WINDOW_MS = 2 * 60 * 60 * 1000;
 // Keep a small deterministic clock-skew buffer beyond the 2-hour display window.
 // Never merge across milliseconds: a cold rebuild can outweigh a whole minute.
 export const CACHE_WINDOW_RETENTION_MS = CACHE_WINDOW_MS + 5 * 60 * 1000;
 export const CACHE_WINDOW_EMPTY_TEXT = '—';
+
+export function windowRoute(selection) {
+  const { provider, model } = selection ?? {};
+  return typeof provider === 'string' && provider && typeof model === 'string' && model
+    ? JSON.stringify([provider, model]) : null;
+}
+
+export function validWindowRoute(key) {
+  if (key === null) return true; // Unattributed legacy sample, never credited to a selected route.
+  if (typeof key !== 'string') return false;
+  const [provider, model] = JSON.parse(key);
+  return windowRoute({ provider, model }) === key;
+}
+
+export function currentWindowRoute(selection, cache, tps) {
+  const selected = windowRoute(selection?.next);
+  if (selected !== null) return selected;
+  const lastCache = Array.isArray(cache) && cache.findLast(row => row?.[3] != null);
+  const lastTps = Array.isArray(tps) && tps.findLast(row => row?.[3] != null);
+  return lastTps && (!lastCache || lastTps[0] > lastCache[0]) ? lastTps[3] : lastCache?.[3] ?? null;
+}
 
 function isPlainObject(value) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -116,19 +138,25 @@ function billedInputOf(buckets) {
 }
 
 export function createInitialCacheWindowState() {
-  return { watermark: 0, buckets: [], last: null };
+  return { watermark: 0, buckets: [], last: null, requestRoute: null };
 }
 
 /**
  * Pure deterministic fold mirroring @deepseek-ai/dsh-token-meter/src/usage-projection.ts:116-141.
- * Only [timeMs, cacheReadTokens, billedInputTokens] crosses the wire. Expire
+ * Only [timeMs, cacheReadTokens, billedInputTokens, route] crosses the wire. Expire
  * against event.time, not Date.now(), so cold replay is deterministic.
  */
 export function foldCacheWindowEvent(state, event) {
   if (!event || typeof event !== 'object' || !event.data || typeof event.data !== 'object') return state;
+  // Attempts have no message/source. Headers are reused until config changes;
+  // model/selection can be a pending choice for a different request.
+  if (event.type === 'request/header') {
+    const requestRoute = windowRoute(event.data.header?.config);
+    return requestRoute === state.requestRoute ? state : { ...state, requestRoute };
+  }
   if (event.type === 'llm/retry-started') {
     if (state.last !== null && state.last.turn === event.data.turn && state.last.step === event.data.step) {
-      return { watermark: state.watermark, buckets: state.buckets, last: null };
+      return { ...state, last: null };
     }
     return state;
   }
@@ -141,36 +169,15 @@ export function foldCacheWindowEvent(state, event) {
   const { time } = event;
   if (!isNonNegSafeInt(turn) || !isNonNegSafeInt(step) || !isNonNegSafeInt(time)) return state;
 
-  if (classified.kind === 'exclude') {
-    if (state.last === null || state.last.turn !== turn || state.last.step !== step) return state;
-    const watermark = Math.max(state.watermark, time);
-    const retainCutoff = watermark > CACHE_WINDOW_RETENTION_MS ? watermark - CACHE_WINDOW_RETENTION_MS : 0;
-    const prevBilled = billedInputOf(state.last);
-    const prevBucketId = state.last.bucketId;
-    let start = 0;
-    while (start < state.buckets.length && state.buckets[start][0] < retainCutoff) start++;
-    let nextBuckets = state.buckets;
-    if (start || prevBilled) {
-      nextBuckets = state.buckets.slice(start);
-      if (prevBilled) {
-        const i = nextBuckets.findLastIndex(row => row[0] === prevBucketId);
-        if (i >= 0) {
-          const [, read, billed] = nextBuckets[i];
-          if (billed === prevBilled) nextBuckets.splice(i, 1);
-          else nextBuckets[i] = [prevBucketId, read - state.last.cacheReadTokens, billed - prevBilled];
-        }
-      }
-    }
-    return { watermark, buckets: nextBuckets, last: null };
-  }
-
-  const usageBuckets = bucketsFromUsage(classified.usage);
   const replacing = state.last !== null && state.last.turn === turn && state.last.step === step;
-  if (replacing && bucketsEqual(state.last, usageBuckets)) return state;
+  const route = windowRoute(event.data.message?.source) ?? state.requestRoute;
+  const usageBuckets = classified.kind === 'usage' ? bucketsFromUsage(classified.usage) : null;
+  if (!usageBuckets && !replacing) return state;
+  if (usageBuckets && replacing && state.last.route === route && bucketsEqual(state.last, usageBuckets)) return state;
 
   const watermark = Math.max(state.watermark, time);
   const retainCutoff = watermark > CACHE_WINDOW_RETENTION_MS ? watermark - CACHE_WINDOW_RETENTION_MS : 0;
-  const newBilled = billedInputOf(usageBuckets);
+  const newBilled = usageBuckets ? billedInputOf(usageBuckets) : 0;
   const keepNew = newBilled > 0 && time >= retainCutoff;
   const prevBilled = replacing ? billedInputOf(state.last) : 0;
   const prevBucketId = replacing ? state.last.bucketId : -1;
@@ -181,74 +188,72 @@ export function foldCacheWindowEvent(state, event) {
   if (start || prevBilled || keepNew) {
     nextBuckets = state.buckets.slice(start);
     if (prevBilled) {
-      const i = nextBuckets.findLastIndex(row => row[0] === prevBucketId);
+      const i = nextBuckets.findLastIndex(row => row[0] === prevBucketId && row[3] === state.last.route);
       if (i >= 0) {
         const [, read, billed] = nextBuckets[i];
         if (billed === prevBilled) nextBuckets.splice(i, 1);
-        else nextBuckets[i] = [prevBucketId, read - state.last.cacheReadTokens, billed - prevBilled];
+        else nextBuckets[i] = [prevBucketId, read - state.last.cacheReadTokens, billed - prevBilled, state.last.route];
       }
     }
     if (keepNew) {
       let i = nextBuckets.length;
       while (i > 0 && nextBuckets[i - 1][0] > time) i--;
-      const before = nextBuckets[i - 1];
-      if (before?.[0] === time) {
-        const mergedRead = before[1] + usageBuckets.cacheReadTokens;
-        const mergedBilled = before[2] + newBilled;
-        if (!Number.isSafeInteger(mergedRead) || !Number.isSafeInteger(mergedBilled)) return state;
-        nextBuckets[i - 1] = [time, mergedRead, mergedBilled];
-      } else {
-        nextBuckets.splice(i, 0, [time, usageBuckets.cacheReadTokens, newBilled]);
+      let read = usageBuckets.cacheReadTokens, billed = newBilled;
+      for (let j = i - 1; j >= 0 && nextBuckets[j][0] === time; j--) {
+        if (nextBuckets[j][3] !== route) continue;
+        read += nextBuckets[j][1];
+        billed += nextBuckets[j][2];
+        if (!Number.isSafeInteger(read) || !Number.isSafeInteger(billed)) return state;
+        nextBuckets.splice(j, 1);
+        i--;
+        break;
       }
+      nextBuckets.splice(i, 0, [time, read, billed, route]);
     }
   }
 
   return {
+    requestRoute: state.requestRoute,
     watermark,
     buckets: nextBuckets,
-    last: {
-      turn,
-      step,
-      bucketId: time,
-      uncachedInputTokens: usageBuckets.uncachedInputTokens,
-      outputTokens: usageBuckets.outputTokens,
-      cacheReadTokens: usageBuckets.cacheReadTokens,
-      cacheWriteTokens: usageBuckets.cacheWriteTokens,
-    },
+    last: usageBuckets && { turn, step, bucketId: time, route, ...usageBuckets },
   };
 }
 
 function parseBucketList(value) {
   if (!Array.isArray(value)) {
-    throw new TypeError('cacheWindow view must be an array of [time, cacheRead, billedInput] tuples');
+    throw new TypeError('cacheWindow view must be an array of [time, cacheRead, billedInput, route] tuples');
   }
   const out = new Array(value.length);
   let prevBucketId = -1;
+  const routes = new Set();
   for (let i = 0; i < value.length; i += 1) {
     const item = value[i];
-    if (!Array.isArray(item) || item.length !== 3) {
-      throw new TypeError(`cacheWindow bucket[${i}] must be a 3-element tuple`);
+    if (!Array.isArray(item) || item.length !== 4 || !validWindowRoute(item[3])) {
+      throw new TypeError(`cacheWindow bucket[${i}] must be a routed tuple`);
     }
     const [time, cacheRead, billedInput] = item;
     if (!isNonNegSafeInt(time) || !isNonNegSafeInt(cacheRead) || !isNonNegSafeInt(billedInput)
       || billedInput === 0 || cacheRead > billedInput) {
       throw new TypeError(`cacheWindow bucket[${i}] carries invalid token counts`);
     }
-    if (time <= prevBucketId) {
-      throw new TypeError(`cacheWindow bucket[${i}] must have strictly increasing timestamps`);
+    if (time !== prevBucketId) routes.clear();
+    if (time < prevBucketId || routes.has(item[3])) {
+      throw new TypeError(`cacheWindow bucket[${i}] out of order or duplicated route`);
     }
+    routes.add(item[3]);
     prevBucketId = time;
-    out[i] = [time, cacheRead, billedInput];
+    out[i] = [...item];
   }
   return out;
 }
 
-const STATE_KEYS = ['watermark', 'buckets', 'last'];
-const LAST_KEYS = ['turn', 'step', 'bucketId', 'uncachedInputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'];
+const STATE_KEYS = ['watermark', 'buckets', 'last', 'requestRoute'];
+const LAST_KEYS = ['turn', 'step', 'bucketId', 'route', 'uncachedInputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens'];
 
 function parseCacheWindowState(value) {
-  if (!isPlainObject(value) || !hasExactKeys(value, STATE_KEYS)) {
-    throw new TypeError('cacheWindow state must carry { watermark, buckets, last }');
+  if (!isPlainObject(value) || !hasExactKeys(value, STATE_KEYS) || !validWindowRoute(value.requestRoute)) {
+    throw new TypeError('cacheWindow state must carry { watermark, buckets, last, requestRoute }');
   }
   if (!isNonNegSafeInt(value.watermark)) {
     throw new TypeError('cacheWindow watermark must be a non-negative safe integer');
@@ -256,7 +261,7 @@ function parseCacheWindowState(value) {
   const buckets = parseBucketList(value.buckets);
   let last = null;
   if (value.last !== null) {
-    if (!isPlainObject(value.last) || !hasExactKeys(value.last, LAST_KEYS)) {
+    if (!isPlainObject(value.last) || !hasExactKeys(value.last, LAST_KEYS) || !validWindowRoute(value.last.route)) {
       throw new TypeError('cacheWindow last must be null or a valid slot object');
     }
     const {
@@ -272,19 +277,19 @@ function parseCacheWindowState(value) {
       throw new TypeError('cacheWindow last billed input overflows safe integer');
     }
     if (billed > 0) {
-      const match = buckets.find(entry => entry[0] === bucketId);
+      const match = buckets.find(entry => entry[0] === bucketId && entry[3] === value.last.route);
       if (match !== undefined && (match[1] < cacheReadTokens || match[2] < billed)) {
         throw new TypeError('cacheWindow bucket does not cover last slot contribution');
       }
     }
     last = {
-      turn, step, bucketId, uncachedInputTokens, outputTokens, cacheReadTokens, cacheWriteTokens,
+      turn, step, bucketId, route: value.last.route, uncachedInputTokens, outputTokens, cacheReadTokens, cacheWriteTokens,
     };
   }
-  return { watermark: value.watermark, buckets, last };
+  return { watermark: value.watermark, buckets, last, requestRoute: value.requestRoute };
 }
 
-function makeSchema(parser) {
+export function makeSchema(parser) {
   return {
     parse: parser,
     safeParse(value) {
@@ -374,7 +379,7 @@ export function formatCacheHitPercent(cacheReadTokens, promptTokens, decimalPlac
   return `99.${'9'.repeat(distinguishingPlaces - 1)}${10 - roundedLoss}`;
 }
 
-export function summarizeCacheWindow(buckets, now, windowMs = CACHE_WINDOW_MS) {
+export function summarizeCacheWindow(buckets, now, windowMs = CACHE_WINDOW_MS, route = currentWindowRoute(null, buckets)) {
   if (!Array.isArray(buckets) || !Number.isFinite(now) || !Number.isFinite(windowMs) || windowMs <= 0) {
     return {
       cacheReadTokens: 0,
@@ -391,7 +396,7 @@ export function summarizeCacheWindow(buckets, now, windowMs = CACHE_WINDOW_MS) {
 
   for (let i = 0; i < buckets.length; i += 1) {
     const entry = buckets[i];
-    if (!Array.isArray(entry) || entry.length < 3) continue;
+    if (!Array.isArray(entry) || entry.length < 3 || (entry[3] ?? null) !== route) continue;
     const [time, cacheRead, billedInput] = entry;
     if (!Number.isFinite(time) || !Number.isSafeInteger(billedInput) || billedInput <= 0) continue;
     if (time < cutoff) continue;
@@ -413,4 +418,19 @@ export function summarizeCacheWindow(buckets, now, windowMs = CACHE_WINDOW_MS) {
     text: percent === null ? CACHE_WINDOW_EMPTY_TEXT : `${percent}%`,
     nextExpiryAt,
   };
+}
+
+export function summarizeTpsWindow(samples, now, route = currentWindowRoute(null, null, samples)) {
+  let tokens = 0, ms = 0, nextExpiryAt = null;
+  for (const [time, output, duration, key] of samples) {
+    if (key !== route || time < now - CACHE_WINDOW_MS) continue;
+    nextExpiryAt = Math.min(nextExpiryAt ?? Infinity, time > now ? time : time + CACHE_WINDOW_MS + 1);
+    if (time > now) continue;
+    tokens += output;
+    ms += duration;
+  }
+  if (ms <= 0) return { text: CACHE_WINDOW_EMPTY_TEXT, nextExpiryAt };
+  const speed = tokens / (ms / 1000);
+  const formatted = speed >= 10 ? Math.round(speed) : Math.round(speed * 10) / 10;
+  return { text: `${formatted} tok/s`, nextExpiryAt };
 }

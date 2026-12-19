@@ -118,6 +118,19 @@ try {
         throw 'unexpected release download'
     }
     New-Fixture 'uninitialized' $false
+    Expect-Failure { & $testInstall -Install -DesktopInstallDir $fakeDesktop } '0\.3\.0-rc\.4'
+    Expect-Failure { & $testInstall -PlanOnline -DesktopInstallDir $fakeDesktop } '0\.3\.0-rc\.4'
+    Expect-Failure { & $testInstall -Profile full -Install -DesktopInstallDir $fakeDesktop } 'Desktop.+\u521d\u59cb\u5316'
+    Assert (-not (Test-Path -LiteralPath $env:DSH_HOME)) 'Unsupported Desktop wrote to home'
+    # Give only the synthetic executable a version after testing the production guard.
+    function Get-Item {
+        [CmdletBinding()] param([string]$LiteralPath, [switch]$Force)
+        if ($LiteralPath -eq (Join-Path $fakeDesktop 'DeepSeek Harness.exe')) {
+            return [pscustomobject]@{VersionInfo=@{FileVersion='0.3.0-rc.4'}}
+        }
+        Microsoft.PowerShell.Management\Get-Item @PSBoundParameters
+    }
+    Write-Host 'PASS: unsupported office host rejected before writes; full mode unaffected'
     Expect-Failure { & $testInstall -Install -DesktopInstallDir $fakeDesktop } 'Desktop.+\u521d\u59cb\u5316'
     Assert (-not (Test-Path -LiteralPath $profile)) 'Installer wrote an uninitialized profile'
 
@@ -228,8 +241,8 @@ try {
         Write-Host 'PASS: rejects counterfeit media, retries interrupted HTTP and resumes from verified cache'
 
         New-Fixture 'running-desktop'
-        Add-FixturePlugin 'dsh-toolbox-ui' '1.1.0' '1.1.0'
-        Add-FixturePlugin 'dshmarket' '1.0.0' '1.0.0'
+        Add-FixturePlugin 'dsh-toolbox-ui' '9.0.0' '9.0.0'
+        Add-FixturePlugin 'dshmarket' '9.0.0' '9.0.0'
         $desktopRunning = $true
         $snapshot = (Get-FileHash -LiteralPath $manifestFile).Hash
         Expect-Failure { & $testInstall -Install } 'Desktop.+\u6258\u76d8'
@@ -241,8 +254,8 @@ try {
         $oldHarnessFile = 'local-dsh-harness-enhanced-0.1.21.tgz'
         if ([IO.File]::Exists((Join-Path $PublishedPackages $oldHarnessFile))) {
             New-Fixture 'known-office-cache'
-            Add-FixturePlugin 'dsh-toolbox-ui' '1.1.0' '1.1.0'
-            Add-FixturePlugin 'dshmarket' '1.0.0' '1.0.0'
+            Add-FixturePlugin 'dsh-toolbox-ui' '9.0.0' '9.0.0'
+            Add-FixturePlugin 'dshmarket' '9.0.0' '9.0.0'
             [void][IO.Directory]::CreateDirectory($stage)
             $oldHarness = Join-Path $stage $oldHarnessFile
             Copy-Item -LiteralPath (Join-Path $PublishedPackages $oldHarnessFile) -Destination $oldHarness
@@ -265,9 +278,9 @@ try {
         $communitySrc = Join-Path $base 'fixture-registry'
         [void][IO.Directory]::CreateDirectory($communitySrc)
         [void][IO.Directory]::CreateDirectory($stage)
-        # pnpm v11 uses project settings here; keep its store in our disposable root.
+        # Mirror rc.4 initProfile defaults; DSH supplies the peer packages. Isolate pnpm's store.
         $storeDir = (Join-Path $base 'pnpm-store') -replace '\\','/'
-        Write-TestText (Join-Path $profile 'pnpm-workspace.yaml') ("storeDir: '$storeDir'`n")
+        Write-TestText (Join-Path $profile 'pnpm-workspace.yaml') ("packages:`n  - .`nnodeLinker: hoisted`nautoInstallPeers: false`nstoreDir: '$storeDir'`n")
         $nativeScript = [IO.File]::ReadAllText($testInstall)
         $pinPattern = '(?ms)^        Asset = ''{0}''\s*^        Name = ''[^'']+''\s*^        ExpectedSize = (\d+)\s*^        ExpectedHash = ''([0-9a-f]+)'''
         foreach ($role in 'dsh-toolbox-ui','dshmarket','@local/dsh-harness-enhanced','dsh-windows-mcp','dsh-subscriptions-enhanced') {
@@ -303,8 +316,7 @@ try {
             $env:NODE_USE_SYSTEM_CA = '1'
             & $oldCli plugin --profile desktop add --ignore-scripts 'dshmarket@1.88.0' '--registry=https://registry.npmjs.org'
             Assert ($LASTEXITCODE -eq 0) 'Old Desktop could not install public Marketplace 1.88.0'
-            $newMarketUrl = 'https://registry.npmjs.org/dshmarket/-/dshmarket-1.88.1.tgz'
-            Microsoft.PowerShell.Utility\Invoke-WebRequest -UseBasicParsing -Uri $newMarketUrl -OutFile (Join-Path $media 'dshmarket-1.88.1.tgz') -TimeoutSec 60
+            Copy-Item -LiteralPath (Join-Path $PublishedPackages 'dshmarket-1.88.5.tgz') -Destination $media
             $savedMarket = Get-Content -LiteralPath $manifestFile -Raw -Encoding UTF8 | ConvertFrom-Json
             $savedMarket.dsh.profile.bundles = @($savedMarket.dsh.profile.bundles | Where-Object { $_ -ne 'dshmarket' })
             Write-TestText $manifestFile ($savedMarket | ConvertTo-Json -Depth 8)
@@ -357,8 +369,8 @@ try {
         }
         if ($PreviousDesktopInstallDir) {
             $market = Get-Content -LiteralPath (Join-Path $profile 'node_modules\dshmarket\package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-            Assert ($market.version -eq '1.88.1') 'New Desktop did not upgrade Marketplace 1.88.0 to 1.88.1'
-            Write-Host 'PASS: real public Marketplace 1.88.0 to 1.88.1 on new Desktop; disabled/custom installs preserved'
+            Assert ($market.version -eq '1.88.5') 'New Desktop did not upgrade Marketplace 1.88.0 to 1.88.5'
+            Write-Host 'PASS: real public Marketplace 1.88.0 to 1.88.5 on new Desktop; disabled/custom installs preserved'
         }
         $toolbox = Get-Content -LiteralPath (Join-Path $profile 'node_modules\@local\dsh-toolbox-enhanced\package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
         Assert ($toolbox.version -eq $toolboxVersion) 'Native CLI did not install the real Toolbox archive'

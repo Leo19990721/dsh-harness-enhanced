@@ -11,20 +11,20 @@ Codex 同路由摘要沿用仍可用的推理档位，并在纯新增工具历�
 
 ## Windows 批量部署
 
-**已装办公版？直接在那台电脑的 DSH 里发这一句：**
+**安装或更新办公版：在 Windows Desktop `0.3.0-rc.4` 的「标准」模式新会话里发这一句，先不用退出：**
 
-> 请按 https://raw.githubusercontent.com/Leo19990721/dsh-harness-enhanced/main/docs/office-update.md 更新本机办公版并验收，保留账号和个人设置，不升级主程序。
+> 请按 https://raw.githubusercontent.com/Leo19990721/dsh-harness-enhanced/main/docs/office-setup.md 帮我安装或更新本机办公版并验收，保留账号、个人设置和权限，不升级主程序。
 
-助手先在线核对、暂存并按需提交一次升级，不需要自己找版本。模型菜单只按服务商隐藏指定旧 ID，新模型随本机目录出现。若有手选、停用或定制，保留并提示。模型默认值、内网服务和子任务权限不改。
+首次安装时，助手核对并解压[办公装机包](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/v0.1.35/dsh-office-0.1.35.zip)（[SHA-256](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/v0.1.35/dsh-office-0.1.35.zip.sha256)），发回本机链接。先打开文件夹，保存工作，从托盘退出 Desktop，再双击 `setup-office.cmd`。完成后重开 Desktop，回到原会话继续验收。还没装主程序或需手动安装、查找旧版入口，见[办公安装手册](docs/office-setup.md)。包内含六个插件和旧版回退介质，间接依赖和浏览器工具仍可能需要联网。
 
-**首次安装或需要修复时**才用 [DSH 办公装机包](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/v0.1.23/dsh-office-0.1.23-r2.zip)。先启动过一次官方 Desktop，再从托盘退出。将整个包解压到本机，双击 `setup-office.cmd`，一次配置办公插件、模型清单、隔离浏览器和办公规则。它带齐四份增强插件、两份社区插件以及七份旧版回退包；缺失的间接依赖和浏览器工具仍可能需要联网。中途失败后可重跑。工作区授权、桌控和账户登录见[办公安装手册](docs/office-setup.md)。仅更新现有环境见[增量更新](docs/office-update.md)。
+已有办公环境优先[在线增量更新](docs/office-update.md)，无需重新安装。模型菜单只按服务商隐藏指定旧 ID，新模型随本机目录出现。若有手选、停用或定制，保留并提示。模型默认值、内网服务和子任务权限不改。
 
 以下是**只装插件**的维护入口：
 
 | 用途 | 参数 | 安装内容 |
 | --- | --- | --- |
-| **办公/领导推荐** | `-Profile office`（默认） | `dsh-toolbox-ui`、`dshmarket`；Harness Enhanced `0.1.23`、Toolbox Enhanced `0.1.10`、Windows MCP 增强版 `0.2.23`、Subscriptions Enhanced `0.4.41`。不安装手机远程。 |
-| **个人全量** | `-Profile full` | 同类六件套，Harness Enhanced 为 `0.1.24`，另含 `ds-harness-remote` 和 Remote Enhanced `0.1.20`。 |
+| **办公/领导推荐** | `-Profile office`（默认） | `dsh-toolbox-ui 2.0.5`、`dshmarket 1.88.5`；Harness Enhanced `0.1.35`、Toolbox Enhanced `0.1.11`、Windows MCP 增强版 `0.2.23`、Subscriptions Enhanced `0.4.51`。不安装手机远程。 |
+| **个人全量** | `-Profile full` | 独立版本清单，不跟随办公包更新；另含 `ds-harness-remote` 和 Remote Enhanced `0.1.20`。 |
 
 **先打开 Desktop 一次，等主界面加载完，再从右下角托盘彻底退出。** 可先查看[安装脚本](docs/install-plugins.ps1)和[共用脚本](docs/desktop-deploy-common.ps1)。不克隆仓库，直接在 Windows 自带的 **Windows PowerShell 5.1** 粘贴运行：
 
@@ -39,7 +39,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 `-ExecutionPolicy Bypass` 只作用于这次子进程，便于运行刚下载的脚本，不改系统策略。去掉 `-Install` 只下载并校验 `.tgz`；包存放在 `%USERPROFILE%\.dsh\plugin-packages`，安装后请保留。浏览器配置、桌控初始化和验收见[办公部署手册](docs/office-setup.md)；已有办公环境请用[增量更新指南](docs/office-update.md)，避免降级。
 
-只装本仓库的 Harness Enhanced 时，从 [v0.1.24 Release](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/v0.1.24) 下载 `local-dsh-harness-enhanced-0.1.24.tgz`（不要选 Source code），在「插件 → 添加插件」粘贴该 `.tgz` 的绝对路径。分层策略在 DSH `0.3.0-rc.1` 上验证；办公包仍使用原已验证版本。
+只装本仓库的 Harness Enhanced 时，从 [v0.1.35 Release](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/v0.1.35) 下载 `local-dsh-harness-enhanced-0.1.35.tgz`（不要选 Source code），核对同名 `.sha256` 后在「插件 → 添加插件」粘贴该 `.tgz` 的绝对路径。
 
 [办公版规则](docs/office-AGENTS.md)按需采用，用[更新脚本](docs/update-office-rules.ps1)管理公共区块。个人写作习惯、称呼和本机专属要求放在区块外，后续升级原样保留。
 

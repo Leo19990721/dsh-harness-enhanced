@@ -1,4 +1,4 @@
-﻿#requires -Version 7.4
+#requires -Version 7.4
 # Exercise Windows PowerShell against a local, already extracted office kit. Never run the CLI.
 param([Parameter(Mandatory)][string]$Kit)
 $ErrorActionPreference = 'Stop'
@@ -24,7 +24,14 @@ function Run([int]$code, [string]$script, [string[]]$options) {
 function Set-Packages([bool]$old) {
     $deps = [ordered]@{}
     foreach ($item in Get-ChildItem "$kitDir\bundles" -Filter '*.tgz') {
-        $oldNames = @{'local-dsh-harness-enhanced-0.1.25.tgz'='local-dsh-harness-enhanced-0.1.23.tgz';'dsh-windows-mcp-0.2.23.tgz'='dsh-windows-mcp-0.2.22.tgz';'dsh-toolbox-enhanced-0.1.10.tgz'='dsh-toolbox-enhanced-0.1.9.tgz';'dsh-subscriptions-enhanced-0.4.46.tgz'='dsh-subscriptions-enhanced-0.4.41.tgz'}
+        # The 0.1.25-r3 kit already shipped Windows MCP 0.2.23.
+        $oldNames = @{
+            'local-dsh-harness-enhanced-0.1.35.tgz' = 'local-dsh-harness-enhanced-0.1.25.tgz'
+            'dsh-toolbox-enhanced-0.1.11.tgz' = 'dsh-toolbox-enhanced-0.1.10.tgz'
+            'dsh-subscriptions-enhanced-0.4.51.tgz' = 'dsh-subscriptions-enhanced-0.4.46.tgz'
+            'dsh-toolbox-ui-2.0.5.tgz' = 'dsh-toolbox-ui-1.16.1.tgz'
+            'dshmarket-1.88.5.tgz' = 'dshmarket-1.88.1.tgz'
+        }
         $orig = if ($old -and $oldNames[$item.Name]) { Get-Item -LiteralPath "$kitDir\recovery\$($oldNames[$item.Name])" } else { $item }
         $path = Join-Path $stage $orig.Name
         if (-not (Test-Path $path)) { [IO.File]::Copy($orig.FullName,$path) }
@@ -46,8 +53,22 @@ try {
     $before = (Get-FileHash "$profileDir\package.json").Hash
     $log = Run 0 install-plugins @('-PlanOnline')
     $plan = (($log -split "`n" | Where-Object { $_.StartsWith('OFFICE_PLAN=') }).Substring(12)) | ConvertFrom-Json
-    if ($plan.enabled -ne $false -or $plan.paths.Count -ne 4 -or $plan.paths[-1] -notlike '*harness-enhanced-0.1.25.tgz' -or @($plan.paths | Where-Object { -not $_.StartsWith($stage+'\') -or -not (Test-Path -LiteralPath $_) }).Count) { throw "Unexpected online plan: $log" }
+    $expected = @('dsh-toolbox-ui-2.0.5.tgz','dshmarket-1.88.5.tgz','dsh-subscriptions-enhanced-0.4.51.tgz','dsh-toolbox-enhanced-0.1.11.tgz','local-dsh-harness-enhanced-0.1.35.tgz')
+    if ($plan.enabled -ne $false -or $plan.paths.Count -ne 5 -or $plan.paths[-1] -cne "$stage\$($expected[-1])" -or (Compare-Object $plan.paths @($expected | ForEach-Object { "$stage\$_" }))) { throw "Unexpected online plan: $log" }
+    foreach ($asset in $expected) { if ((Get-FileHash "$stage\$asset").Hash -ne (Get-FileHash "$kitDir\bundles\$asset").Hash) { throw "Incorrect staged archive: $asset" } }
     if ($before -ne (Get-FileHash "$profileDir\package.json").Hash -or [IO.File]::ReadAllText($patch) -cne $initial) { throw 'plan wrote profile' }
+    $manifest.dependencies.'dsh-toolbox-ui' = '^1.16.1'
+    Seed "$profileDir\package.json" ($manifest | ConvertTo-Json -Depth 6)
+    $lock = "packages:`n`n  dsh-toolbox-ui@1.16.1:`n    resolution: {integrity: sha512-2G0AzY/04+yA5qhe1HaYwJoh8rVO9/UBt1751+vs2T+6a30oT7/8I1vD0wnKacvobKdLL55gd3ogbchE0mcNAA==}`n"
+    Seed "$profileDir\pnpm-lock.yaml" $lock
+    $null = Run 0 install-plugins @('-PlanOnline')
+    Seed "$profileDir\pnpm-lock.yaml" $lock.Replace('sha512-2G','sha512-0G')
+    $null = Run 2 install-plugins @('-PlanOnline')
+    Set-Packages $true
+    Seed "$stage\dshmarket-1.88.1.tgz" 'custom archive'
+    $null = Run 2 install-plugins @('-PlanOnline')
+    [IO.File]::Copy("$kitDir\recovery\dshmarket-1.88.1.tgz", "$stage\dshmarket-1.88.1.tgz", $true)
+    Write-Host 'PASS: 0.1.25-r3 -> 5 verified upgrades, unchanged Windows MCP, npm lock, conflicting archives'
     $models = 'update-office-models'
     $null = Run 3 $models @('-Check')
     $null = Run 0 $models
@@ -88,7 +109,7 @@ try {
     $null = Run 1 install-plugins @('-PlanOnline')
     $null = Run 1 $models
     if ($prior -ne (Get-FileHash $patch).Hash) { throw 'edited synchronized profile' }
-    Write-Host 'PASS: real bundles 4 upgrades / aligned / disabled / missing / synced profile; models add, idempotency, manual, disabled, custom, empty, explicit YAML end'
+    Write-Host 'PASS: aligned / disabled / missing / synced profile; models add, idempotency, manual, disabled, custom, empty, explicit YAML end'
 } finally {
     $env:DSH_HOME = $oldHome
     $env:PSModulePath = $oldModules

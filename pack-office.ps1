@@ -12,7 +12,7 @@ $names = @('@local/dsh-harness-enhanced','@local/dsh-toolbox-enhanced','dsh-wind
 $release = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'package.json') -Raw | ConvertFrom-Json).version
 $output = [IO.Path]::GetFullPath($OutDir, $PSScriptRoot)
 [void][IO.Directory]::CreateDirectory($output)
-$zip = Join-Path $output "dsh-office-$release-r3.zip"
+$zip = Join-Path $output "dsh-office-$release.zip"
 if ((Test-Path -LiteralPath $zip) -or (Test-Path -LiteralPath "$zip.sha256")) { throw 'Office kit already exists.' }
 $stage = Join-Path $output ('kit-' + [guid]::NewGuid().ToString('N'))
 $media = Join-Path $stage 'bundles'
@@ -49,15 +49,15 @@ try {
         [IO.File]::Copy((Join-Path $Packages $asset), $file, $false)
         if ((Get-Item -LiteralPath $file).Length -ne [long]$m.Groups[3].Value -or (Get-FileHash -LiteralPath $file).Hash -ine $m.Groups[4].Value) { throw "Release mismatch: $asset" }
         $pkg = (& tar.exe -xOzf $file 'package/package.json' | Out-String) | ConvertFrom-Json
-        if ($LASTEXITCODE -or $pkg.version -cne $version -or $pkg.name -cne $name -or $pkg.license -cne 'MIT') { throw "Unexpected package: $name" }
+        if ($LASTEXITCODE -or $pkg.version -cne $version -or $pkg.name -cne $name -or -not $pkg.dsh.bundle.patch -or $pkg.license -cne 'MIT') { throw "Unexpected package: $name" }
         $license = & tar.exe -xOzf $file 'package/LICENSE' | Out-String
         if ($LASTEXITCODE -or $license -notmatch 'Permission is hereby granted') { throw "Missing license: $name" }
         [IO.File]::WriteAllText((Join-Path $media "$name-LICENSE.txt"), $license)
     }
     $recovery = Join-Path $stage 'recovery'
     [void][IO.Directory]::CreateDirectory($recovery)
-    $previous = [regex]::Matches($source, "(?m)^    '((?:local-dsh-harness-enhanced|dsh-toolbox-enhanced|dsh-windows-mcp|dsh-subscriptions-enhanced)-[0-9.]+\.tgz)' = @\((\d+), '([0-9a-f]{64})'\)")
-    if ($previous.Count -ne 10) { throw 'Recheck the approved office recovery list.' }
+    $previous = [regex]::Matches($source, "(?m)^    '((?:local-dsh-harness-enhanced|dsh-toolbox-enhanced|dsh-windows-mcp|dsh-subscriptions-enhanced|dsh-toolbox-ui|dshmarket)-[0-9.]+\.tgz)' = @\((\d+), '([0-9a-f]{64})'\)")
+    if ($previous.Count -ne 15) { throw 'Recheck the approved office recovery list.' }
     foreach ($m in $previous) {
         $asset = $m.Groups[1].Value
         $file = Join-Path $recovery $asset

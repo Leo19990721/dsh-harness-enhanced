@@ -86,6 +86,14 @@ function Get-DesktopInstallDir([string]$RequestedDir) {
     throw '找不到 DeepSeek Harness Desktop。若已安装到自定义位置，请用 -DesktopInstallDir 指定软件目录，不要指定 profile 目录。'
 }
 
+function Assert-OfficeDesktop([string]$DesktopRoot) {
+    # ProductVersion drops the prerelease suffix. Use the Windows file version instead.
+    $version = (Get-Item -LiteralPath (Join-Path $DesktopRoot 'DeepSeek Harness.exe')).VersionInfo.FileVersion
+    if ($version -cne '0.3.0-rc.4') {
+        throw "本办公包仅面向 Desktop 0.3.0-rc.4，检测到 [$version]。未安装，请保留现有环境；旧版入口见 office-setup.md。"
+    }
+}
+
 function Assert-DesktopClosed {
     if (Get-Process -Name 'DeepSeek Harness' -ErrorAction SilentlyContinue) {
         throw 'Desktop 仍在运行。请从右下角托盘彻底退出 Desktop，再重跑脚本。'

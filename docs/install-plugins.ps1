@@ -39,19 +39,19 @@ $requiredCommunity = @('dsh-toolbox-ui')
 $bundles = @(
     @{
         Repo = 'dsh-harness-enhanced'
-        Version = '0.1.25'
-        Asset = 'local-dsh-harness-enhanced-0.1.25.tgz'
+        Version = '0.1.35'
+        Asset = 'local-dsh-harness-enhanced-0.1.35.tgz'
         Name = '@local/dsh-harness-enhanced'
-        ExpectedSize = 147717
-        ExpectedHash = '167554b5074b2626bf07a3c713ed1ad925ced242485dd152caf2b2e846ffde59'
+        ExpectedSize = 185492
+        ExpectedHash = 'c094ef5a557f0a1df01479305698a63dd99aa274814962ed19e855f674d7fe4c'
     }
     @{
         Repo = 'dsh-toolbox-enhanced'
-        Version = '0.1.10'
-        Asset = 'dsh-toolbox-enhanced-0.1.10.tgz'
+        Version = '0.1.11'
+        Asset = 'dsh-toolbox-enhanced-0.1.11.tgz'
         Name = '@local/dsh-toolbox-enhanced'
-        ExpectedSize = 27771
-        ExpectedHash = 'd2708f5714e6d807e8d6f02433bcf09ca6b36747ed684c1af0e2e13f79f25671'
+        ExpectedSize = 39303
+        ExpectedHash = 'fc1a6e357f577c6f1cea38ae97a78aa8ae62a8318ddb23506dad29079397146c'
     }
     @{
         Repo = 'dsh-windows-mcp-enhanced'
@@ -63,11 +63,11 @@ $bundles = @(
     }
     @{
         Repo = 'dsh-plugin-subscriptions-enhanced'
-        Version = '0.4.46'
-        Asset = 'dsh-subscriptions-enhanced-0.4.46.tgz'
+        Version = '0.4.51'
+        Asset = 'dsh-subscriptions-enhanced-0.4.51.tgz'
         Name = 'dsh-subscriptions-enhanced'
-        ExpectedSize = 373666
-        ExpectedHash = 'a63a238ea78e563c2a2a04d05c8b97d796c99d91c05adca6a8bdb3e5433e5617'
+        ExpectedSize = 389411
+        ExpectedHash = 'b936f5c210762630b668cc6b9b94f54a2946ae24e870a7670d3e067bf3e544aa'
     }
 )
 if ($Profile -eq 'full') {
@@ -91,12 +91,17 @@ $knownReleases = @{
     'local-dsh-harness-enhanced-0.1.22.tgz' = @(143043, 'db0d20e017d53c1a8a60b52bb02e4efdff5e8eb1579232a58dfa7716e47b47bd')
     'local-dsh-harness-enhanced-0.1.23.tgz' = @(146552, 'a671f467c18c8cd205c1a55cdabf6fb3f3767b2caa485d931de05171772599f5')
     'local-dsh-harness-enhanced-0.1.24.tgz' = @(148364, '8bbcc80f7c26c283f2b0e5f9018e8c1c9d3f9b0c36f2849659ff9856f449279d')
+    'local-dsh-harness-enhanced-0.1.25.tgz' = @(147717, '167554b5074b2626bf07a3c713ed1ad925ced242485dd152caf2b2e846ffde59')
     'dsh-toolbox-enhanced-0.1.9.tgz' = @(25893, '2810b117294963ba2ba603efa55f53b2208a95b43bfdbe278b5329d1ed711274')
+    'dsh-toolbox-enhanced-0.1.10.tgz' = @(27771, 'd2708f5714e6d807e8d6f02433bcf09ca6b36747ed684c1af0e2e13f79f25671')
     'dsh-windows-mcp-0.2.21.tgz' = @(116722, '2402b5323036c44d216936b6e268bf663d7c20e472207d446f83a38eb0ed6c32')
     'dsh-windows-mcp-0.2.22.tgz' = @(118577, '74dc02cb20896a9390ab52233e390577319a71dde2ac297c6b5e058395f0046c')
     'dsh-subscriptions-enhanced-0.4.39.tgz' = @(368003, '835448318918473061d2f51811d74765537cca651ee1cad0d40b1fd73f6a3b41')
     'dsh-subscriptions-enhanced-0.4.40.tgz' = @(360366, 'e4cf0e3bd62ff02a84b59e10b74a496057cc5e33c9e3a9e4add0e499c84fa52b')
     'dsh-subscriptions-enhanced-0.4.41.tgz' = @(368120, 'c8d92f0b8bf4398de35aeafa66027cfe65969733062d8df5dc47032e9c5423f8')
+    'dsh-subscriptions-enhanced-0.4.46.tgz' = @(373666, 'a63a238ea78e563c2a2a04d05c8b97d796c99d91c05adca6a8bdb3e5433e5617')
+    'dsh-toolbox-ui-1.16.1.tgz' = @(789103, 'd01b6dd64e896906c30f4dce51d3cfefc9866381cf892c111fb7808bb8f35c4e')
+    'dshmarket-1.88.1.tgz' = @(1224659, 'd25ee822a1b1bbd61ac153036ee58cb2a8c899785ed4259a2803e45d53a135e7')
     'dsh-remote-enhanced-0.1.18.tgz' = @(87575, 'e6711186756a984338984bc8c7caec05187d28035fc57f2baaf5b0c0a148402b')
     'dsh-remote-enhanced-0.1.19.tgz' = @(88963, 'b6dbcb914b429198d1d76237d177760c23fa88f76d2dd64d845a4afabc9ece69')
 }
@@ -396,32 +401,48 @@ function Restore-LockedRelease([hashtable]$Recovery, [hashtable]$State) {
     Write-Host "已补回校验通过的旧归档：$($release.Name)@$($release.Version)"
 }
 
-# Public npm release SHA-512, verified against registry.npmjs.org/dshmarket.
-$marketOldIntegrity = 'sha512-jBkZjn8RSrChyF7V/NOphru8uiaYXg85vhj+fG0LiUkoaWiCqs6p7WWhyzmFd7Quloo9NBZt5xaRcJh8TPoLLA=='
+# Only known public npm archives may be migrated, including prior office kits.
+$communityIntegrity = @{
+    'dshmarket@1.88.0' = 'sha512-jBkZjn8RSrChyF7V/NOphru8uiaYXg85vhj+fG0LiUkoaWiCqs6p7WWhyzmFd7Quloo9NBZt5xaRcJh8TPoLLA=='
+    'dshmarket@1.88.1' = 'sha512-OFog5T8jn+Nf8WjiLTBHBfR2QuIgLSOe1Opn3ywA8IeiquKKjNixdESzt9g6kxo5JD7MVYvD0efK9SdPpfUBsQ=='
+    'dsh-toolbox-ui@1.16.1' = 'sha512-2G0AzY/04+yA5qhe1HaYwJoh8rVO9/UBt1751+vs2T+6a30oT7/8I1vD0wnKacvobKdLL55gd3ogbchE0mcNAA=='
+}
 $toolboxUiRelease = @{
-    Name = 'dsh-toolbox-ui'; Version = '1.16.1'; Asset = 'dsh-toolbox-ui-1.16.1.tgz'
-    RegistryUrl = 'https://registry.npmjs.org/dsh-toolbox-ui/-/dsh-toolbox-ui-1.16.1.tgz'
-    ExpectedSize = 789103; ExpectedHash = 'd01b6dd64e896906c30f4dce51d3cfefc9866381cf892c111fb7808bb8f35c4e'
+    Name = 'dsh-toolbox-ui'; Version = '2.0.5'; Asset = 'dsh-toolbox-ui-2.0.5.tgz'
+    RegistryUrl = 'https://registry.npmjs.org/dsh-toolbox-ui/-/dsh-toolbox-ui-2.0.5.tgz'
+    ExpectedSize = 902722; ExpectedHash = '157ed10abc1488efe08d6adffa3665669922fccc10564f25692f6382e0e0bdfe'
 }
 $marketRelease = @{
-    Name = 'dshmarket'; Version = '1.88.1'; Asset = 'dshmarket-1.88.1.tgz'
-    RegistryUrl = 'https://registry.npmjs.org/dshmarket/-/dshmarket-1.88.1.tgz'
-    ExpectedSize = 1224659; ExpectedHash = 'd25ee822a1b1bbd61ac153036ee58cb2a8c899785ed4259a2803e45d53a135e7'
+    Name = 'dshmarket'; Version = '1.88.5'; Asset = 'dshmarket-1.88.5.tgz'
+    RegistryUrl = 'https://registry.npmjs.org/dshmarket/-/dshmarket-1.88.5.tgz'
+    ExpectedSize = 1249819; ExpectedHash = '512cc34168b2451c1ccd6380c1316b4b81192b3588b6237a91218b17e24eda82'
 }
-function Test-PublicMarket([hashtable]$State) {
-    if ($State.Source -and [IO.File]::Exists($State.Source)) {
-        $sha512 = (Get-FileHash -LiteralPath $State.Source -Algorithm SHA512).Hash
-        $bytes = [byte[]]::new(64)
-        for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = [Convert]::ToByte($sha512.Substring($i * 2, 2), 16) }
-        return (('sha512-' + [Convert]::ToBase64String($bytes)) -ceq $marketOldIntegrity)
+if ($Profile -eq 'full') {
+    # Keep the separate personal installation on its original pins.
+    $bundles[0] = Get-BundleRelease $bundles[0] '0.1.25'
+    $bundles[1] = Get-BundleRelease $bundles[1] '0.1.10'
+    $bundles[3] = Get-BundleRelease $bundles[3] '0.4.46'
+    $toolboxUiRelease = Get-BundleRelease $toolboxUiRelease '1.16.1'
+    $marketRelease = Get-BundleRelease $marketRelease '1.88.1'
+    foreach ($pin in $toolboxUiRelease,$marketRelease) { $pin.RegistryUrl = "https://registry.npmjs.org/$($pin.Name)/-/$($pin.Asset)" }
+}
+$communityReleases = @{ 'dsh-toolbox-ui' = $toolboxUiRelease; 'dshmarket' = $marketRelease }
+
+function Test-PublicCommunity([hashtable]$State) {
+    $version = $State.Installed.version
+    $key = "$($State.Installed.name)@$version"
+    $expected = $communityIntegrity[$key]
+    if (-not $expected) { return $false }
+    if ($State.Source) {
+        return ($State.Spec -cmatch '^file:' -and [IO.File]::Exists($State.Source) -and (Get-ArchiveIntegrity $State.Source) -ceq $expected)
     }
-    if ($State.Spec -notmatch '^\^?1\.88\.0$') { return $false }
+    if ($State.Spec -cnotmatch ('^\^?' + [regex]::Escape($version) + '$')) { return $false }
     $lock = Join-Path $profileDir 'pnpm-lock.yaml'
     if (-not [IO.File]::Exists($lock)) { return $false }
     # Confirm the registry package's resolved integrity under packages, not a same-name file/alias entry.
     $text = [IO.File]::ReadAllText($lock)
-    $entry = [regex]::Match($text, '(?m)^packages:\r?\n(?:[^\S\r\n]+[^\r\n]*\r?\n|\r?\n)*?^  ["'']?dshmarket@1\.88\.0["'']?:\r?\n(?<body>(?:^ {4,}[^\r\n]*\r?\n)*)')
-    return ($entry.Success -and $entry.Groups['body'].Value -cmatch ('\bintegrity:\s*' + [regex]::Escape($marketOldIntegrity) + '(?=[,}\s])'))
+    $entry = [regex]::Match($text, '(?m)^packages:\r?\n(?:[ \t][^\r\n]*\r?\n|\r?\n)*?^  ["'']?' + [regex]::Escape($key) + '["'']?:\r?\n    resolution: \{integrity: ([^,}\s]+)[,}]')
+    return ($entry.Success -and $entry.Groups[1].Value -ceq $expected)
 }
 
 function Get-PluginPlan([object]$Manifest, [bool]$ModernDesktop) {
@@ -436,15 +457,14 @@ function Get-PluginPlan([object]$Manifest, [bool]$ModernDesktop) {
     }
     foreach ($name in $community) {
         $state = Get-ProfilePlugin $Manifest $name
+        $target = $communityReleases[$name]
         if (-not $state.Spec -and -not $state.Installed -and -not $state.Enabled) {
             if ($SkipCommunityPlugins -and $name -in $requiredCommunity) {
                 throw "缺少已启用的 $name。请去掉 -SkipCommunityPlugins 后重跑。"
             }
             if (-not $SkipCommunityPlugins) {
-                if ($name -ceq 'dshmarket') {
-                    $pending += @{ Bundle = $marketRelease; State = $state }
-                } elseif ($name -ceq 'dsh-toolbox-ui') {
-                    $pending += @{ Bundle = $toolboxUiRelease; State = $state }
+                if ($target) {
+                    $pending += @{ Bundle = $target; State = $state }
                 } else { $missingCommunity += $name }
             }
         } elseif (-not $state.Spec -or -not $state.Installed -or $state.Broken -or $state.Temporary) {
@@ -453,11 +473,12 @@ function Get-PluginPlan([object]$Manifest, [bool]$ModernDesktop) {
             if (-not $SkipCommunityPlugins -or $name -in $requiredCommunity) {
                 $unresolved += "$name 已安装但未启用。无法区分主动停用和上次安装中断，已保留原状态；如需使用，请在 Desktop 插件管理核对并手动启用。"
             }
-        } elseif ($ModernDesktop -and $name -ceq 'dshmarket' -and $state.Installed.version -ceq '1.88.0') {
-            if ($SkipCommunityPlugins -or -not (Test-PublicMarket $state)) {
-                $unresolved += 'dshmarket@1.88.0 不兼容当前 Desktop。已保留：未核实其 npm 发布来源，或已指定 -SkipCommunityPlugins。请在 Desktop 插件管理核对后升级到 1.88.1 或更新版。'
+        } elseif (($Profile -eq 'office' -and $target -and (Compare-BundleVersion $state.Installed.version $target.Version) -lt 0) -or
+            ($ModernDesktop -and $name -ceq 'dshmarket' -and $state.Installed.version -ceq '1.88.0')) {
+            if ($SkipCommunityPlugins -or -not (Test-PublicCommunity $state)) {
+                $unresolved += "$name@$($state.Installed.version) 已保留：未核实 npm 发布来源，或已指定 -SkipCommunityPlugins。请在 Desktop 插件管理核对后升级到 $($target.Version) 或更新版。"
             } else {
-                $pending += @{ Bundle = $marketRelease; State = $state }
+                $pending += @{ Bundle = $target; State = $state }
             }
         } else {
             Write-Host "保留社区插件 $name@$($state.Installed.version) 及启用状态。"
@@ -564,7 +585,6 @@ function Assert-BundleInstallResult([object[]]$Items, [string[]]$NewCommunity) {
 function Invoke-OfficeInstallation {
     if ($PlanOnline) {
         if ($Install -or $SkipCommunityPlugins -or $Profile -ne 'office') { throw '在线规划只接受办公版，不得同时安装。' }
-        Assert-OfficeHome $dshHome
     }
     if (-not $Install -and -not $PlanOnline) {
         if ($SkipCommunityPlugins -or $DesktopInstallDir) { Write-Warning '只暂存插件包；-SkipCommunityPlugins 和 -DesktopInstallDir 仅在 -Install 时生效。' }
@@ -573,12 +593,16 @@ function Invoke-OfficeInstallation {
         return
     }
 
+    $desktopRoot = Get-DesktopInstallDir $DesktopInstallDir
+    if ($Profile -eq 'office') {
+        Assert-OfficeHome $dshHome
+        Assert-OfficeDesktop $desktopRoot
+    }
     $patch = Get-DesktopPatchPath $dshHome -ReadOnly
     $profileDir = Split-Path -Parent $patch
     $profileManifestPath = Join-Path $profileDir 'package.json'
     $manifestStamp = (Get-FileHash -LiteralPath $profileManifestPath -Algorithm SHA256).Hash
     $manifest = Read-PluginJson $profileManifestPath
-    $desktopRoot = Get-DesktopInstallDir $DesktopInstallDir
     $desktopVersion = (Get-Item -LiteralPath (Join-Path $desktopRoot 'DeepSeek Harness.exe')).VersionInfo.FileVersion
     $modernDesktop = $desktopVersion -match '^\d+\.\d+\.\d+(?:[-+.]|$)' -and
         (Compare-BundleVersion $Matches[0].TrimEnd('-', '+', '.') '0.3.0') -ge 0

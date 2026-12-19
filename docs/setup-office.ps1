@@ -5,6 +5,7 @@ param([string]$DesktopInstallDir)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'desktop-deploy-common.ps1')
 $desktop = Get-DesktopInstallDir $DesktopInstallDir
+Assert-OfficeDesktop $desktop
 $root = Get-DshHome
 $null = Get-DesktopPatchPath $root
 Assert-OfficeHome $root

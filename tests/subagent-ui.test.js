@@ -10,7 +10,30 @@ import {
   selectSubagentBranch,
   sameSubagentBranch,
 } from '../subagent-ui.js';
-import { registerSubagentUi } from '../subagent-ui-client.js';
+import { createSubagentClock, registerSubagentUi } from '../subagent-ui-client.js';
+
+test('running rows share a clock, pause when hidden and resume with wall time; the last unmount releases it', () => {
+  const timers = new Map(), doc = new EventTarget();
+  let time = 1000, next = 0;
+  const clock = createSubagentClock({
+    document: doc,
+    setInterval(fn, ms) { assert.equal(ms, 1000); timers.set(next, fn); return next++; },
+    clearInterval(id) { assert.ok(timers.delete(id)); },
+  }, () => time);
+  const visible = value => { doc.hidden = !value; doc.dispatchEvent(new Event('visibilitychange')); };
+  const a = [], b = [];
+  const first = clock.subscribe(() => a.push(clock.getSnapshot()));
+  const second = clock.subscribe(() => b.push(clock.getSnapshot()));
+  assert.equal(timers.size, 1);
+  time += 1000; for (const tick of timers.values()) tick();
+  visible(false); assert.equal(timers.size, 0);
+  first(); time += 45_000; visible(true);
+  assert.deepEqual(a, [1000, 2000]); assert.deepEqual(b, [2000, 47000]);
+  assert.equal(timers.size, 1); second(); assert.equal(timers.size, 0);
+  visible(false); visible(true); assert.equal(timers.size, 0);
+  visible(false); const last = clock.subscribe(() => {}); assert.equal(timers.size, 0);
+  visible(true); assert.equal(timers.size, 1); last(); assert.equal(timers.size, 0);
+});
 
 function createMemoryStorage() {
   const map = new Map();

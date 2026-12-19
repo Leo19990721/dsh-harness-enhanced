@@ -337,6 +337,43 @@ function heSubagentCatalogProgress(entries, summaries, t) {
   return parts.join(' · ');
 }
 
+// Only subscribe rows whose active duration actually advances. One clock per
+// plugin instance, even with several open branches or multiple catalog slots.
+export function createSubagentClock(view, readTime = Date.now) {
+  const listeners = new Set();
+  const doc = view.document;
+  let timer, now = readTime();
+  const tick = () => {
+    now = readTime();
+    for (const notify of listeners) notify();
+  };
+  const sync = () => {
+    if (timer !== undefined) view.clearInterval(timer);
+    timer = undefined;
+    if (!listeners.size || doc?.hidden) return;
+    timer = view.setInterval(tick, 1000);
+    tick();
+  };
+  return {
+    getSnapshot: () => now,
+    subscribe(notify) {
+      listeners.add(notify);
+      if (listeners.size === 1) {
+        doc?.addEventListener?.('visibilitychange', sync);
+        sync();
+      }
+      return () => {
+        if (!listeners.delete(notify) || listeners.size) return;
+        doc?.removeEventListener?.('visibilitychange', sync);
+        sync();
+      };
+    },
+  };
+}
+
+const heStaticSubscribe = () => () => {};
+const heStaticTime = () => 0;
+
 export function registerSubagentUi(ctx, React, ReactDOM, primitives, view = window) {
   if (!ctx?.slots || !ctx?.sessions || !ctx?.uiWorkspace || !ctx?.sidebarRight || !ctx?.locale) return;
   if (!React?.createElement || !ReactDOM?.createPortal || !primitives?.MenuSurface) return;
@@ -375,6 +412,7 @@ export function registerSubagentUi(ctx, React, ReactDOM, primitives, view = wind
   let storage = null;
   try { storage = view?.localStorage ?? null; } catch {}
   const archiveStore = createSubagentArchiveStore(storage);
+  const clock = createSubagentClock(view);
 
   let catalogStore = null;
   const catalogListeners = new Set();
@@ -459,7 +497,6 @@ export function registerSubagentUi(ctx, React, ReactDOM, primitives, view = wind
     expanded,
     level,
     reserveDisclosure,
-    now,
     isArchivedSection,
     openChild,
     openChildAside,
@@ -488,6 +525,8 @@ export function registerSubagentUi(ctx, React, ReactDOM, primitives, view = wind
 
     const completed = heSubagentCompletedEntry(entry, summary);
     const totalTokens = heSubagentTokenTotal(summary?.projectionValues?.tokenUsage);
+    const live = entry.activity === 'running' && summary?.projectionValues?.subagentTiming?.active != null;
+    const now = useSyncExternalStore(live ? clock.subscribe : heStaticSubscribe, live ? clock.getSnapshot : heStaticTime);
     const durationMs = heSubagentActivityDuration(summary, entry.activity, now);
     const tokenMetric = totalTokens === undefined ? undefined : t('tokens.total', { value: heSubagentFormatTokens(totalTokens, t) });
     const durationMetric = durationMs === undefined ? undefined : {
@@ -658,14 +697,6 @@ export function registerSubagentUi(ctx, React, ReactDOM, primitives, view = wind
     t,
   }) {
     const entries = entriesOverride ?? catalog.entries;
-    const [now, setNow] = useState(() => Date.now());
-    const running = entries.some(entry => entry.activity === 'running');
-    useEffect(() => {
-      if (!running) return undefined;
-      const timer = view.setInterval(() => setNow(Date.now()), 1e3);
-      return () => view.clearInterval(timer);
-    }, [running]);
-
     const emptyLoading = !entriesOverride && catalog.state === 'loading' && entries.length === 0;
     const reserveDisclosure = entries.some(entry => heSubagentCanExpand(entry, catalogs, summaries));
 
@@ -698,7 +729,6 @@ export function registerSubagentUi(ctx, React, ReactDOM, primitives, view = wind
         expanded,
         level,
         reserveDisclosure,
-        now,
         isArchivedSection,
         openChild,
         openChildAside,

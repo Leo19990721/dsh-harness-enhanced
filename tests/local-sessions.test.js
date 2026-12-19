@@ -380,6 +380,24 @@ test('H4: truncateUtf8Safe, boundRecordForBudget, and local_read_session strictl
   assert.deepEqual(res.nextCursor, { throughSeq: 17, beforeSeq: res.records[0].event.seq });
 });
 
+test('long pages only serialize the retained suffix and one boundary record, keeping the exact page cursor', async () => {
+  const h = createHarness();
+  const caller = h.addAgent(makeAgent('sess-caller'));
+  h.addAgent(makeAgent('sess-peer'));
+  h.addWorkspace('ws-a', 'D:\\repo-a', 'Repo A', ['sess-caller', 'sess-peer']);
+  let reads = 0;
+  const text = '汉'.repeat(4000);
+  const records = Array.from({ length: 500 }, (_, seq) => ({ type: 'event', event: {
+    type: 'tool/result', seq, get data() { reads++; return { text }; },
+  } }));
+  h.eventsBySession.set('sess-peer', () => ({ records, hasMore: false, cursor: 499 }));
+  const exec = { agent: caller, callId: 'suffix', signal: new AbortController().signal };
+  const result = await h.runtime.executeReadSession({ workspaceId: 'ws-a', sessionId: 'sess-peer' }, exec);
+  assert.equal(reads, 5);
+  assert.deepEqual(result.records.map(row => row.event.seq), [496, 497, 498, 499]);
+  assert.deepEqual(result.nextCursor, { throughSeq: 499, beforeSeq: 496 });
+});
+
 test('M7 + guardrails: blocks dead/subagent/self/archived/upgrade-receipt AND schedule/goal/webhook automated turns even in danger-full-access', async () => {
   const h = createHarness({ archivedSessionIds: ['sess-archived'] });
   const caller = h.addAgent(makeAgent('sess-caller', { sandboxMode: 'danger-full-access' }));

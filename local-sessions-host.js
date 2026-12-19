@@ -745,20 +745,18 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
     ]);
 
     const rawRecords = Array.isArray(page?.records) ? page.records : [];
-    const bounded = rawRecords.map(rec => boundRecordForBudget(rec, MAX_READ_RECORD_BYTES));
-
-    // Keep the newest suffix within MAX_READ_TOTAL_BYTES (always at least 1 record if non-empty).
+    // Work backwards: large discarded tool payloads never need to be stringified.
+    const keptRecords = [];
     let totalBytes = 2; // '[]'
-    let keepFrom = bounded.length;
-    for (let i = bounded.length - 1; i >= 0; i--) {
-      const needed = bounded[i].bytes + (keepFrom < bounded.length ? 1 : 0);
-      if (keepFrom < bounded.length && totalBytes + needed > MAX_READ_TOTAL_BYTES) break;
+    for (let i = rawRecords.length - 1; i >= 0; i--) {
+      const { bytes, record } = boundRecordForBudget(rawRecords[i], MAX_READ_RECORD_BYTES);
+      const needed = bytes + (keptRecords.length ? 1 : 0);
+      if (keptRecords.length && totalBytes + needed > MAX_READ_TOTAL_BYTES) break;
       totalBytes += needed;
-      keepFrom = i;
+      keptRecords.push(record);
     }
-
-    const keptRecords = bounded.slice(keepFrom).map(item => item.record);
-    const droppedByBudget = keepFrom > 0;
+    keptRecords.reverse();
+    const droppedByBudget = keptRecords.length < rawRecords.length;
     const hasMore = Boolean(page?.hasMore || droppedByBudget);
     const pageCursor = Number.isSafeInteger(page?.cursor) ? page.cursor : state?.cursor;
     const firstKeptSeq = keptRecords.length > 0 ? seqOfRecord(keptRecords[0]) : undefined;

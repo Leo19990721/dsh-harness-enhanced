@@ -9,9 +9,20 @@ const sameRoute = (a, b) => a?.provider === b.provider && a?.model === b.model;
 const fail = (code, message) => ({ type: 'finish', reason: { kind: 'error', failure: { code, message } } });
 const toolTokens = tools => tools?.length ? Math.ceil(JSON.stringify(tools).length / 4) + 4 : 0;
 const managed = route => ['codex', 'fallback'].includes(contextOwner(route));
+// Transient diagnostics only; never persist prompts, estimated counts or cancellation text.
+const pendingPressure = new WeakMap();
+export function activePressure(session, id) {
+  const record = pendingPressure.get(session);
+  if (!record) return;
+  for (let i = session.seq - 1; i >= record.start; i--) {
+    const event = session.eventAt(i);
+    if (event?.type === 'compaction/end') return;
+    if (event?.type === 'compaction/start') return event.data.compactionId === id ? record.value : undefined;
+  }
+}
 
 /** Price the actual outbound transcript, before any replacement; use the native message estimator. */
-function price(ctx, llmApi, request, info, session) {
+export function price(ctx, llmApi, request, info, session) {
   const { toolHistory } = request;
   const projected = llmApi.projectToolUpdates(request.messages, request.tools, info?.toolUpdate, toolHistory);
   const messages = info?.inputModalities && !info.inputModalities.includes('image')
@@ -40,12 +51,21 @@ function price(ctx, llmApi, request, info, session) {
       visualTokens += priced.visualTokens;
       return { type: 'text', text: priced.text };
     });
-    prices.set(message.id, ctx.tokenMeter.estimateMessage({ ...message, content }) + visualTokens);
+    // The subscription Codex Responses adapter omits plain assistant reasoning.
+    // Do not infer that contract for GPT relays, or change the replay sent to
+    // the summary engine. A reasoning-only reply emits no message framing.
+    const estimate = blocks => ctx.tokenMeter.estimateMessage({ ...message, content: blocks }) + visualTokens;
+    if (request.provider === 'codex' && message.role === 'assistant' && content.some(block => block.type === 'reasoning')) {
+      const visible = content.filter(block => block.type !== 'reasoning');
+      prices.set(message.id, { tokens: visible.length ? estimate(visible) : 0, summaryTokens: estimate(content) });
+    } else {
+      prices.set(message.id, { tokens: estimate(content) });
+    }
   }
   const rows = session.surface.nodes.map(seq => {
     const event = session.eventAt(seq);
     const message = session.deriveEventMessage(event);
-    return { seq, event, message, tokens: prices.get(message?.id) ?? 0 };
+    return { seq, event, message, ...(prices.get(message?.id) ?? { tokens: 0 }) };
   });
   const tools = toolTokens(projected.tools);
   const system = rows.reduce((total, row) => total + (row.event.type === 'system/message' ? row.tokens : 0), 0);
@@ -323,7 +343,14 @@ export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionA
       }
       signal.throwIfAborted();
       const generation = session.surface.contentGeneration;
-      const compact = () => (source?.engine ?? engine).compactRegion(selection.start, selection.end, agent, signal);
+      const compact = async () => {
+        const value = { model: request.model, switching: !!switchSource, overflow,
+          tokens: switchSource ? total - currentView.tools - currentView.system : total,
+          threshold: currentView.threshold, window: currentView.window, part: pass + 1 };
+        pendingPressure.set(session, { start: session.seq, value });
+        try { return await (source?.engine ?? engine).compactRegion(selection.start, selection.end, agent, signal); }
+        finally { pendingPressure.delete(session); }
+      };
       try {
         await compact();
       } catch (error) {

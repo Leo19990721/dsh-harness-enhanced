@@ -11,6 +11,8 @@ import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { failureProof } from '../../failure-proof.js';
 import { recoverFailedText } from '../../failed-message.js';
+import { previewSwitch, registerContextHost } from '../../context-host.js';
+import { activePressure } from '../../compaction.js';
 
 const root = resolve(process.argv[2]);
 const require = createRequire(join(root, 'package.json'));
@@ -2497,7 +2499,29 @@ test('Scenario B: antigravity (1M) ~500K switches to codex (272K) with single pr
 
   agyAdapter.setReportContextWindow(true);
   agent.model.select({ provider: 'codex', model: ASTRA });
+  const beforePreview = agent.session.seq;
+  let api;
+  registerContextHost({ inject(keys, install) { install({ agents: ctx.agents, llm: ctx.llm, tokenMeter: ctx.tokenMeter,
+    connection: { fetch: { register(spec) { api = spec; } } }, effect(fn) { t.after(fn()); } }); } });
+  const readContext = async (suffix = '') => api.fetch(new Request(`http://localhost${api.path}?sessionId=${agent.id}${suffix}`));
+  const estimate = await previewSwitch(ctx, agent, llm, new AbortController().signal);
+  assert.deepEqual(await (await readContext()).json(), estimate);
+  assert.equal(agent.session.seq, beforePreview);
+  assert.equal(estimate.threshold, CODEX_LINE);
+  assert.ok(estimate.tokens >= 500_000);
+  assert.equal(codexAdapter.ordinary.length + agyAdapter.summaries.length, 0);
+  let pressure, attemptId;
+  agyAdapter.onSummary = async () => {
+    attemptId = events(agent.session, 'compaction/start').at(-1).data.compactionId;
+    pressure = activePressure(ctx.agents.get(agent.id).session, attemptId);
+    assert.deepEqual(await (await readContext('&compactionId=' + attemptId)).json(), pressure);
+    assert.equal(activePressure(agent.session, 'other-attempt'), undefined);
+  };
   const id = await send(ctx, agent, 'continue seamlessly on codex');
+  assert.deepEqual(pressure, { ...estimate, switching: true, overflow: false, part: 1 });
+  assert.equal(activePressure(agent.session, attemptId), undefined);
+  assert.equal((await readContext('&compactionId=' + attemptId)).status, 204);
+  assert.equal((await readContext()).status, 204);
   assert.equal(codeOf(agent.session), undefined);
   assert.equal(agyAdapter.summaries.length, 1);
   assert.equal(agyAdapter.summaries[0].provider, 'antigravity');

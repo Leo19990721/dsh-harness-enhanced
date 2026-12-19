@@ -86,7 +86,7 @@ test('the generated module registers only the known turn-tail extension and keep
     slots, effect,
     inject(keys, mount) {
       if (keys.includes('contextMenus') || keys.includes('uiWorkspace') || keys.includes('uiSession')
-        || keys.join(',') === 'slots,locale,sessions') return;
+        || keys.join(',') === 'slots,locale,sessions' || keys.join(',') === 'slots,locale,sessions,connection') return;
       assert.deepEqual([...keys], ['slots', 'locale', 'layout', 'sessions', 'conversation', 'connection']);
       mount({ slots, effect, connection: { isLoopback: true } });
     },

@@ -219,6 +219,12 @@ export function trimToolContent(content) {
   return remaining < size ? output : null;
 }
 
+// The summary engine still receives the original blocks. A smaller destination
+// estimate must not buy extra room in a same-route or model-switch replay.
+function replayTokens(row, message) {
+  return Math.max(row.priced ?? row.tokens, row.summaryTokens ?? 0) + Math.ceil(summaryEvidence(message).length / 4);
+}
+
 /** Find the shallowest balanced prefix that meets the target, or a useful deeper cut. */
 export function choosePrefix(rows, { start, stop, total, target, ceiling, minimumGain, summaryCap = SUMMARY_CAP, summaryBudget, auxiliaryBase, warmRows, warmThrough, balancedAfter, preferExchange = true }) {
   let removed = 0;
@@ -227,7 +233,7 @@ export function choosePrefix(rows, { start, stop, total, target, ceiling, minimu
   let bestWarm;
   for (let i = start; i < stop; i++) {
     removed += rows[i].priced ?? rows[i].tokens;
-    replayed += (warmRows[i].priced ?? warmRows[i].tokens) + Math.ceil(summaryEvidence(rows[i].message).length / 4);
+    replayed += replayTokens(warmRows[i], rows[i].message);
     if (replayed > summaryBudget) break;
     const remaining = total - removed + summaryCap + CHECKPOINT_MARGIN;
     if (remaining >= total - minimumGain || remaining > ceiling || !balancedAfter(rows[i].seq)) continue;
@@ -260,7 +266,7 @@ export function chooseChunkPrefix(rows, { start, stop, summaryCap = SUMMARY_CAP,
   let deepest;
   for (let i = start; i < stop; i++) {
     removed += rows[i].tokens;
-    replayed += (warmRows[i].priced ?? warmRows[i].tokens) + Math.ceil(summaryEvidence(rows[i].message).length / 4);
+    replayed += replayTokens(warmRows[i], rows[i].message);
     if (replayed > summaryBudget) break;
     if (removed <= minRemoved || !balancedAfter(rows[i].seq)) continue;
     deepest = { start: rows[start].seq, end: rows[i].seq };

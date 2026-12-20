@@ -38,6 +38,8 @@ function setup({ cold = false, meta, revision = 'r1', header = HEADER, getEvents
   };
   apply({ inject(keys, register) {
     if (keys.includes('webServer') || keys.includes('pluginManager') || keys.includes('sessionProjections') || keys.includes('tokenMeter')) return;
+    if (keys.includes('profileContext') && keys.includes('jobs')) return;
+    if (keys.includes('sessionData')) { assert.deepEqual(keys, ['sessionData', 'sessionPersistence']); return; }
     assert.deepEqual(keys, ['connection', 'sessions', 'sessionQuery']);
     if (hasServices) register(scope);
   } });

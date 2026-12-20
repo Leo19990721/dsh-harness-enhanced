@@ -1,0 +1,328 @@
+import { createReadStream } from 'node:fs';
+import { mkdir, open, lstat, readFile, realpath, rename, utimes, unlink } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { basename, dirname, join } from 'node:path';
+import { promisify, isDeepStrictEqual } from 'node:util';
+import { constants, createZstdDecompress, zstdCompress, zstdDecompress } from 'node:zlib';
+import { createInterface } from 'node:readline';
+import { execFile } from 'node:child_process';
+import { setTimeout as wait } from 'node:timers/promises';
+
+const DAY = 86400000;
+const ID = /^(?:session-)?[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+const compress = promisify(zstdCompress);
+const decompress = promisify(zstdDecompress);
+const readOnlyTools = new Set(['read', 'grep', 'ops_read_files', 'ops_inspect_local_file', 'ops_grep']);
+const limits = { maxOutputLength: 64 * 1024 * 1024 };
+const settings = { params: { [constants.ZSTD_c_checksumFlag]: 1, [constants.ZSTD_c_compressionLevel]: 6 } };
+
+// Read only settlement receipts from the parent, never open a live Session or
+// collect the parent log in memory. Queued but undelivered inbox items do not count.
+async function receipts(path, signal) {
+  const result = new Map();
+  const input = createReadStream(path, { signal });
+  const stream = createZstdDecompress();
+  input.on('error', err => stream.destroy(err));
+  const lines = createInterface({ input: input.pipe(stream), crlfDelay: Infinity });
+  try {
+    for await (const line of lines) {
+      if (!line.includes('subagent-settled')) continue;
+      const entry = JSON.parse(line);
+      const src = entry.data?.source;
+      if (entry.type === 'user/message' && src?.kind === 'subagent-settled') {
+        result.set(src.senderSessionId, entry.time);
+      }
+    }
+  } finally { lines.close(); input.destroy(); stream.destroy(); }
+  return result;
+}
+
+// Preserve the complete inherited prefix, descriptor, all prompts and assistant
+// messages, write/command results, errors, attachments and explicit path lines.
+function brief(text) {
+  if (text.length < 2048) return text;
+  const paths = text.split(/\r?\n/).filter(line => /[\\/]|(?:^|\s)[^\s.]+\.[a-z0-9]{1,10}\b/i.test(line));
+  const shorter = '[DSH 历史清理已收起过期的文件读取或检索内容。需要时请重新读取原文件。]\n' + paths.join('\n');
+  return shorter.length < text.length / 2 ? shorter : text;
+}
+
+export function inspectChild(lines, header, delivered, now, trim) {
+  const calls = new Map(), jobs = new Set(), queues = { 'next-step': [], 'next-turn': [] };
+  let turn, end, descriptor = false, final = false, assignment = false, changed = 0;
+  const start = header.inheritedEventCount ?? 0;
+  if (!Number.isSafeInteger(start) || start < 0 || header.isSeeded !== (start > 0)) return;
+  for (let i = start; i < lines.length; i++) {
+    const e = JSON.parse(lines[i]), v = e.data;
+    if (e.seq !== i || !Number.isSafeInteger(e.time) || e.time > now - 7 * DAY) return;
+    switch (e.type) {
+      case 'subagent/descriptor':
+        if (descriptor) return;
+        descriptor = true;
+        break;
+      case 'subagent/catalog': return;
+      case 'agent/inbox/spliced': {
+        const list = queues[v.target], count = v.removedCount ?? 0;
+        if (!Array.isArray(list) || !Array.isArray(v.inserted) || !Number.isInteger(v.start)
+          || !Number.isInteger(count) || count < 0 || v.start < 0 || v.start + count > list.length) return;
+        list.splice(v.start, count, ...v.inserted);
+        break;
+      }
+      case 'turn/start':
+        if (turn !== undefined) return;
+        turn = v.turn; final = false;
+        break;
+      case 'user/message':
+        if (v.source?.kind === 'user' || v.source?.kind === 'agent-message') assignment = true;
+        break;
+      case 'assistant/message':
+        final = v.message?.content?.some(x => x.type === 'text' && x.text?.trim());
+        break;
+      case 'turn/end':
+        if (turn === undefined || turn !== v.turn) return;
+        turn = undefined;
+        end = v.reason?.kind === 'completed' ? e.time : undefined;
+        break;
+      case 'job/registered': jobs.add(v.jobId); break;
+      case 'job/settled': jobs.delete(v.jobId); break;
+      case 'tool/call': calls.set(v.callId, v.name); break;
+      case 'tool/result': {
+        const msg = v.message, tool = calls.get(msg.toolCallId);
+        calls.delete(msg.toolCallId);
+        if (!trim || !readOnlyTools.has(tool) || msg.isError !== false) break;
+        let altered = false;
+        for (const block of msg.content) {
+          if (block.type !== 'text' || typeof block.text !== 'string') continue;
+          const value = brief(block.text);
+          if (value !== block.text) { block.text = value; altered = true; }
+        }
+        if (altered) { lines[i] = JSON.stringify(e); changed++; }
+        break;
+      }
+    }
+  }
+  if (!descriptor || !assignment || !final || !end || turn !== undefined || jobs.size || calls.size
+    || queues['next-turn'].length || queues['next-step'].length || !Number.isSafeInteger(delivered)
+    || end > now - (trim ? 30 : 7) * DAY || delivered < end || delivered > now - (trim ? 30 : 7) * DAY
+    || JSON.parse(lines.at(-1)).type !== 'turn/end') return;
+  return { changed, end };
+}
+
+async function encode(bytes, h, delivered, now, trim, store, signal) {
+  const source = await decompress(bytes, limits);
+  const split = source.indexOf(10) + 1;
+  if (!split || source.at(-1) !== 10) return;
+  const head = source.subarray(0, split);
+  const meta = JSON.parse(head);
+  if (meta.type !== 'session' || meta.version !== 4 || meta.origin !== 'subagent'
+    || meta.id !== h.id || meta.parentSession !== h.parentSession || meta.createdAt !== h.createdAt) return;
+  const lines = source.toString('utf8', split, source.length - 1).split('\n');
+  // v4 stores the cut as an inherited end-seed marker, not a header field.
+  if (meta.isSeeded) {
+    meta.inheritedEventCount = lines.findLastIndex(line => {
+      if (!line.includes('session/end-seed')) return false;
+      const item = JSON.parse(line);
+      return item.type === 'session/end-seed' && item.data?.inherited === true;
+    });
+  }
+  const info = inspectChild(lines, meta, delivered, now, trim);
+  if (!info) return;
+  const body = info.changed ? Buffer.from(lines.join('\n') + '\n') : source.subarray(split);
+  const first = await compress(head, settings), rest = await compress(body, settings);
+  const output = Buffer.concat([first, rest]);
+  if (output.length >= bytes.length) return { output: bytes, changed: 0 };
+  if (!(await decompress(first, limits)).equals(head) || !(await decompress(rest, limits)).equals(body)) throw Error('roundtrip');
+  const before = await store.readZstdPrefix(bytes, signal);
+  if (before.tornTruncateTo != null || before.events.length !== lines.length || !isDeepStrictEqual(before.meta, h)
+    || before.inheritedEventCount !== (meta.inheritedEventCount ?? 0)) throw Error('native-source');
+  const parsed = await store.readZstdPrefix(output, signal);
+  if (parsed.tornTruncateTo != null || !isDeepStrictEqual(parsed.meta, h)
+    || parsed.events.length !== lines.length || parsed.inheritedEventCount !== (meta.inheritedEventCount ?? 0)) throw Error('native-read');
+  return { output, changed: info.changed };
+}
+
+const fileName = 'session.v4.jsonl.zstd';
+async function checkedPath(root, row) {
+  const path = row.location?.path;
+  if (!path || row.location.kind !== 'jsonl' || row.formatStatus !== 'current'
+    || basename(path) !== fileName || basename(dirname(path)) !== row.header.id
+    || dirname(dirname(dirname(path))) !== root || await realpath(path) !== path) return;
+  const stat = await lstat(path);
+  if (stat.isFile() && stat.nlink === 1 && stat.size === row.sizeBytes) return { path, stat };
+}
+
+async function save(file, bytes) {
+  const handle = await open(file, 'wx', 0o600);
+  try { await handle.writeFile(bytes); await handle.sync(); } finally { await handle.close(); }
+}
+
+async function atomicJson(file, data) {
+  const temp = file + '.' + randomUUID() + '.tmp';
+  await save(temp, JSON.stringify(data, null, 2));
+  await rename(temp, file);
+}
+
+// Only our own new batch of verified copies can go to the Recycle Bin. If
+// Windows refuses, leave the originals in the recovery directory for review.
+async function recycle(dir) {
+  const script = [
+    "$ErrorActionPreference='Stop'",
+    'Add-Type -AssemblyName Microsoft.VisualBasic',
+    '$dir=$env:DSH_RETENTION_BACKUP',
+    "if ((Split-Path -Leaf $dir) -notmatch '^originals-[0-9a-f-]{36}$' -or (Get-Item -LiteralPath $dir).Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {throw 'bad backup'}",
+    'foreach ($item in Get-ChildItem -Force -LiteralPath $dir) { if ($item.PSIsContainer -or $item.LinkType -or $item.Name -notmatch "^(session-)?[0-9a-f-]{36}[.]jsonl[.]zstd$") {throw "bad content"} }',
+    '[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($dir,[Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs,[Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin)',
+  ].join('\n');
+  await promisify(execFile)(join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
+    ['-NoProfile', '-NonInteractive', '-Command', script],
+    { windowsHide: true, timeout: 60000, env: { ...process.env, DSH_RETENTION_BACKUP: dir } });
+}
+
+function protectedNow(get, id, parent) {
+  const agents = get('agents'), registry = get('workspaceRegistry');
+  return get('sessions').get(id) != null || agents.get(id) != null
+    || agents.get(parent)?.status === 'running' || registry.pinnedSessionIds.includes(id)
+    || get('jobs').list(id).some(j => ['running', 'stopping'].includes(j.status))
+    || !!get('sessionPersistence').tracker?.writers?.has(id);
+}
+
+async function publish({ store, row, file, original, output, recovery, guarded, signal }) {
+  const h = row.header;
+  const lease = await store.acquireLease(h.id, h.cwd, dirname(file.path));
+  try {
+    const current = await lstat(file.path);
+    if (guarded() || current.nlink !== 1 || current.ino !== file.stat.ino || await realpath(file.path) !== file.path
+      || current.mtimeMs !== file.stat.mtimeMs || !(await readFile(file.path)).equals(original)) return false;
+    const tmp = file.path + '.' + randomUUID() + '.tmp';
+    const backup = join(recovery, h.id + '.jsonl.zstd');
+    await mkdir(recovery, { recursive: true, mode: 0o700 });
+    await save(backup, original);
+    if (!(await readFile(backup)).equals(original)) throw Error('backup');
+    await save(tmp, output);
+    try {
+      if (!(await readFile(tmp)).equals(output)) throw Error('staging');
+      await utimes(tmp, current.atime, current.mtime);
+      signal.throwIfAborted();
+      if (guarded()) return false;
+      await rename(tmp, file.path);
+      store.coldLogMemo?.delete(h.id);
+      return true;
+    } finally { await unlink(tmp).catch(() => {}); }
+  } finally { await lease.release(); }
+}
+
+// One scan at a time. Parent IDs come from the native listing and are read only.
+// Keep just the file identity and policy stage so the next scan ignores unchanged work.
+export async function collect({ get, dir, signal, now = Date.now(), preview = false, trash = recycle, pause = 20 }) {
+  const store = get('sessionPersistence');
+  const root = await realpath(store.root);
+  const index = join(dir, 'archive.json');
+  const previous = await readFile(index, 'utf8').then(JSON.parse, err => {
+    if (err.code !== 'ENOENT') throw err;
+    return {};
+  });
+  const rows = await store.list({ signal });
+  const protectedIds = new Set(rows.map(r => r.header.parentSession).filter(Boolean));
+  const catalog = await get('schedule').catalog();
+  if (!Array.isArray(catalog)) throw Error('schedule');
+  const schedule = JSON.stringify(catalog);
+  const parents = new Map(rows.filter(r => r.header.origin === undefined && r.header.version === 4)
+    .map(r => [r.header.id, r]));
+  const queue = new Map(), archived = {};
+  const recovery = join(dir, 'originals-' + randomUUID());
+  const result = { checked: 0, eligible: 0, rewritten: 0, summarized: 0, removedBlocks: 0, savedBytes: 0,
+    skipped: 0, errors: 0, oversized: 0, recovery: null };
+  for (const row of rows) {
+    signal.throwIfAborted();
+    const h = row.header;
+    if (h.origin !== 'subagent' || h.version !== 4 || !ID.test(h.id) || !ID.test(h.parentSession)
+      || !parents.has(h.parentSession) || protectedIds.has(h.id) || h.delegationDepth !== 1) continue;
+    result.checked++;
+    try {
+      const file = await checkedPath(root, row);
+      if (!file || file.stat.mtimeMs > now - 7 * DAY || schedule.includes(h.id) || protectedNow(get, h.id, h.parentSession)) continue;
+      const trim = file.stat.mtimeMs <= now - 30 * DAY;
+      const old = previous[h.id];
+      if (old && old.size === file.stat.size && old.modified === file.stat.mtimeMs && old.trim === trim
+        && old.ino === String(file.stat.ino)) { archived[h.id] = old; continue; }
+      if (!queue.has(h.parentSession)) queue.set(h.parentSession, []);
+      queue.get(h.parentSession).push({ row, file, trim });
+    } catch { result.errors++; }
+  }
+  for (const [parent, group] of queue) {
+    signal.throwIfAborted();
+    let proof;
+    try {
+      const src = await checkedPath(root, parents.get(parent));
+      if (!src) { result.skipped += group.length; continue; }
+      proof = await receipts(src.path, signal);
+    } catch { result.errors++; continue; }
+    for (const { row, file, trim } of group) {
+      if (pause) await wait(pause, undefined, { signal });
+      signal.throwIfAborted();
+      const id = row.header.id;
+      const guarded = () => protectedNow(get, id, parent);
+      try {
+        if (!proof.has(id) || guarded()) { result.skipped++; continue; }
+        const original = await readFile(file.path);
+        const candidate = await encode(original, row.header, proof.get(id), now, trim, store, signal);
+        if (!candidate) { result.skipped++; continue; }
+        result.eligible++;
+        const { output, changed } = candidate;
+        if (output !== original) {
+          if (!preview && !await publish({ store, row, file, original, output, recovery, guarded, signal })) {
+            result.skipped++; continue;
+          }
+          result.savedBytes += original.length - output.length;
+          result.rewritten++;
+          if (changed) { result.summarized++; result.removedBlocks += changed; }
+        }
+        const after = await lstat(file.path);
+        archived[id] = { trim, modified: after.mtimeMs, size: after.size, ino: String(after.ino), changed };
+      } catch (e) {
+        if (e.code === 'ERR_BUFFER_TOO_LARGE') result.oversized++;
+        else result.errors++;
+      }
+    }
+  }
+  signal.throwIfAborted();
+  if (!preview) {
+    await atomicJson(index, archived);
+    if (result.rewritten) {
+      try { await trash(recovery); } catch { result.recovery = basename(recovery); }
+    }
+  }
+  return { ...result, archived: Object.keys(archived).length };
+}
+
+export function registerRetention(ctx) {
+  ctx.inject(['profileContext', 'sessionPersistence', 'sessions', 'agents', 'workspaceRegistry', 'schedule', 'jobs'], scope => {
+    const get = name => scope.get(name);
+    const store = get('sessionPersistence');
+    if (process.platform !== 'win32' || store?.constructor?.name !== 'JsonlSessionPersistence'
+      || store.compression !== 'zstd' || store.generationFormat?.currentVersion !== 4
+      || typeof store.acquireLease !== 'function' || typeof store.readZstdPrefix !== 'function') return;
+    const dir = join(get('profileContext').dir, 'plugin-data', 'harness-enhanced', 'subagent-retention');
+    scope.effect(() => {
+      const controller = new AbortController();
+      let timer;
+      const run = async () => {
+        const started = Date.now();
+        try {
+          await mkdir(dir, { recursive: true, mode: 0o700 });
+          const report = { pid: process.pid, started };
+          const write = data => atomicJson(join(dir, 'status.json'), { ...report, ...data });
+          await write({ state: 'running' });
+          try {
+            const summary = await collect({ get, dir, signal: controller.signal });
+            await write({ state: 'complete', completed: Date.now(), ...summary });
+          } catch (err) {
+            await write({ state: controller.signal.aborted ? 'stopped' : 'failed', code: err.code ?? err.name });
+          }
+        } catch { scope.logger.warn('Subagent archive status unavailable'); }
+        if (!controller.signal.aborted) timer = setTimeout(run, DAY);
+      };
+      timer = setTimeout(run, 30000);
+      return () => { controller.abort(); clearTimeout(timer); };
+    }, 'harness-enhanced: archive completed local subagents');
+  });
+}

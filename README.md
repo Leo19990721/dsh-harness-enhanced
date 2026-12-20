@@ -1,5 +1,13 @@
 # Harness Enhanced
 
+## 长会话里的子代理
+
+从 `0.1.38` 起，`subagent_fork` 复制大段历史时，每批最多处理 1024 条记录。多个大分支依次创建，创建完成后可并行工作。你可以继续在原会话里使用 `subagent` 和 `subagent_fork`。
+
+Windows Desktop 使用 v4 JSONL/Zstd 存储时，插件启动约 30 秒后自动检查，之后每天检查一次。只处理已完成、结果已送达主会话且长期未使用的直属子代理。满 7 天可无损重压缩，满 30 天可精简部分过长的文件读取和检索输出。主会话历史保持原样。
+
+处理前插件会保留原件，处理成功后把备份移入 Windows 回收站。运行结果见当前配置目录下的 `plugin-data/harness-enhanced/subagent-retention/status.json`。
+
 ## 当前模型的两小时统计
 
 从 `0.1.35` 起，两个弹窗均按本会话当前选中的提供商和模型统计，切换后无需发消息。切回时恢复最近两小时内的样本；没有可计算的数据时显示 `—`。原有累计行不变。
@@ -39,7 +47,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 `-ExecutionPolicy Bypass` 只作用于这次子进程，便于运行刚下载的脚本，不改系统策略。去掉 `-Install` 只下载并校验 `.tgz`；包存放在 `%USERPROFILE%\.dsh\plugin-packages`，安装后请保留。浏览器配置、桌控初始化和验收见[办公部署手册](docs/office-setup.md)；已有办公环境请用[增量更新指南](docs/office-update.md)，避免降级。
 
-只装本仓库的 Harness Enhanced 时，从 [v0.1.35 Release](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/v0.1.35) 下载 `local-dsh-harness-enhanced-0.1.35.tgz`（不要选 Source code），核对同名 `.sha256` 后在「插件 → 添加插件」粘贴该 `.tgz` 的绝对路径。
+只装本仓库的 Harness Enhanced 时，从 [v0.1.38 Release](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/v0.1.38) 下载 `local-dsh-harness-enhanced-0.1.38.tgz`（不要选 Source code），核对同名 `.sha256` 后在「插件 → 添加插件」粘贴该 `.tgz` 的绝对路径。
 
 [办公版规则](docs/office-AGENTS.md)按需采用，用[更新脚本](docs/update-office-rules.ps1)管理公共区块。个人写作习惯、称呼和本机专属要求放在区块外，后续升级原样保留。
 

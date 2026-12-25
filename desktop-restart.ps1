@@ -1,6 +1,6 @@
 # Desktop's main-window close action only hides to tray. Use the application's
 # own Quit command so its task inspection, cancel button and shutdown all run.
-param([Parameter(Mandatory)][int]$HostProcess, [switch]$Inspect, [switch]$ManagedQuit)
+param([Parameter(Mandatory)][int]$HostProcess, [switch]$Inspect, [switch]$ManagedQuit, [switch]$Probe)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 Add-Type @'
@@ -19,6 +19,13 @@ public static class DshTray {
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr win);
   [DllImport("user32.dll")] static extern bool IsIconic(IntPtr win);
   [DllImport("user32.dll")] static extern bool IsChild(IntPtr parent,IntPtr child);
+  [DllImport("user32.dll")] static extern IntPtr OpenInputDesktop(uint flags,bool inherit,uint access);
+  [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr desktop);
+  public static bool CanReadDesktop() {
+    IntPtr input = OpenInputDesktop(0,false,1); // DESKTOP_READOBJECTS, never switch desktops.
+    if (input == IntPtr.Zero) return false;
+    return CloseDesktop(input);
+  }
   [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr win,uint flags);
   [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr win,StringBuilder name,int max);
   [DllImport("user32.dll",EntryPoint="GetWindowLongW")] static extern int GetWindowLong(IntPtr win,int index);
@@ -134,6 +141,14 @@ $au = [Windows.Automation.AutomationElement]
 $owned = [Windows.Automation.PropertyCondition]::new($au::ProcessIdProperty, [int]$desktop.Id)
 $item = [Windows.Automation.PropertyCondition]::new($au::ControlTypeProperty, [Windows.Automation.ControlType]::MenuItem)
 function Get-Windows { $au::RootElement.FindAll([Windows.Automation.TreeScope]::Children,$owned) }
+# Unlike -Inspect, this path must never open a menu, dismiss a popup or invoke Quit.
+# Present uses the same shell lookup required by Open, not window visibility.
+if ($Probe) {
+    if (![DshTray]::CanReadDesktop() -or ![DshTray]::Present($desktop.Id) -or
+        ($ManagedQuit -and (Get-Windows | Where-Object { $_.Current.ClassName -eq '#32770' }))) { exit 3 }
+    [Console]::Out.WriteLine('ready')
+    exit 0
+}
 $helper = Get-CimInstance Win32_Process -Filter "ProcessId = $PID"
 if (!$Inspect) {
     $relay = Get-CimInstance Win32_Process -Filter "ProcessId = $($helper.ParentProcessId)"
@@ -245,7 +260,7 @@ function Get-QuitDecision($win) {
 $initial = @(Get-Windows)
 if ($ManagedQuit -and ($initial | Where-Object { $_.Current.ClassName -eq '#32770' })) { exit 2 }
 $before = @($initial | ForEach-Object { $_.Current.NativeWindowHandle })
-if ($desktop.HasExited -or $node.HasExited -or ![DshTray]::Open($desktop.Id)) { throw 'tray not available' }
+if ($desktop.HasExited -or $node.HasExited -or ![DshTray]::Open($desktop.Id)) { exit 3 }
 $timer = [Diagnostics.Stopwatch]::StartNew()
 try {
     do {
@@ -263,13 +278,13 @@ try {
             $labels = @($zh,$en) | Where-Object { $first -ceq $_.open -and $second -ceq $_.exit }
             if (!$labels) { continue }
             $popup = [IntPtr]$win.Current.NativeWindowHandle
-            $quit = Get-Invoke $items[1]
+            try { $quit = Get-Invoke $items[1] } catch { exit 3 }
             break
         }
     # Give the Electron accessibility tree time to materialize on a busy
     # desktop. Do not post another tray request or reuse an existing window.
     } until ($popup -or $timer.ElapsedMilliseconds -gt 10000 -or $node.HasExited -or $desktop.HasExited)
-    if (!$popup) { throw 'quit command unavailable' }
+    if (!$popup) { exit 3 }
     if ($Inspect) { Write-Output 'Verified Desktop tray open/quit pair and Invoke pattern'; return }
     if (!(Confirm-Idle 'menu')) { exit 2 }
     if ($ManagedQuit -and (Get-Windows | Where-Object { $_.Current.ClassName -eq '#32770' })) { exit 2 }

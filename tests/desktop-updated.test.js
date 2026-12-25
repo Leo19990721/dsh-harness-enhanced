@@ -427,6 +427,13 @@ test('desktop-restart.ps1 is pure ASCII without BOM and retains Desktop identity
   assert.ok(source.includes("'*\\@deepseek-ai\\dsh-desktop-host\\lib\\index.js*'"));
   assert.ok(source.includes("'desktop-restart-relay.cjs'"));
   assert.ok(source.includes("throw 'not the Desktop Host helper'"));
+  const probe = source.match(/^if \(\$Probe\) \{[\s\S]*?^\}/m)?.[0];
+  assert.ok(probe && source.indexOf(probe) > source.indexOf("throw 'wrong Desktop process'"));
+  assert.ok(source.indexOf(probe) < source.indexOf('[DshTray]::Open('));
+  assert.match(probe, /CanReadDesktop\(\).*Present\(\$desktop.Id\)[\s\S]*exit 3[\s\S]*WriteLine\('ready'\)\s+exit 0/);
+  assert.doesNotMatch(probe, /::Open\(|::Dismiss\(|Invoke|Confirm-Idle|Start-Process|PostMessage/);
+  assert.match(source, /bool Present\(int pid\) \{ return FindTray\(pid,false\); \}/);
+  assert.match(source, /return !open \|\| PostMessage\(/);
   // Native confirmation dialog safety gates: passive mode intact, no global input simulation,
   // TryGetCurrentPattern tried before verified BM_CLICK on ONLY the two native buttons.
   assert.ok(source.includes("if ($ManagedQuit -and ($initial | Where-Object { $_.Current.ClassName -eq '#32770' })) { exit 2 }"));

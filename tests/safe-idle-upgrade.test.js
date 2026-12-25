@@ -94,7 +94,7 @@ async function setup(t, { install, previous = [], root = agent('root'), quiet = 
     const engine = createSafeIdleUpgrade({
       get: name => services[name], dataDir, profileDir: dir, self: { name: self, version }, runId,
       on(name, fn) { const off = on(name, fn); owned.push(off); return off; },
-      desktop: desktop && { async notify(id, text) { notices.push({ id, text }); return true; }, ...desktop }, idleQuietMs: quiet, installWaitMs,
+      desktop: desktop && { preflight: async () => true, async notify(id, text) { notices.push({ id, text }); return true; }, ...desktop }, idleQuietMs: quiet, installWaitMs,
       nativeForceRestart, stopGraceMs: 0,
       approveEscalation: async ({ effectiveMode }) => { assert.equal(effectiveMode, 'danger-full-access'); return effectiveMode; },
       freezeMessage: message => Object.freeze(structuredClone(message)),
@@ -362,17 +362,55 @@ test('mixed hot and saved updates require one restart; cold inventory establishe
   h.bundles.push(...['live', 'cold'].map(name => ({ name, installed: true, enabled: true, version: '1.0.0', rows: [{ entryId: name, moduleName: name }] })));
   const entries = ['live', 'cold'].map(entryId => ({ entryId, moduleName: entryId, enabled: true, fiberPhase: entryId === 'cold' ? 'pending' : 'active' }));
   h.services.pluginManager.listPlugins = async () => entries;
-  assert.equal((await h.status(batch.id)).status, 'restart-required');
+  const pending = await h.status(batch.id);
+  assert.equal(pending.status, 'restart-required');
+  assert.deepEqual(pending.items.map(item => item.runtime.status), ['active', 'restart-required']);
+  assert.equal(pending.restart.reason, 'desktop_unavailable');
   h.current.stop(); await h.current.settled();
   const next = h.mount('1.0.0', 'different-process');
   assert.equal((await h.status(batch.id, next)).status, 'needs_review');
   entries[1].fiberPhase = 'active';
   const verified = await h.status(batch.id, next);
   assert.equal(verified.status, 'completed');
+  assert.equal(verified.installationStatus, 'restart-required');
+  assert.equal(verified.restart.previousStatus, 'manual_required');
+  assert.equal(verified.nextStep, undefined);
+  assert.deepEqual(verified.items.map(item => item.runtime.status), ['active', 'active']);
   assert.equal(verified.items[1].result.application, 'restart-required');
   assert.equal(verified.items[1].recovery, 'installed-and-running');
   assert.equal(h.calls.length, 2);
   assert.equal(h.root.received.length, 0);
+});
+
+test('original version remains historical when a later release replaces it, or inventory cannot prove the loaded code', async t => {
+  const h = await setup(t, { install: () => ({ changed: true, application: 'restart-required' }) });
+  const { id } = await h.queue([await h.pack(self, '2.0.0')]);
+  await h.settled(id); await h.current.settled();
+  const file = join(h.dataDir, 'ledger.json');
+  const original = await readFile(file, 'utf8');
+  const entry = { entryId: 'main', moduleName: self };
+  h.bundles.push({ name: self, installed: true, enabled: true, version: '2.0.0', rows: [entry] });
+  h.services.pluginManager.listPlugins = async () => [{ ...entry, enabled: true, fiberPhase: 'active' }];
+  assert.deepEqual((await h.status(id)).items[0].runtime, {
+    installedVersion: '2.0.0', loadedVersion: '1.0.0', status: 'restart-required', enabled: true,
+  });
+  h.current.stop();
+  const hmr = h.mount('2.0.0'); await hmr.settled();
+  assert.equal((await h.status(id, hmr)).items[0].runtime.status, 'restart-required');
+  hmr.stop();
+  const cold = h.mount('3.0.0', 'new-process'); await cold.settled();
+  assert.equal((await h.status(id, cold)).status, 'needs_review', 'wrong loaded version despite matching files');
+  h.bundles[0].version = '3.0.0';
+  const history = await h.status(id, cold);
+  assert.equal(history.installationStatus, 'restart-required');
+  assert.equal(history.items[0].version, '2.0.0');
+  assert.deepEqual(history.items[0].runtime, {
+    installedVersion: '3.0.0', loadedVersion: '3.0.0', status: 'unverified', enabled: true,
+  });
+  h.services.pluginManager.listBundles = async () => { throw new Error('private error'); };
+  assert.deepEqual((await h.status(id, cold)).items[0].runtime, { loadedVersion: '3.0.0', status: 'unverified' });
+  assert.equal(await readFile(file, 'utf8'), original);
+  assert.equal(h.calls.length, 1);
 });
 
 test('legacy receipts written before startup are verifiable even with a 24-hour queue deadline, without authorizing quit', async t => {
@@ -621,7 +659,9 @@ test('Desktop releases a changed boundary, lets idle propagate, and hands off ac
 
 test('Desktop does not exit for hot, failed, unconfirmed or cancelled restarts', async t => {
   let attempts = 0;
-  const desktop = { ready: async () => false, restart: async () => { attempts++; } };
+  const probes = [];
+  const desktop = { preflight: async (_signal, force) => { probes.push(force); return true; },
+    ready: async () => false, restart: async () => { attempts++; } };
   const h = await setup(t, { desktop, install: (_, { expected }) => ({ changed: expected.name !== 'same', target: expected.name,
     application: expected.name === 'hot' ? 'applied' : expected.name === 'bad' ? 'failed' : 'restart-required', stage: 'enable' }) });
   h.services.schedule = { async list() { return { items: [], total: 0 }; } };
@@ -637,6 +677,7 @@ test('Desktop does not exit for hot, failed, unconfirmed or cancelled restarts',
     await h.current.settled();
   }
   assert.equal(attempts, 0);
+  assert.deepEqual(probes, [false]);
 });
 
 test('legacy self-upgrade passes its exact live result across HMR but old saved records never authorize an exit', async t => {

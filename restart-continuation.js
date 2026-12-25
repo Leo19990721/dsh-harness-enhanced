@@ -1240,10 +1240,12 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
     if (row.hadJobs) parts.push('后台作业');
     const scope = parts.length ? parts.join('及') : '此前任务';
     const header = restarted
-      ? '插件升级并重启已完成'
-      : outcome === 'completed'
-        ? '插件升级已完成'
-        : `插件升级流程已结束（${outcome ?? '已恢复'}）`;
+      ? '宿主已重新启动，插件实载状态请另行核对'
+      : outcome === 'restart-required'
+        ? '插件已保存，仍需在工作结束后正常退出并重新打开 DeepSeek Harness 才能核对实载，无需重复安装'
+        : outcome === 'completed'
+          ? '插件升级已完成'
+          : `插件升级流程已结束（${outcome ?? '已恢复'}）`;
     return `${header}，升级期间已暂停${scope}。请核对当前现场与已有结果，继续推进未完成的工作。`;
   }
 

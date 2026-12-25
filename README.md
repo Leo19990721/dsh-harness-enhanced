@@ -47,7 +47,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 `-ExecutionPolicy Bypass` 只作用于这次子进程，便于运行刚下载的脚本，不改系统策略。去掉 `-Install` 只下载并校验 `.tgz`；包存放在 `%USERPROFILE%\.dsh\plugin-packages`，安装后请保留。浏览器配置、桌控初始化和验收见[办公部署手册](docs/office-setup.md)；已有办公环境请用[增量更新指南](docs/office-update.md)，避免降级。
 
-只装本仓库的 Harness Enhanced 时，从 [v0.1.38 Release](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/v0.1.38) 下载 `local-dsh-harness-enhanced-0.1.38.tgz`（不要选 Source code），核对同名 `.sha256` 后在「插件 → 添加插件」粘贴该 `.tgz` 的绝对路径。
+只装 Harness Enhanced 时，从 [Releases](https://github.com/Leo19990721/dsh-harness-enhanced/releases) 下载对应版本的 `local-dsh-harness-enhanced-<版本>.tgz`，核对同名 `.sha256` 后在「插件 → 添加插件」粘贴包的绝对路径。
 
 [办公版规则](docs/office-AGENTS.md)按需采用，用[更新脚本](docs/update-office-rules.ps1)管理公共区块。个人写作习惯、称呼和本机专属要求放在区块外，后续升级原样保留。
 
@@ -129,28 +129,18 @@ GPT 以最近一次实测输入（含缓存）和输出加上之后的新内容�
 
 有未完成目标时显示状态、版本及可用操作。手动暂停的目标由本人用目标栏或 `/goal resume` 恢复。社区 Remote 的普通 owner 请求没有传输端身份标志，无法据此区分远程本人和转述，不凭正文或请求编号的形状猜身份。
 
-## 插件升级自动暂停并续跑
+## 安全升级插件
 
-`0.1.33` 修复暂停点已经保存后，迟到的子代理或后台作业回执被误判为用户接管的问题。升级器保留原暂停点，逐轮核对回执来源；多条回执、回执先处理完、恢复时又被唤醒都只续跑一次。重启只为被中断的主会话保留未读回执的日志位置，不把正文复制到升级记录。升级失败或取消时也在原进程复核原目标。真人接管、手动停止、其他来源的新任务、目标已修改或已结束时，不用旧记录覆盖新状态。
+`safe_idle_plugin_upgrade(action="install_bundle", paths=[...])` 校验本地 `.tgz`，默认记录检查点、暂停主会话、子代理和后台作业，保存日志后调用原生安装器，最后升级自身。热更新成功即在原进程续跑。要等自然空闲、草稿清空后再尝试重开，传 `interrupt: false`。`enabled: false` 保留原启用状态。
 
-`0.1.30` 起，子代理或后台作业结束的通知在暂停期间唤起了新一轮时，保留原目标的恢复记录。仅恢复被这次升级中断且版本仍匹配的目标，不覆盖手动暂停、替换或已完成的目标。`status` 的 `continuation.goals` 单独列出应恢复数 `expected` 和已核实激活数 `armed`；只发出续跑消息却没能激活目标时，仍记为待核实。Windows 原生确认按钮不支持 UI Automation 的 Invoke 时，复核对话框、所属进程、原生按钮和文案后只向该按钮发送一次点击，不模拟全局输入。
+从 `0.1.39` 起，需重开 Windows Desktop 时先静默检查退出能力，预检不会弹出菜单。预检通过后，实际退出前仍复核任务和队列。默认模式可确认本次操作新开的原生退出提示，被动模式由用户决定。**预检不可用、退出失败或取消时，在当前进程释放检查点，尝试续跑原任务。** 请先保存工作，待任务安全结束后正常退出并重新打开 Desktop，无需重复安装。用户已接管、归档或自行暂停的任务保持原状。
 
-`0.1.29` 起，暂停后迟到的本轮文件变更汇总不会被误认为用户接手。直接暂停模式遇到 Windows 原生任务退出提示时，只识别本次菜单操作新开的 DSH 中英文确认框，再向仍在运行的 Host 核实活动、队列和检查点。若状态已变化则取消退出。被动等待模式不代为确认。
+用发起会话或其根会话查原批次 `status`：
 
-`0.1.28` 起，识别官方更新器带 `--updated` 的主进程。若升级暂停后，原生目标驱动刚好补发了同一目标、版本和轮次的请求，又在进入第一步之前拒绝它，仍从被暂停的原任务续跑。新输入已被接手、手动停止或目标已改变时不套用此例外。
-
-`safe_idle_plugin_upgrade` 默认开启直接暂停续跑模式（`interrupt: true`）：
-
-1. 收到 `install_bundle` 后，先按原生权限核对整批本地 `.tgz`（Harness Enhanced 排在最后），并在 `ledger.json` 记下当前运行中的主会话（含 Codex、DeepSeek、Antigravity、`/goal` 以及拥有运行中子代理或后台作业的主会话，排除已归档和非 owner 远程轮次）。
-2. 立即停止运行中的根会话、子代理及后台作业（保留收件箱），把所有会话日志 flush 落盘后直接调用原生 `installBundle`。空闲会话里不会触发唤醒的被动通知（如 `[SCHEDULE CHANGE]`、`working-directory`）或已手动停止会话残留的收件箱条目不再阻塞升级。
-3. 热更新（`applied`）完成后，立即给刚才暂停的各主会话发续跑消息（若原会话有运行中的 `/goal` 一并恢复激活）。
-4. 若确实需要重启（`restart-required`，含原生管理器/市场触发的更新），则保留检查点不提前唤醒，直接 flush 后经由桌面托盘退出并重开 Windows Desktop（不再被未发草稿、隐藏窗口通知确认或临近定时任务卡住）；重开后由新进程自动向各暂停主会话发送续跑消息（重启取消或助手失败时在当前进程立即续跑；期间用户已手动发新轮次或归档的会话自动跳过）。
-
-如需保守地等待全部任务自然空闲与草稿清空，可在 `install_bundle` 时显式传 `interrupt: false`。
-
-发起会话及其根会话可用 `status`（`includeActive: true` 仅在本会话树内显示阻塞者身份）；根会话可在安装首包前用 `cancel` 取消安装，或在 `restart.status: waiting` 时取消重启。`enabled: false` 保留原启用状态。`needs_review` 表示须核对，若同时显示 `inFlight`，请等原生安装收尾，不要重试。
-
-重开后用原会话查 `status`：`restart.status` 中，`starting` 表示准备调用助手，`requested` 表示已调用托盘退出，`verified` 表示新宿主已核对包版本、启用状态和运行条目；`continuation.persisted` 统计已保存的续跑消息，`needsReview` 表示还需核实的条数。安装器只读取私有副本，仍被 profile 依赖引用的副本保留，其余自有暂存文件在原生操作结束后回收。
+- **安装记录**：`installationStatus`、`items[].version`、`result.application` 是原批次结果和目标版本。`restart-required` 仅表示已保存。`needs_review` 需核对；仍有 `inFlight` 时先等原生安装收尾。
+- **当前状态**：`items[].runtime` 展示现装版本 `installedVersion`、启用状态和运行条目核验结果；只有本插件另报实载版本 `loadedVersion`。版本不符或证据不足为 `unverified`。
+- **重开**：`restart.status` 为 `manual_required` 时看 `reason` 和 `nextStep`。`requested` 只表示已请求退出，`verified` 才表示新宿主核验通过。`desktopNoticeConfirmed` 仅证明原通知已显示。根会话可在首包安装前用 `cancel` 取消安装，或在 `waiting` 时取消重开。
+- **续跑**：`continuation.persisted` 记录已落盘数；`needsReview` 为待核实数。另比对 `continuation.goals.expected` 和 `armed`，确认本次暂停的目标已重新激活。
 
 ## 同机跨会话协作
 

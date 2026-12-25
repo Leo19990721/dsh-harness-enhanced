@@ -4,11 +4,68 @@ import test from 'node:test';
 import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
-import { draftProbe, requestQuit } from '../desktop-restart.js';
+import { draftProbe, probeDesktop, requestQuit } from '../desktop-restart.js';
 import { RESTART_HEADER, RESTART_PATH } from '../local-link-path.js';
 import { attachRestartReader } from '../restart-client.js';
+
+test('Desktop capability probe is hidden, bounded by its signal, and accepts only the read-only acknowledgement',
+  { skip: process.platform !== 'win32' }, async () => {
+    const controller = new AbortController(), { signal } = controller;
+    for (const force of [true, false]) {
+      const ok = await probeDesktop(signal, force, async (exe, args, options) => {
+        assert.match(exe, /WindowsPowerShell\\v1\.0\\powershell\.exe$/i);
+        assert.deepEqual(args.slice(0, 3), ['-NoProfile', '-NonInteractive', '-File']);
+        assert.match(args[3], /\\desktop-restart\.ps1$/);
+        assert.deepEqual(args.slice(4), ['-HostProcess', String(process.pid), '-Probe', ...(force ? ['-ManagedQuit'] : [])]);
+        assert.equal(options.windowsHide, true);
+        assert.equal(options.signal, signal);
+        assert.equal(Object.keys(options.env).some(k => /^(DSH_|ELECTRON_|NODE_)|KEY|SECRET|TOKEN|PASSWORD/i.test(k)), false);
+        return { stdout: 'ready\r\n' };
+      });
+      assert.equal(ok, true);
+    }
+    for (const stdout of ['', 'menu', 'ready\ninvoked']) {
+      assert.equal(await probeDesktop(signal, true, async () => ({ stdout })), false);
+    }
+    const fail = code => async () => { throw Object.assign(new Error('fixture'), { code }); };
+    assert.equal(await probeDesktop(signal, true, fail(3)), false);
+    await assert.rejects(probeDesktop(signal, true, fail(1)), /fixture/);
+    controller.abort();
+    await assert.rejects(probeDesktop(signal, true, assert.fail), { name: 'AbortError' });
+  });
+
+test('Windows: isolated -Probe branch refuses an absent icon, inaccessible desktop, or pre-existing managed dialog',
+  { skip: process.platform !== 'win32', timeout: 20_000 }, async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh probe '));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const script = join(dir, 'probe.ps1');
+    const source = await readFile(new URL('../desktop-restart.ps1', import.meta.url), 'ascii');
+    // Extract only the probe block. No native APIs, real tray, or Quit path exist here.
+    const branch = source.match(/^if \(\$Probe\) \{[\s\S]*?^\}/m)[0];
+    await writeFile(script, `param([int]$HostProcess,[switch]$ManagedQuit,[switch]$Probe)
+$ErrorActionPreference = 'Stop'
+class DshTray {
+  static [bool] CanReadDesktop() { return $env:CASE -ne 'locked' }
+  static [bool] Present([int]$owner) { return $owner -eq 42 -and $env:CASE -ne 'absent' }
+}
+$desktop = @{Id=42}
+function Get-Windows { if ($env:CASE -eq 'dialog') { @{Current=@{ClassName='#32770'}} } }
+${branch}
+throw 'unexpected fallthrough'`);
+    const run = promisify(execFile);
+    for (const [scenario, force, expected] of [['ready', true, true], ['locked', true, false], ['absent', false, false],
+      ['dialog', true, false], ['dialog', false, true]]) {
+      const ok = await probeDesktop(AbortSignal.timeout(5000), force, (exe, args, options) => {
+        args[3] = script;
+        options.env.CASE = scenario;
+        return run(exe, args, options);
+      });
+      assert.equal(ok, expected, scenario);
+    }
+  });
 
 test('Windows: an empty exit 0 is not a quit; only a complete handshake survives the initiating process',
   { skip: process.platform !== 'win32', timeout: 20_000 }, async t => {
@@ -21,6 +78,8 @@ test('Windows: an empty exit 0 is not a quit; only a complete handshake survives
     await writeFile(script, 'param([int]$HostProcess)\nexit 0');
     const signal = AbortSignal.timeout(12_000);
     assert.equal(await requestQuit(async () => assert.fail(), signal, assert.fail, relay), 'helper_failed');
+    await writeFile(script, 'param([int]$HostProcess)\nexit 3');
+    assert.equal(await requestQuit(assert.fail, signal, assert.fail, relay), 'quit_unavailable');
     await writeFile(script, `param([int]$HostProcess)
 $ErrorActionPreference='Stop'
 $parent=Get-Process -Id $HostProcess

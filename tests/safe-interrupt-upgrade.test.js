@@ -130,7 +130,7 @@ function makeAgent(id, { provider = 'codex', model = 'gpt-6.3-astra', header = {
   return selfAgent;
 }
 
-async function setup(t, { install, previous = [], root = makeAgent('root'), desktop, flush = () => true, stopGraceMs = 0, quiet = 20, reportWaitMs = 40, hooks = {} } = {}) {
+async function setup(t, { install, previous = [], root = makeAgent('root'), desktop, flush = () => true, stopGraceMs = 0, quiet = 20, reportWaitMs = 40, preflightMs, hooks = {} } = {}) {
   const dir = await mkdtemp(join(await realpath(tmpdir()), 'dsh-interrupt-'));
   const dataDir = join(dir, 'data');
   const profileManifest = join(dir, 'package.json');
@@ -243,7 +243,7 @@ async function setup(t, { install, previous = [], root = makeAgent('root'), desk
     const engine = createSafeIdleUpgrade({
       get: name => services[name], dataDir, profileDir: dir, self: { name: self, version }, runId,
       on(name, fn) { const off = on(name, fn); owned.push(off); return off; },
-      desktop: desktop && { async notify(id, text) { notices.push({ id, text }); return true; }, ...desktop },
+      desktop: desktop && { preflight: async () => true, async notify(id, text) { notices.push({ id, text }); return true; }, ...desktop }, preflightMs,
       idleQuietMs: quiet, stopGraceMs, stopTimeoutMs: 5_000, pollMs: 5, reportWaitMs,
       approveEscalation: async ({ effectiveMode }) => effectiveMode,
       freezeMessage: message => Object.freeze(structuredClone(message)),
@@ -782,8 +782,109 @@ test('default interrupt mode restart-required holds checkpoint across install, b
   assert.equal(stored.checkpoint, undefined);
 });
 
+test('unavailable Desktop or failed, missing and timed out probes release the checkpoint and rearm the original goal once', async t => {
+  for (const [reason, adapter] of [
+    ['desktop_unavailable', undefined], ['desktop_unavailable', { preflight: undefined }],
+    ['quit_unavailable', { preflight: async () => false }],
+    ['probe_failed', { preflight: async () => { throw new Error('private diagnostic'); } }],
+    ['probe_timeout', { preflight: () => new Promise(() => {}) }],
+  ]) {
+    let attempts = 0;
+    const h = await setup(t, {
+      root: makeAgent('owner', { status: 'running' }), preflightMs: 40,
+      desktop: adapter && { ...adapter, restart: async () => { attempts++; return 'helper_failed'; } },
+      install: () => ({ changed: true, application: 'restart-required' }),
+    });
+    const goal = researchGoal(h);
+    const { id } = await h.queue([await h.pack('cold')]);
+    await h.settled(id); await h.current.settled();
+    const row = await h.status(id);
+    assert.equal(row.status, 'restart-required');
+    assert.deepEqual(row.restart, { status: 'manual_required', reason });
+    assert.equal(row.desktopNoticeConfirmed, Boolean(adapter));
+    assert.equal(attempts, 0);
+    assert.match(row.nextStep, /正常退出.*无需重复安装/);
+    assert.doesNotMatch(JSON.stringify(row), /private diagnostic/);
+    if (adapter) {
+      assert.equal(h.notices.length, 1);
+      assert.match(h.notices[0].text, /自动重开不可用.*无需重复安装/);
+    }
+    assert.deepEqual(row.continuation, { persisted: 2, needsReview: 0, goals: { expected: 1, armed: 1 } });
+    assert.equal(JSON.parse(await readFile(join(h.dataDir, 'ledger.json'), 'utf8')).checkpoint, undefined);
+    h.current.stop(); await h.mount().settled();
+    assert.equal(h.calls.length, 1);
+    assert.equal(h.root.received.length, 1);
+    assert.match(h.root.received[0].content[0].text, /仍需.*无需重复安装/);
+    assert.equal(goal.received.length, 1);
+    assert.equal(h.goalResumes.length, 1);
+  }
+});
+
+test('cancelling during the probe wins over a late positive result', async t => {
+  const probe = Promise.withResolvers();
+  let attempts = 0;
+  const h = await setup(t, {
+    desktop: { preflight: () => probe.promise, async restart() { attempts++; } },
+    install: () => ({ changed: true, application: 'restart-required' }),
+  });
+  const goal = researchGoal(h);
+  const { id } = await h.queue([await h.pack('cancel')]);
+  await until(() => h.status(id), row => row.restart?.status === 'waiting');
+  assert.equal((await h.current.execute({ action: 'cancel', id }, h.exec())).status, 'restart_cancelled');
+  probe.resolve(true);
+  await h.current.settled();
+  assert.equal((await h.status(id)).restart.status, 'cancelled');
+  assert.equal(attempts, 0);
+  assert.equal(goal.received.length, 1);
+  assert.doesNotMatch(h.notices[0].text, /准备重开/);
+});
+
+test('HMR after a positive probe requires a fresh check before restoring the waiting restart', async t => {
+  let probes = 0, attempts = 0;
+  const h = await setup(t, {
+    desktop: {
+      async preflight() { return ++probes === 1; },
+      async notify() { if (probes === 1) h.current.stop(); return true; },
+      async restart() { attempts++; return 'helper_failed'; },
+    },
+    install: () => ({ changed: true, application: 'restart-required' }),
+  });
+  const goal = researchGoal(h);
+  const { id } = await h.queue([await h.pack('hmr')]);
+  await h.current.settled();
+  const next = h.mount(); await next.settled();
+  const row = await h.status(id, next);
+  assert.equal(probes, 2);
+  assert.equal(attempts, 0);
+  assert.equal(row.desktopNoticeConfirmed, false);
+  assert.deepEqual(row.restart, { status: 'manual_required', reason: 'quit_unavailable', manualNoticeConfirmed: true });
+  assert.equal(goal.received.length, 1);
+  assert.deepEqual(row.continuation.goals, { expected: 1, armed: 1 });
+});
+
+test('market probe failure leaves active sessions running and hot updates skip probing', async t => {
+  let probes = 0, restarts = 0;
+  const h = await setup(t, {
+    previous: [{ name: 'market', version: '1.0.0', installed: true, enabled: true }],
+    desktop: { async preflight() { probes++; return false; }, async restart() { restarts++; } },
+  });
+  await h.current.settled();
+  const peer = h.register(makeAgent('market-peer', { status: 'running' }));
+  for (const [version, application] of [['2.0.0', 'applied'], ['3.0.0', 'restart-required']]) {
+    h.bundles[0].version = version;
+    await h.emit('plugin-manager/operation', { id: randomUUID(), phase: 'settled', reason: 'install', target: 'market',
+      version, application, changed: true });
+  }
+  await until(() => h.notices.length, Boolean);
+  assert.match(h.notices[0].text, /自动重开不可用/);
+  assert.equal(probes, 1);
+  assert.equal(restarts, 0);
+  assert.equal(peer.cancels.length, 0);
+  assert.equal(peer.status, 'running');
+});
+
 test('failed or cancelled Desktop restart immediately resumes stopped roots in the same process', async t => {
-  for (const outcome of ['cancelled', 'helper_failed']) {
+  for (const outcome of ['cancelled', 'helper_failed', 'quit_unavailable']) {
     const root = makeAgent('initiator', {status: 'running'});
     const h = await setup(t, {
       root,
@@ -805,6 +906,10 @@ test('failed or cancelled Desktop restart immediately resumes stopped roots in t
     await h.current.settled();
     const st = await h.status(batch.id);
     assert.equal(st.restart.status, outcome);
+    assert.equal(st.desktopNoticeConfirmed, false);
+    assert.equal(st.restart.manualNoticeConfirmed, outcome === 'cancelled' ? undefined : false);
+    assert.match(st.nextStep, /无需重复安装/);
+    assert.match(root.received[0].content[0].text, /仍需.*无需重复安装/);
     assert.equal(peer.received.length, 1);
     assert.equal(root.received.length, 1);
     assert.equal(foreign.received.length, 0);
@@ -1111,7 +1216,7 @@ test('zero-row foreign batch releases parking; handoff blocks concurrent re-entr
 
 test('flush failure/rejection never bypasses durability or deadlocks drain; hidden-window slow notify does not block force restart', async t => {
   let flushAttempts = 0;
-  let restarted = 0;
+  let restarted = 0, noticeStarted, noticeAborted;
   const h = await setup(t, {
     reportWaitMs: 5_000, // Real 5s reportWaitMs
     flush() {
@@ -1122,7 +1227,11 @@ test('flush failure/rejection never bypasses durability or deadlocks drain; hidd
     },
     desktop: {
       // Simulate hidden Desktop window hanging notify until AbortSignal fires!
-      notify: (_id, _text, signal) => delay(10_000, false, { signal }).catch(() => false),
+      notify: (_id, _text, signal) => {
+        noticeStarted = performance.now();
+        signal.addEventListener('abort', () => { noticeAborted = performance.now(); }, { once: true });
+        return delay(10_000, false, { signal }).catch(() => false);
+      },
       ready: async () => false,
       async restart(check, _signal, invoked) {
         if (await check()) { await invoked(); restarted++; return 'requested'; }
@@ -1133,15 +1242,13 @@ test('flush failure/rejection never bypasses durability or deadlocks drain; hidd
   });
 
   const peer = h.register(makeAgent('flush-peer', { status: 'running' }));
-  const t0 = Date.now();
-  // Remaining deadline is 2.5s (< 5s reportWaitMs!): force mode MUST cap notify and still restart!
+  // Time the signal itself: Windows ACL setup before admission can take seconds.
   const batch = await h.queue([await h.pack('cold-flush')], { waitTimeoutMs: 2_500 });
   await until(() => restarted === 1, Boolean, 4_000);
-  const elapsed = Date.now() - t0;
   await h.current.settled();
 
   assert.ok(flushAttempts >= 3, 'failed and thrown flushes must be retried rather than bypassed or crashing drain');
-  assert.ok(elapsed < 2_400, `hidden-window notify cap must not stall 5s (took ${elapsed}ms)`);
+  assert.ok(noticeAborted - noticeStarted < 1_200, 'force notice must abort near its 800 ms cap');
   assert.equal((await h.status(batch.id)).restart.status, 'requested');
   assert.equal(peer.status, 'idle');
 });

@@ -1197,6 +1197,7 @@ test('Desktop handoff waits for its notice and native durability with an offline
   const handoff = Promise.withResolvers(), prompted = Promise.withResolvers(), rendered = Promise.withResolvers();
   let attempts = 0;
   const h = await upgradeFixture(t, { hmr: true, desktop: {
+    preflight: async () => true,
     async notify(id, text) { prompted.resolve({ id, text }); return rendered.promise; },
     async ready() { return true; },
     async restart(check, signal, invoked) { attempts++; const ready = await check(); if (ready) await invoked(); handoff.resolve(ready); return 'requested'; },
@@ -1229,6 +1230,29 @@ test('Desktop handoff waits for its notice and native durability with an offline
   await h.mount();
   assert.equal(attempts, 1);
   assert.equal(h.installs.length, 1);
+});
+
+test('installed Host: failed Desktop probe keeps the original receipt across HMR without invoking Quit', async t => {
+  const calls = [];
+  const h = await upgradeFixture(t, { hmr: true, desktop: {
+    async preflight(_signal, force) { calls.push(['probe', force]); return false; },
+    async notify(_id, text) { calls.push(['notice', text]); return true; },
+    async restart() { calls.push(['restart']); return 'helper_failed'; },
+  } });
+  const agent = await h.create();
+  const dispose = await h.mount();
+  const { id } = await h.queue(agent);
+  const row = await eventually(() => h.status(agent, id), result => result.desktopNoticeConfirmed);
+  assert.equal(row.installationStatus, 'restart-required');
+  assert.deepEqual(row.restart, { status: 'manual_required', reason: 'quit_unavailable' });
+  assert.match(row.nextStep, /无需重复安装/);
+  await dispose(); await h.mount();
+  assert.deepEqual(await h.status(agent, id), row);
+  assert.deepEqual(calls.map(([op]) => op), ['probe', 'notice']);
+  assert.equal(calls[0][1], true);
+  assert.match(calls[1][1], /自动重开不可用/);
+  assert.equal(h.installs.length, 1);
+  assert.equal(events(agent.session, 'turn/start').length, 0);
 });
 
 test('native maintenance releases on user cancel so AgentHandle.dispose settles inside installation', async t => {
@@ -1736,7 +1760,7 @@ test('Desktop: cold native SessionController takes the next step once from JSONL
     const h = await collabFixture(t, dir), { ctx, adapter } = h;
     const input = user('original owner input'), release = Promise.withResolvers(), working = Promise.withResolvers();
     const handed = Promise.withResolvers();
-    const { engine, bundle } = await mount(h, { notify: async () => true, ready: async () => true, async restart(check, signal, invoked) {
+    const { engine, bundle } = await mount(h, { preflight: async () => true, notify: async () => true, ready: async () => true, async restart(check, signal, invoked) {
       assert.equal(await check(), true);
       await invoked(); engine.dispose(); handed.resolve(); return 'interrupted';
     } });
@@ -1798,7 +1822,7 @@ test('Desktop: cold native SessionController takes the next step once from JSONL
   });
 });
 
-test('Desktop (real DSH 0.3.0-rc.1): default interrupt stops running root and global job, ignores real [SCHEDULE CHANGE], survives real teardown inbox clear and restores queued owner prompt', async t => {
+test(`Desktop (real DSH ${runtime.version}): default interrupt stops running root and global job, ignores real [SCHEDULE CHANGE], survives real teardown inbox clear and restores queued owner prompt`, async t => {
   const { createSafeIdleUpgrade } = await import('../../safe-idle-upgrade-host.js');
   const { withFileLock, writeFileAtomic } = await fromDsh('dsh-atomic-write');
   const dir = await mkdtemp(join(await realpath(tmpdir()), 'dsh-interrupt-real-'));
@@ -1843,6 +1867,7 @@ test('Desktop (real DSH 0.3.0-rc.1): default interrupt stops running root and gl
       on: ctx.on.bind(ctx),
       runId: 'real-proc-1',
       desktop: {
+        preflight: async () => true,
         notify: (_id, _text, signal) => delay(10_000, false, { signal }).catch(() => false), // hidden window
         ready: async () => false, // unsent draft must not block force mode
         async restart(check, _signal, invoked) {

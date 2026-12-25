@@ -1,6 +1,8 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { LOCAL_BROWSER_SERVICES, localBrowser } from './directory-link-host.js';
 import { RESTART_HEADER, RESTART_PATH } from './local-link-path.js';
@@ -64,12 +66,31 @@ export function draftProbe() {
   };
 }
 
+const helperEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:DSH_|ELECTRON_|NODE_|ORIGINAL_XDG_)|KEY|SECRET|TOKEN|PASSWORD/i.test(key)));
+
+// A read-only capability check, not permission to quit. Only the later handshake
+// can verify the menu command itself. Never use -Inspect here: it opens a popup.
+export async function probeDesktop(signal, force, run = promisify(execFile)) {
+  signal.throwIfAborted();
+  const env = helperEnv();
+  try {
+    const { stdout } = await run(join(env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), [
+      '-NoProfile', '-NonInteractive', '-File', fileURLToPath(new URL('./desktop-restart.ps1', import.meta.url)),
+      '-HostProcess', String(process.pid), '-Probe', ...(force ? ['-ManagedQuit'] : []),
+    ], { env, windowsHide: true, signal, maxBuffer: 4096 });
+    return stdout.trim() === 'ready';
+  } catch (error) {
+    if (error.code === 3) return false;
+    throw error;
+  }
+}
+
 // A direct upgrade can encounter the native scheduled-task warning even
 // when no tasks are running. Authorize that decision only after a *second*
 // live check; passive updates, EOF, timeout and unload never authorize it.
 export async function requestQuit(check, signal, invoked, relay = fileURLToPath(new URL('./desktop-restart-relay.cjs', import.meta.url)), confirm) {
   signal.throwIfAborted();
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:DSH_|ELECTRON_|NODE_|ORIGINAL_XDG_)|KEY|SECRET|TOKEN|PASSWORD/i.test(key)));
+  const env = helperEnv();
   env.ELECTRON_RUN_AS_NODE = '1';
   const child = spawn(process.execPath, [relay, ...(confirm ? ['--managed-quit'] : [])],
     { env, cwd: process.env.SystemRoot, stdio: ['pipe', 'pipe', 'ignore'], detached: true, windowsHide: true });
@@ -83,7 +104,7 @@ export async function requestQuit(check, signal, invoked, relay = fileURLToPath(
   const stop = () => finish('interrupted');
   const failed = () => finish('helper_failed');
   child.on('error', failed);
-  child.on('close', code => finish(code === 2 ? 'cancelled' : 'helper_failed'));
+  child.on('close', code => finish(code === 2 ? 'cancelled' : code === 3 && phase === 'start' ? 'quit_unavailable' : 'helper_failed'));
   child.stdin.on('error', failed);
   child.stdout.on('error', failed);
   signal.addEventListener('abort', stop, { once: true });
@@ -131,7 +152,7 @@ export function attachDesktop(scope) {
       return () => { off(); probe.close(); };
     }, 'harness-enhanced: Desktop readiness');
   });
-  return { notify: probe.notify, ready: probe.ready,
+  return { notify: probe.notify, ready: probe.ready, preflight: probeDesktop,
     restart: (check, signal, invoked, confirm) => requestQuit(check, signal, invoked, undefined, confirm) };
 }
 
@@ -359,6 +380,7 @@ export async function waitForDesktop({ desktop, activity, continuation, get, id,
     return finalStatus;
   } finally {
     activity.releaseSteps(id);
-    if (finalStatus !== 'requested') await continuation.release(id, { outcome: finalStatus, restarted: false });
+    // The install is already saved even when Quit failed or was cancelled.
+    if (finalStatus !== 'requested') await continuation.release(id, { outcome: 'restart-required', restarted: false });
   }
 }

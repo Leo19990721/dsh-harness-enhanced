@@ -15,6 +15,8 @@ const IDLE_QUIET_MS = 2_000;
 const INTERRUPT_QUIET_MS = 100;
 const STOP_GRACE_MS = 1_500;
 const STOP_TIMEOUT_MS = 15_000;
+const MANUAL_REOPEN = '请先保存工作，待任务安全结束后正常退出并重新打开 DeepSeek Harness，再查原批次 status 核对实载。无需重复安装。';
+const helperUnavailable = status => ['quit_unavailable', 'helper_failed', 'needs_review'].includes(status);
 const processRunId = globalThis[Symbol.for('harness-enhanced.safe-idle-upgrade.run')] ??= randomUUID();
 const INSTALL_WAIT_MS = 15 * 60_000;
 const APPLICATIONS = new Set(['applied', 'restart-required', 'overridden', 'failed', 'cancelled']);
@@ -68,34 +70,44 @@ function projectResult(result) {
   };
 }
 
-// Installation receipts are immutable. Resolve the effective state separately on
-// a later Host start, when installed versions and live fibers can be compared.
+// Inventory and receipts are different evidence. Only a later Host can turn a
+// restart-required receipt into a verified activation, never a same-process HMR.
 async function activated(batch, manager, self, runId, filename) {
-  if (active(batch) || !batch.items.some(item => item.status === 'restart-required')) return batch;
+  if (active(batch) || !batch.items.some(item => ['restart-required', 'applied'].includes(item.status))) return batch;
   const view = { ...batch, items: batch.items.map(item => ({ ...item })) };
   // The queue deadline is not the installation time. A pre-runId receipt is
   // cold only when the saved ledger itself predates this Host, not just HMR.
   const sameProcess = batch.runId ? batch.runId === runId : (await stat(filename)).mtimeMs >= performance.timeOrigin;
-  if (sameProcess) {
-    if (batch.status === 'partial') finish(view);
-    return view;
-  }
-  let bundles = [], entries = [];
-  try { [bundles, entries] = await Promise.all([manager.listBundles(), manager.listPlugins()]); }
-  catch { /* Without inventory every saved change still needs review. */ }
+  const verify = !sameProcess && batch.items.some(item => item.status === 'restart-required');
+  const timeout = AbortSignal.timeout(3000);
+  const inventory = async read => {
+    try { return await observeUntil(read(), timeout); }
+    catch { return undefined; }
+  };
+  const [bundles, entries] = await Promise.all([
+    inventory(() => manager.listBundles({ names: batch.items.map(item => item.name) })),
+    inventory(() => manager.listPlugins()),
+  ]);
   for (const item of view.items) {
     if (!['restart-required', 'applied'].includes(item.status)) continue;
     const selected = view.enabled || item.previous?.enabled === true;
-    const bundle = bundles.find(row => row.name === item.name);
+    const bundle = bundles?.find(row => row.name === item.name);
     const matches = bundle?.installed && !bundle.error && bundle.version === item.version && bundle.enabled === selected;
-    const fibers = bundle?.rows?.map(row => entries.find(entry => entry.entryId === row.entryId && entry.moduleName === row.moduleName));
+    const fibers = bundle?.rows?.map(row => row.entryId && entries?.find(entry => entry.entryId === row.entryId && entry.moduleName === row.moduleName));
     const running = matches && (!selected || (item.name !== self.name || self.version === item.version)
-      && fibers?.length > 0 && fibers.every(entry => entry && (!entry.enabled || entry.fiberPhase === 'active')) && fibers.some(entry => entry.enabled));
+      && fibers?.length > 0 && fibers.every(entry => entry && (entry.enabled === false || entry.fiberPhase === 'active'))
+      && fibers.some(entry => entry.enabled === true));
+    const pending = sameProcess && selected && item.status === 'restart-required' && matches;
+    item.runtime = { ...(bundles && { installedVersion: bundle?.installed ? bundle.version ?? null : null, enabled: bundle?.enabled === true }),
+      ...(item.name === self.name && { loadedVersion: self.version }),
+      status: pending ? 'restart-required' : !running ? 'unverified' : selected ? 'active' : 'not-selected' };
+    if (!verify) continue;
     item.status = running ? 'applied' : 'needs_review';
     item.recovery = running ? (selected ? 'installed-and-running' : 'installed-not-selected') : 'activation_unverified';
   }
-  finish(view);
-  view.restart = { status: view.items.every(item => item.status === 'applied') ? 'verified' : 'needs_review' };
+  if (verify || (sameProcess && batch.status === 'partial')) finish(view);
+  if (verify) view.restart = { ...batch.restart, status: view.items.every(item => item.status === 'applied') ? 'verified' : 'needs_review',
+    previousStatus: safeCode(batch.restart?.status) };
   return view;
 }
 
@@ -105,15 +117,22 @@ function archiveFacts({ name, version, path, size, sha256 }) {
 
 function projectBatch(batch, redact) {
   const { id, status, deadline, enabled, reportMessageId, report, blockers, items } = batch;
-  return { id, status, deadline, enabled, reportMessageId, report: {
+  return { id, status, deadline, enabled, reportMessageId, desktopNoticeConfirmed: shownOnDesktop(report), report: {
     status: report.status, ...(safeCode(report.reason) && { reason: report.reason }), ...(safeCode(report.code) && { code: report.code }),
-  }, ...(batch.restart && { restart: { status: safeCode(batch.restart.status) } }),
+  }, ...(batch.restart && { restart: { status: safeCode(batch.restart.status),
+    ...(safeCode(batch.restart.previousStatus) && { previousStatus: batch.restart.previousStatus }),
+    ...(safeCode(batch.restart.reason) && { reason: batch.restart.reason }),
+    ...(typeof batch.restart.manualNoticeConfirmed === 'boolean' && { manualNoticeConfirmed: batch.restart.manualNoticeConfirmed }),
+  } }),
+  ...(status === 'restart-required' && !['waiting', 'starting', 'requested'].includes(batch.restart?.status)
+    && !reportPending(report) && { nextStep: MANUAL_REOPEN }),
   ...(batch.continuation && { continuation: { persisted: batch.continuation.persisted, needsReview: batch.continuation.needsReview,
     ...(batch.continuation.goals && { goals: { expected: batch.continuation.goals.expected, armed: batch.continuation.goals.armed } }),
   } }),
   ...(blockers && { blockers: redact(blockers) }), items: items.map(item => {
     const result = projectResult(item.result), error = safeCode(item.error?.code);
     return { ...archiveFacts(item), status: item.status, ...(result && { result }), ...(error && { error: { code: error } }),
+      ...(item.runtime && { runtime: item.runtime }),
       ...(item.previous && { previous: installFacts(item.previous) }), ...(item.requestId && { requestId: item.requestId }),
       ...(item.recovery && { recovery: item.recovery }), ...(item.inFlight && { inFlight: true }) };
   }) };
@@ -138,7 +157,7 @@ function hostDispatch(scope) {
 export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, freezeMessage, approveEscalation, runId = processRunId,
   withFileLock, writeFileAtomic, desktop, dispatch = direct, idleQuietMs = IDLE_QUIET_MS, installWaitMs = INSTALL_WAIT_MS,
   stopGraceMs = STOP_GRACE_MS, stopTimeoutMs = STOP_TIMEOUT_MS, nativeForceRestart = true,
-  pollMs = 200, reportWaitMs = 5000, warn = console.warn }) {
+  pollMs = 200, reportWaitMs = 5000, preflightMs = 5000, warn = console.warn }) {
   const lifetime = new AbortController();
   const signal = lifetime.signal;
   const filename = join(dataDir, 'ledger.json'), archives = join(dataDir, 'archives');
@@ -150,8 +169,22 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
   const sleep = ms => delay(ms, undefined, { signal, ref: false });
   let worker, wake = false;
   let cancelledBatch, cancelledRestart, nativeRestart;
+  let checkedRestart;
   const archived = id => get('workspaceRegistry')?.archivedSessionIds.includes(id);
+  async function preflight(force, deadline) {
+    if (typeof desktop?.restart !== 'function' || typeof desktop.preflight !== 'function'
+        || (!force && typeof desktop.ready !== 'function')) return 'desktop_unavailable';
+    const timeout = AbortSignal.timeout(Math.max(1, Math.min(preflightMs, deadline - Date.now())));
+    const guard = AbortSignal.any([signal, timeout]);
+    try {
+      if (await observeUntil(desktop.preflight(guard, force), guard) !== true) return 'quit_unavailable';
+    } catch {
+      signal.throwIfAborted();
+      return timeout.aborted ? 'probe_timeout' : 'probe_failed';
+    }
+  }
   const showNotice = async (id, text, timeoutMs = reportWaitMs) => {
+    if (typeof desktop?.notify !== 'function') return false;
     const timeout = AbortSignal.timeout(Math.max(1, timeoutMs));
     const guard = AbortSignal.any([signal, timeout]);
     try {
@@ -182,8 +215,15 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
         const valid = () => saved.size > 0 && !signal.aborted && Date.now() < deadline;
         while (valid() && await managedBusy()) await sleep(pollMs);
         if (!valid()) return;
+        const reason = await preflight(nativeForceRestart, deadline);
+        if (!valid()) return;
+        if (reason) {
+          warn(`Desktop restart: ${reason}; manual restart required`);
+          await showNotice(id, '插件已保存，自动重开不可用。请保存工作，待任务结束后正常退出并重新打开 DeepSeek Harness。');
+          return;
+        }
         const noticeText = nativeForceRestart
-          ? '插件已更新，正在暂停运行中的会话并重开 DeepSeek Harness，重开后将自动续跑。'
+          ? '插件已保存，准备暂停运行中的会话并重开 DeepSeek Harness，重开后将尝试续跑。'
           : '插件已更新。请先处理草稿、附件和待确认事项，DSH 会在安全时重开一次。如出现原生退出提示，请选择退出或取消。';
         const noticeCap = nativeForceRestart ? Math.min(reportWaitMs, 800) : reportWaitMs;
         const notified = await showNotice(id, noticeText, noticeCap);
@@ -198,12 +238,15 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
             return valid() && !shared.enqueuing && rows.some(row => row.installed && row.enabled && !row.error
               && saved.has(row.name) && saved.get(row.name) === row.version);
           } });
-        if (saved.size && status !== 'requested' && !signal.aborted) warn(`Desktop restart: ${status}`);
+        if (saved.size && status !== 'requested' && !signal.aborted) {
+          warn(`Desktop restart: ${status}`);
+          if (helperUnavailable(status)) await showNotice(id, '自动重开未完成。请保存工作，待任务结束后正常退出并重新打开 DeepSeek Harness。');
+        }
       } finally { nativeRestart = undefined; }
     },
   });
   function shouldRestart(batch) {
-    return desktop && batch?.runId === runId && batch.status === 'restart-required'
+    return batch?.runId === runId && batch.status === 'restart-required'
       && batch.items.some(item => item.status === 'restart-required' && item.result?.changed === true
         && (batch.enabled || item.previous?.enabled)) && Date.now() < batch.deadline;
   }
@@ -224,9 +267,42 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
     return !shared.parking || shared.parking.signal.aborted;
   }
 
+  async function manualNotice(batch) {
+    if (archived(batch.rootId)) return;
+    const confirmed = await showNotice(batch.id, `插件批次 ${batch.id.slice(0, 8)} 自动重开未完成。${MANUAL_REOPEN}`);
+    await update(batch.id, async (live, save) => {
+      live.restart.manualNoticeConfirmed = confirmed;
+      await save();
+    });
+  }
+
+  // A waiting intent survives HMR; a positive capability check must not.
+  async function prepareRestart(batch) {
+    if (checkedRestart === batch.id) return true;
+    if (!batch.restart) await update(batch.id, async (live, save) => {
+      live.restart = batch.restart = { status: 'waiting' };
+      await save();
+    });
+    const reason = await preflight(isInterrupt(batch), batch.deadline);
+    return update(batch.id, async (live, save) => {
+      if (live.restart.status === 'waiting') {
+        if (reason) live.restart = { status: 'manual_required', reason };
+        else if (!shouldRestart(live)) live.restart.status = 'expired';
+        else checkedRestart = batch.id;
+        if (live.restart.status !== 'waiting') await save();
+      }
+      batch.restart = live.restart;
+      return live.restart.status === 'waiting';
+    });
+  }
+
   async function restartAfterNotice(batch) {
     const force = isInterrupt(batch);
     const valid = () => !signal.aborted && cancelledRestart !== batch.id && !archived(batch.rootId) && Date.now() < batch.deadline;
+    if (!await prepareRestart(batch)) {
+      if (batch.restart.status === 'manual_required' && desktop) await manualNotice(batch);
+      return;
+    }
     let status;
     try {
       status = await waitForDesktop({ desktop, activity, continuation, get, id: batch.id, rootId: batch.rootId, signal, valid, idleQuietMs, pollMs,
@@ -257,6 +333,7 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
       live.restart = { status };
       await save();
     });
+    if (helperUnavailable(status)) await manualNotice(batch);
   }
   function caller(exec) {
     const agent = exec?.agent;
@@ -347,7 +424,8 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
       if (!batch) return { ...(args.id !== undefined && { id: args.id }), status: 'not_found' };
       const redact = rows => visibleActivity(rows, owner.rootId);
       const effective = await activated(batch, get('pluginManager'), self, runId, filename);
-      return { ...projectBatch(effective, redact), ...(args.includeActive && { active: redact(activity.active()) }) };
+      return { ...projectBatch(effective, redact), installationStatus: batch.status,
+        ...(args.includeActive && { active: redact(activity.active()) }) };
     }
     if (args.action !== 'cancel' || !args.id) throw new Error('cancel requires a batch id');
     const callSignal = exec.signal ? AbortSignal.any([exec.signal, signal]) : signal;
@@ -696,9 +774,10 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
     const label = { completed: '已完成', 'restart-required': '已保存', partial: '部分已完成', failed: '失败',
       cancelled: '已取消', timed_out: '已超时', needs_review: '待核对' }[batch.status];
     const summary = `插件升级${label}（批次 ${batch.id.slice(0, 8)}）。`;
-    const detail = batch.restart?.status === 'waiting'
+    const detail = batch.restart?.status === 'manual_required' ? `自动重开不可用。${MANUAL_REOPEN}`
+      : batch.restart?.status === 'waiting'
       ? (isInterrupt(batch)
-        ? '正在重开 DeepSeek Harness，重开后将自动续跑此前暂停的会话。'
+        ? '准备重开 DeepSeek Harness，重开后将尝试续跑此前暂停的会话。'
         : '请处理草稿、附件和待确认事项。DSH 会在安全时重开一次；如出现原生退出提示，请选择退出或取消。')
       : '请用 safe_idle_plugin_upgrade 的 status 查看详情。';
     const noticeCap = isInterrupt(batch)
@@ -743,11 +822,9 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
             return;
           }
           if (unsent) {
-            if (unsent === batch && !batch.restart && batch.report.status === 'pending' && shouldRestart(batch)) {
-              await update(batch.id, async (live, save) => {
-                live.restart = batch.restart = { status: 'waiting' };
-                await save();
-              });
+            if (unsent === batch && (!batch.restart || batch.restart.status === 'waiting')
+                && batch.report.status === 'pending' && shouldRestart(batch)) {
+              await prepareRestart(batch);
             }
             await reportOne(unsent);
           } else {
@@ -846,7 +923,7 @@ export function registerSafeIdleUpgradeHost(ctx, timing) {
     scope.effect(() => () => engine.dispose(), 'harness-enhanced: stop safe idle upgrade worker');
     scope.tools.register(defineTool({
       name: NAME,
-      description: 'Queue local plugin upgrades. By default (interrupt: true), stops active chats, subagents and background jobs immediately, installs bundles, restarts Windows Desktop immediately when required, and automatically resumes stopped root sessions afterward. Pass interrupt: false to wait passively for natural idle. Use status to verify batch outcomes. Only the root can cancel a queued batch or a waiting restart.',
+      description: 'Queue local plugin upgrades. By default (interrupt: true), stops active chats, subagents and jobs, installs bundles, then resumes eligible roots after upgrade or restart. Pass interrupt: false to wait for idle. When required, Windows Desktop checks automatic restart availability. If unavailable, finish work and reopen normally; do not reinstall. Check status for installationStatus, items[].runtime, restart, desktopNoticeConfirmed and continuation.goals separately. Only the root can cancel a queued batch or waiting restart.',
       parameters: {
         action: { type: 'string', required: true, enum: ['install_bundle', 'status', 'cancel'] },
         paths: { type: 'array', items: { type: 'string' }, description: 'Absolute paths to already-downloaded local .tgz files; required for install_bundle.' },

@@ -5,6 +5,7 @@ import { registerSafeIdleUpgradeHost } from './safe-idle-upgrade-host.js';
 import { registerCacheWindowHost } from './cache-window-host.js';
 import { registerRetention } from './subagent-retention.js';
 import { registerForkMemoryHost } from './fork-memory-host.js';
+import { registerHistoryMemory } from './history-memory-host.js';
 import { registerContextHost } from './context-host.js';
 export { registerLocalSessionsHost } from './local-sessions-host.js';
 export { registerSubagentDiagnosticsHost } from './subagent-diagnostics-host.js';
@@ -31,6 +32,7 @@ export function apply(ctx) {
   registerCacheWindowHost(ctx);
   registerContextHost(ctx);
   registerForkMemoryHost(ctx);
+  registerHistoryMemory(ctx);
   registerRetention(ctx);
   // The Host read is optional. Both sidebar enhancements remain client-only.
   ctx.inject(['connection', 'sessions', 'sessionQuery'], scope => {

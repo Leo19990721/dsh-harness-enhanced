@@ -4,6 +4,8 @@
 
 从 `0.1.38` 起，`subagent_fork` 复制大段历史时，每批最多处理 1024 条记录。多个大分支依次创建，创建完成后可并行工作。你可以继续在原会话里使用 `subagent` 和 `subagent_fork`。
 
+从 `0.1.40` 起，Desktop 使用兼容的 v4 JSONL/Zstd 存储时，会依次解码达到 2 MiB 的历史包，复用同一会话同一版本的已解码结果，合并相同长文本，定期释放闲置的读取缓存。批量打开长会话时可能需要排队。此功能不改写会话文件。最近 24 次本地内存采样和本轮计数保存在当前配置目录的 `plugin-data/dsh-history-memory/status.json`，不含会话正文。独立版 `@local/dsh-history-memory` 仍在运行时，内置功能等待它释放后再接管。升级后可停用独立版，确认状态文件中 `provider` 为 `harness-enhanced` 且进程号与当前后台一致。
+
 Windows Desktop 使用 v4 JSONL/Zstd 存储时，插件启动约 30 秒后自动检查，之后每天检查一次。只处理已完成、结果已送达主会话且长期未使用的直属子代理。满 7 天可无损重压缩，满 30 天可精简部分过长的文件读取和检索输出。主会话历史保持原样。
 
 处理前插件会保留原件，处理成功后把备份移入 Windows 回收站。运行结果见当前配置目录下的 `plugin-data/harness-enhanced/subagent-retention/status.json`。

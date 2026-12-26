@@ -20,6 +20,7 @@ await inlineModules('FAILED_MESSAGE_UI', ['failure-proof.js', 'restore-draft.js'
 await inlineModules('DIRECTORY_LINK_CLIENT', ['local-link-path.js', 'directory-link-client.js']);
 await inlineModules('SUBAGENT_UI_CLIENT', ['subagent-ui.js', 'subagent-ui-client.js']);
 await inlineModules('COPY_TOOLTIP_CLIENT', ['copy-tooltip-client.js']);
+await inlineModules('COLLABORATION_CLIENT', ['collaboration-client.js']);
 await inlineModules('DRAFT_ATTACHMENT_CLIENT', ['safe-idle-upgrade-client.js', 'restart-client.js', 'draft-attachment-client.js']);
 await inlineModules('CACHE_WINDOW_CLIENT', ['cache-window.js', 'cache-window-client.js']);
 await inlineModules('CONTEXT_CLIENT', ['context-client.js']);

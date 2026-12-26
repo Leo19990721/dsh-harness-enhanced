@@ -6,6 +6,7 @@ window.__ModuleLoader__.load({
     /* __DIRECTORY_LINK_CLIENT__ */
     /* __SUBAGENT_UI_CLIENT__ */
     /* __COPY_TOOLTIP_CLIENT__ */
+    /* __COLLABORATION_CLIENT__ */
     /* __DRAFT_ATTACHMENT_CLIENT__ */
     /* __CACHE_WINDOW_CLIENT__ */
     /* __CONTEXT_CLIENT__ */
@@ -156,6 +157,9 @@ window.__ModuleLoader__.load({
         ctx.effect(() => attach(window), 'harness-enhanced: expand remaining sessions');
         ctx.effect(() => attachCopyTooltip(window), 'harness-enhanced: dismiss stale code copy tooltips');
         hideSidebarMore(ctx.slots);
+        ctx.inject(['slots', 'uiConversation'], scope => {
+          registerCollaborationLabel(scope, require('react'));
+        });
         ctx.inject(['slots', 'sessions', 'connection', 'locale', 'contextMenus'], scope => {
           scope.effect(() => attachDirectoryLinks(scope), 'harness-enhanced: local Chat links');
         });

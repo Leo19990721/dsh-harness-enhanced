@@ -169,7 +169,7 @@ GPT 以最近一次实测输入（含缓存）和输出加上之后的新内容�
 
 `0.1.37` 起 `local_read_session` 从最新记录开始计算返回预算，达到 48 KiB 后停止序列化更早的记录。每条上限仍为 16 KiB，返回顺序和向前翻页的游标保持不变。
 
-用 `local_send_message` 给同机的另一个主会话发协作提醒：它忙时会在下一步读到，空闲时会被唤醒。同机协作消息带发送会话标记；`accepted` 表示已入收件箱，不是已读。你在输入框选择的排队方式照旧。
+用 `local_send_message` 给同机的另一个主会话发协作提醒：它忙时会在下一步读到，空闲时会被唤醒。`0.1.47` 起，聊天气泡按消息首行的协作编号显示会话当前名称，悬停可看原编号，旧消息也适用。跨机查看时只查所属主机的会话列表，查不到名称时保留编号。这是显示别名，不能用来验证身份。原消息和 AI 回信用的编号保持不变。`accepted` 表示已入收件箱，不是已读。你在输入框选择的排队方式照旧。
 
 内置模块 `local-sessions`（默认启用）提供 7 个本机跨会话工具：`local_list_sessions`、`local_read_session`、`local_create_session`、`local_send_message`、`local_wait_sessions`、`local_interrupt_session`、`local_get_operation`。所有工具均采用严格 JSON Schema 校验，并返回完整 JSON 文本以便全路由无损读取。
 

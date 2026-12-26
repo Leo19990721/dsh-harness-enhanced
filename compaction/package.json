@@ -1,0 +1,17 @@
+{
+  "name": "@local/dsh-harness-compaction",
+  "version": "0.1.46",
+  "private": true,
+  "type": "module",
+  "description": "Context budgets and scoped compaction for DeepSeek Harness presets.",
+  "exports": {
+    ".": "./preset-overlay.js",
+    "./backend": "./compaction-backend.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./backend/locale/*.json": "./locale/*.json",
+    "./backend/icon": "./icon.svg"
+  },
+  "files": ["preset-overlay.js", "context-host.js", "compaction-backend.js", "compaction-policy.js", "compaction.js", "cordis.patch.yml", "locale/*.json", "icon.svg", "README.md"],
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}

@@ -18,9 +18,11 @@ const include = await import(pathToFileURL(require.resolve('@deepseek-ai/cordis-
 const parse = include.parseEntryYaml ?? (text => require('js-yaml').load(text, { schema: include.entryListSchema }));
 const patch = parse(await readFile(new URL('./cordis.patch.yml', import.meta.url), 'utf8'));
 const originals = boot.composeEntries([base]);
-const enhanced = boot.composeEntries([base, patch]);
+const stable = parse(await readFile(new URL('./compaction/cordis.patch.yml', import.meta.url), 'utf8'));
+const enhanced = boot.composeEntries([base, patch, stable]);
 assert.deepEqual(enhanced.filter(row => row.id.startsWith('preset-')), originals);
-assert.equal(enhanced.filter(row => row.name === '@local/dsh-harness-enhanced/preset-overlay').length, 1);
+assert.equal(enhanced.filter(row => row.name === '@local/dsh-harness-compaction').length, 1);
+assert.ok(!boot.composeEntries([patch]).some(row => /compaction|preset-overlay/.test(row.name)));
 for (const id of ids) {
   const entry = originals.find(row => row.id === `preset-${id}`);
   assert.equal(entry.name, '@deepseek-ai/dsh-agent-preset');

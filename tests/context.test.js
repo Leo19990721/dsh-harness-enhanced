@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { cancelledCompaction, contextProgress, registerContextUi } from '../context-client.js';
-import { previewSwitch, registerContextHost } from '../context-host.js';
+import { previewSwitch, registerContextHost } from '../compaction/context-host.js';
 
 const id = '00000000-1111-4000-8000-111111111111';
 const error = '[object Object]';
@@ -72,6 +72,7 @@ test('local read route rejects arbitrary target, malformed id, cold or child ses
   registerContextHost({ inject(_, mount) { mount({ effect() {}, agents: { get(id) { reads++; return id === 'child' ? { session: { header: { origin: 'subagent' } } } : undefined; } },
     connection: { fetch: { register(spec) { route = spec; } } } }); } });
   assert.deepEqual(route.methods, ['GET']);
+  assert.equal(route.path, '/api/harness-compaction.context');
   for (const query of ['sessionId=x&model=foreign', 'sessionId=x&compactionId=bad', 'sessionId=remote:foo', 'sessionId=x', 'sessionId=child']) {
     const res = await route.fetch(new Request('http://localhost' + route.path + '?' + query));
     assert.equal(res.status, 204); assert.equal(res.headers.get('cache-control'), 'no-store');

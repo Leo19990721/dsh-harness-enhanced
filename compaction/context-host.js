@@ -1,6 +1,8 @@
-import { isSessionId, isCompactionId } from './failure-proof.js';
 import { inputBudget } from './compaction-policy.js';
 import { activePressure, price } from './compaction.js';
+
+const isSessionId = id => typeof id === 'string' && /^[A-Za-z0-9_-]{1,200}$/.test(id);
+const isCompactionId = id => typeof id === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id);
 
 // Read only the selected route of an already loaded local session. No prompt,
 // generation, history fetch, session activation or client-supplied model to resolve.
@@ -28,7 +30,7 @@ export function registerContextHost(ctx) {
     const lifetime = new AbortController();
     scope.effect(() => () => lifetime.abort());
     scope.connection.fetch.register({
-      path: '/api/harness-enhanced.context', methods: ['GET'], requestBody: 'buffered',
+      path: '/api/harness-compaction.context', methods: ['GET'], requestBody: 'buffered',
       async fetch(request) {
         const headers = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
         const absent = () => new Response(null, { status: 204, headers });

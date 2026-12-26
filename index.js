@@ -7,7 +7,6 @@ import { registerRetention } from './subagent-retention.js';
 import { registerForkMemoryHost, registerDelegation } from './fork-memory-host.js';
 import { registerHistoryMemory } from './history-memory-host.js';
 import { activity } from './memory-trends.js';
-import { registerContextHost } from './context-host.js';
 export { registerLocalSessionsHost } from './local-sessions-host.js';
 export { registerSubagentDiagnosticsHost } from './subagent-diagnostics-host.js';
 
@@ -31,7 +30,6 @@ export function apply(ctx) {
   registerDirectoryLinkHost(ctx);
   registerSafeIdleUpgradeHost(ctx);
   registerCacheWindowHost(ctx);
-  registerContextHost(ctx);
   // Cordis gives separate injections distinct service proxies. Use a private
   // shared identity for this plugin instance, not the proxy as the queue key.
   const memoryLane = { trace:activity() };

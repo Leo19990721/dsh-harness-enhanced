@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { installCompaction, price } from '../compaction.js';
-import { chooseChunkPrefix, choosePrefix, estimatedInput, SUMMARY_PROMPT_MARGIN } from '../compaction-policy.js';
+import { installCompaction, price } from '../compaction/compaction.js';
+import { chooseChunkPrefix, choosePrefix, estimatedInput, SUMMARY_PROMPT_MARGIN } from '../compaction/compaction-policy.js';
 
 const text = text => ({ type: 'text', text });
 const thought = { type: 'reasoning', text: '过程'.repeat(40_000) };

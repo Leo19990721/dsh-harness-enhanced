@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Harness Compaction",
+    "description": "Trim old tool output and summarize history for the selected model. Update separately from Harness Enhanced. Existing sessions retain their preset revision and may require a restart."
+  }
+}

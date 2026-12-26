@@ -42,7 +42,7 @@ export function contextProgress(value, zh) {
 
 async function contextRead(view, sessionId, signal, compactionId) {
   if (!isSessionId(sessionId) || (compactionId !== undefined && !isCompactionId(compactionId))) return;
-  const url = new URL('api/harness-enhanced.context', view.document.baseURI);
+  const url = new URL('api/harness-compaction.context', view.document.baseURI);
   if (url.protocol !== view.location.protocol || url.host !== view.location.host || url.username || url.password) return;
   url.searchParams.set('sessionId', sessionId);
   if (compactionId) url.searchParams.set('compactionId', compactionId);

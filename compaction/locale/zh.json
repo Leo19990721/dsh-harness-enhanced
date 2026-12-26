@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Harness Compaction · 上下文压缩",
+    "description": "按模型窗口裁剪旧工具输出并压缩历史，保留当前指令和最新结果。独立于 Harness Enhanced 更新。已有会话会保留原预设，更新压缩策略后可能需要重开。"
+  }
+}

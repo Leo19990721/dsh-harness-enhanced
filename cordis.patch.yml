@@ -1,7 +1,5 @@
-# Preserve the installed Host's preset declarations and custom overrides.
+# Preset-scoped modules live in the independently installed compaction bundle.
 - insert:
-    - id: harness-enhanced-preset-overlay
-      name: '@local/dsh-harness-enhanced/preset-overlay'
     - id: harness-enhanced
       name: '@local/dsh-harness-enhanced'
     - id: subagent-all-models

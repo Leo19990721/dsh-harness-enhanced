@@ -1,18 +1,18 @@
 // Run through Electron as Node, with the signed installation supplied as the only DSH API source.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { createRequire, registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { create as tar } from 'tar';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { failureProof } from '../../failure-proof.js';
 import { recoverFailedText } from '../../failed-message.js';
-import { previewSwitch, registerContextHost } from '../../context-host.js';
-import { activePressure } from '../../compaction.js';
+import { previewSwitch, registerContextHost } from '../../compaction/context-host.js';
+import { activePressure } from '../../compaction/compaction.js';
 
 const root = resolve(process.argv[2]);
 const require = createRequire(join(root, 'package.json'));
@@ -51,7 +51,7 @@ const BAND = 184_960;
 const codeOf = session => session.snapshotEvents().at(-1)?.data.reason?.error?.code;
 const events = (session, type) => session.snapshotEvents().filter(event => event.type === type);
 const append = { surfaceOp: 'append' };
-const backendUrl = new URL('../../compaction-backend.js', import.meta.url);
+const backendUrl = new URL('../../compaction/compaction-backend.js', import.meta.url);
 const packUrl = new URL('../../cordis.patch.yml', import.meta.url);
 const parse = include.parseEntryYaml ?? (text => require('js-yaml').load(text, { schema: include.entryListSchema }));
 const load = async url => parse(await readFile(url, 'utf8'));
@@ -121,18 +121,26 @@ const presetOf = ({ stockOnly = false, pruner = true, compactionConfig } = {}) =
   ] }],
 });
 
+async function mountProviders(ctx) {
+  for (const plugin of [llm.default, ...dataProviders.map(row => row.default), sessions.default, projections.default, tools.default, nativeTools, agents.default, meter.default, commands.default, retry]) {
+    if (plugin === tools.default) await ctx.plugin(prompt.default, { personaPrefix: SYSTEM });
+    await ctx.plugin(plugin);
+  }
+  await ctx.plugin(presets.default, { default: 'fixture' });
+}
+
 async function harness(t, options = {}) {
   const ctx = new cordis.Context();
   ctx.baseUrl = anchor;
   t.after(() => ctx.fiber.dispose());
   await ctx.plugin(loader.default);
   ctx.loader.builtins.group = loader.Group;
-  for (const plugin of [llm.default, ...dataProviders.map(row => row.default), sessions.default, projections.default, tools.default, nativeTools, agents.default, meter.default, commands.default, retry]) {
-    if (plugin === tools.default) await ctx.plugin(prompt.default, { personaPrefix: SYSTEM });
-    await ctx.plugin(plugin);
-  }
-  await ctx.plugin(presets.default, { default: 'fixture' });
-  const unregister = await ctx.agentPresets.register(presetOf(options));
+  await mountProviders(ctx);
+  return attachFixture(ctx, options);
+}
+
+async function attachFixture(ctx, options = {}, preset = presetOf(options)) {
+  const unregister = await ctx.agentPresets.register(preset);
   const roster = await ctx.agentPresets.list();
   assert.deepEqual(roster, [{ id: 'fixture' }]);
   const adapter = new Adapter();
@@ -230,8 +238,184 @@ function assertAdmittedOnce(agent, id) {
   assert.equal(agent.session.deriveMessages().filter(message => message.id === id).length, 1);
 }
 
+test('installed HMR: a retained preset still requires restart after removing its declaration', async t => {
+  const { ctx, createHandle, unregister } = await harness(t);
+  const resident = await createHandle();
+  const dir = await mkdtemp(join(await realpath(tmpdir()), 'dsh-hmr-plan-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const [timer, reloader] = await Promise.all([fromDsh('cordis-plugin-timer'), fromDsh('dsh-hmr')]);
+  await ctx.plugin(timer.default);
+  await ctx.plugin(reloader.default, { base: pathToFileURL(`${dir}/`).href, root: [] });
+  const overlay = new URL('../../compaction/preset-overlay.js', import.meta.url).href;
+  await ctx.loader.root.update([{ id: 'overlay', name: overlay }]);
+  await ctx.loader.await();
+  const roots = [fileURLToPath(new URL('../../', import.meta.url))];
+  const changed = [backendUrl.href, overlay];
+  const plan = () => ctx.hmr.planReplacement(changed, roots);
+  const initial = await plan();
+  assert.ok(initial.evicted.has(overlay));
+  assert.deepEqual(initial.pending, [{ url: backendUrl.href, reason: 'unmanaged-plugin' }]);
+  await unregister();
+  assert.deepEqual((await plan()).pending, initial.pending);
+  await resident.dispose();
+  assert.deepEqual((await plan()).pending, []);
+});
+
+async function isolatedManager(t, withPreset = false) {
+  const home = await mkdtemp(join(await realpath(tmpdir()), 'dsh-hmr-bundles-'));
+  const dir = join(home, 'profiles', 'fixture');
+  const profile = { name: 'fixture', dir, home, installAnchor: join(root, 'package.json'), startedBundles: [],
+    patchPath: join(dir, 'cordis.patch.yml'), overlayPaths: [], packageManager: { command: process.env.HMR_FIXTURE_PNPM } };
+  let mounted;
+  t.after(async () => {
+    try { await mounted?.fiber.dispose(); }
+    finally { await rm(home, { recursive: true, force: true }); }
+  });
+  boot.initProfile(dir, []);
+  const base = join(dir, 'cordis.yml');
+  const standard = { ...presetOf({ stockOnly: true }), id: 'standard' };
+  await writeFile(base, JSON.stringify(withPreset ? [{ id: 'preset-standard', name: '@deepseek-ai/dsh-agent-preset', config: standard }] : []));
+  const homeURL = pathToFileURL(`${home}/`).href;
+  const hooks = registerHooks({ resolve(id, context, next) {
+    if (id.startsWith('@deepseek-ai/') && context.parentURL?.startsWith(homeURL)) {
+      return next(id, { ...context, parentURL: anchor });
+    }
+    if (id.startsWith('@local/dsh-harness-') && context.parentURL?.startsWith(pathToFileURL(root).href)) {
+      return next(id, { ...context, parentURL: pathToFileURL(join(dir, 'package.json')).href });
+    }
+    return next(id, context);
+  } });
+  t.after(() => hooks.deregister());
+  const [timer, reloader, manager] = await Promise.all([fromDsh('cordis-plugin-timer'), fromDsh('dsh-hmr'), fromDsh('dsh-plugin-manager')]);
+  let ready;
+  const ctx = await boot.boot('dsh', base, [], async c => {
+    c.provide('profileContext', profile);
+    c.provide('appReady', { onReady(fn) { ready = fn; return () => {}; } });
+    await c.plugin(timer.default);
+    await c.plugin(reloader.default, { base: pathToFileURL(`${dir}/`).href, root: [] });
+    await c.plugin(manager.default);
+    if (withPreset) {
+      await mountProviders(c);
+      c.provide('subagentModelSelection', {});
+      c.provide('goals', { get() {} });
+    }
+  });
+  mounted = ctx;
+  ready();
+  return { ctx, home, dir };
+}
+
+test('installed manager: migrate the published single bundle with a resident agent', { skip: !process.env.HMR_FIXTURE_PACKS || !process.env.HMR_FIXTURE_PNPM }, async t => {
+  const { ctx } = await isolatedManager(t, true);
+  const main = '@local/dsh-harness-enhanced', stable = '@local/dsh-harness-compaction';
+  const install = async (name, version) => {
+    const tgz = join(process.env.HMR_FIXTURE_PACKS, `${name.slice(1).replace('/', '-')}-${version}.tgz`);
+    const result = await ctx.pluginManager.installBundle(tgz, { enabled: true, requestId: randomUUID(), expected: { name, version } });
+    assert.equal(result.error, undefined, JSON.stringify(result.error));
+    assert.deepEqual(result.warnings ?? [], []);
+    return result;
+  };
+  const moduleOf = agent => ctx.agentPresets.inspectCompositions(agent.ctx).flatMap(row => row.modules.map(m => m.moduleName)).filter(n => n.endsWith('/backend') || n.endsWith('/compaction') || n.endsWith('dsh-compaction-basic'));
+  const create = async () => (await ctx.agents.create({ sessionId: `fixture-${randomUUID()}`, agentOptions: { provider: 'codex', model: ASTRA },
+    async setup(scope) { await ctx.agentPresets.mount(scope, 'standard'); } })).agent;
+  ctx.llm.registerAdapter(['codex'], new Adapter());
+  await ctx.plugin(loop.default);
+  assert.equal((await install(main, '0.1.45')).application, 'applied');
+  const old = await create();
+  assert.deepEqual(moduleOf(old), [`${main}/compaction`]);
+  assert.equal((await install(stable, '0.1.46')).application, 'applied');
+  assert.deepEqual(moduleOf(old), [`${main}/compaction`]);
+  assert.equal(moduleOf(await create()).length, 1);
+  const result = await install(main, '0.1.46');
+  assert.equal(result.application, 'restart-required');
+  assert.equal(result.restartReason, 'unmanaged-plugin');
+  const fresh = await create();
+  assert.deepEqual(moduleOf(fresh), [`${stable}/backend`]);
+  assert.deepEqual(moduleOf(old), [`${main}/compaction`]);
+  for (const agent of [old, fresh]) {
+    assert.equal(ctx.agentPresets.serviceFor(agent, 'compaction').constructor.name, 'RoutedCompaction');
+    await send(ctx, agent, 'after migration');
+    assert.equal(codeOf(agent.session), undefined);
+  }
+  const disabled = await ctx.pluginManager.setBundleEnabled(stable, false);
+  assert.ok(['applied', 'restart-required'].includes(disabled.application), JSON.stringify(disabled.error));
+  assert.deepEqual(moduleOf(await create()), ['@deepseek-ai/dsh-compaction-basic']);
+  assert.ok(['applied', 'restart-required'].includes((await install(main, '0.1.45')).application));
+  assert.deepEqual(moduleOf(await create()), [`${main}/compaction`]);
+});
+
+test('installed manager: independent preset package survives ordinary Host upgrades', { skip: !process.env.HMR_FIXTURE_PNPM }, async t => {
+  const { ctx, home, dir } = await isolatedManager(t);
+  const stable = '@local/fixture-stable', main = '@local/fixture-changing';
+  async function install(name, version) {
+    const source = join(home, `input-${name.slice(7)}-${version}`);
+    await mkdir(join(source, 'package'), { recursive: true });
+    const id = name.slice(7);
+    const manifest = { name, version, type: 'module', exports: { '.': './index.js' }, dsh: { bundle: { patch: './cordis.patch.yml' } } };
+    const files = { 'package.json': JSON.stringify(manifest), 'cordis.patch.yml': JSON.stringify([{ insert: [{ id, name }] }]),
+      'index.js': `export function apply(ctx) { ctx.provide('${name === main ? 'changing' : 'stable'}Version', '${version}'); }` };
+    if (name === stable) {
+      for (const file of ['compaction-backend.js', 'compaction.js', 'compaction-policy.js']) {
+        files[file] = await readFile(new URL(`../../compaction/${file}`, import.meta.url));
+      }
+    }
+    for (const [file, data] of Object.entries(files)) await writeFile(join(source, 'package', file), data);
+    const tgz = join(source, 'fixture.tgz');
+    await tar({ cwd: source, file: tgz, gzip: true }, ['package']);
+    const result = await ctx.pluginManager.installBundle(tgz, { enabled: true, requestId: randomUUID(), expected: { name, version } });
+    assert.equal(result.error, undefined);
+    assert.deepEqual(result.warnings ?? [], []);
+    return result;
+  }
+  assert.equal((await install(stable, '1.0.0')).application, 'applied');
+  assert.equal((await install(main, '1.0.0')).application, 'applied');
+  assert.equal(ctx.get('changingVersion'), '1.0.0');
+  const preset = join(dir, 'node_modules', stable, 'compaction-backend.js');
+  const identity = async () => { const s = await stat(preset); return [s.ino, s.size, s.mtimeMs]; };
+  const before = await identity();
+  // Hold the real backend in a DSH preset across the native replacement.
+  await mountProviders(ctx);
+  const config = presetOf();
+  config.plugins[0].config[0].name = pathToFileURL(preset).href;
+  const { create, adapter } = await attachFixture(ctx, {}, config);
+  const resident = await create();
+  const engine = agent => ctx.agentPresets.serviceFor(agent, 'compaction');
+  // A service proxy's .ctx can point at the caller. Inspect the registry that
+  // owns the mounted preset entry, not the root reading its service.
+  const backend = await import(pathToFileURL(preset).href);
+  const ownerUid = () => {
+    const owners = [...ctx.registry.get(backend).fibers];
+    assert.equal(owners.length, 1);
+    assert.equal(owners[0].state, 2);
+    return owners[0].uid;
+  };
+  const uid = ownerUid();
+  assert.ok(uid > 0);
+  assert.equal(engine(resident).constructor.name, 'RoutedCompaction');
+  await send(ctx, resident, 'before upgrade');
+  assert.equal((await install(main, '1.0.1')).application, 'applied');
+  assert.equal(ctx.get('changingVersion'), '1.0.1');
+  assert.deepEqual(await identity(), before);
+  assert.equal(ownerUid(), uid);
+  await send(ctx, resident, 'after upgrade');
+  const fresh = await create();
+  assert.equal(engine(fresh).constructor.name, 'RoutedCompaction');
+  await send(ctx, fresh, 'new agent');
+  assert.equal(adapter.ordinary.length, 3);
+  assert.equal(events(resident.session, 'turn/end').length, 2);
+  assert.equal(events(fresh.session, 'turn/end').length, 1);
+  assert.equal(codeOf(resident.session), undefined);
+  assert.equal(codeOf(fresh.session), undefined);
+  assert.equal(ctx.get('stableVersion'), '1.0.0');
+  const changed = await install(stable, '1.0.1');
+  assert.equal(changed.application, 'restart-required');
+  assert.equal(changed.restartReason, 'unmanaged-plugin');
+});
+
 test('installed overlays preserve native entries except the compaction backend', async () => {
-  const patches = await load(packUrl);
+  const main = await load(packUrl);
+  assert.ok(!main.some(row => row.insert?.some(entry => /compaction|preset-overlay/.test(entry.name))));
+  const patches = [...main, ...await load(new URL('../../compaction/cordis.patch.yml', import.meta.url))];
   const base = (await Promise.all(['standard', 'ptc', 'cordis', 'minimal'].map(id => load(join(root, 'node_modules', '@deepseek-ai', 'dsh-web-app', 'presets', `${id}.patch.yml`))))).flat();
   const original = boot.composeEntries([base]);
   const enhanced = boot.composeEntries([base, patches]);
@@ -239,9 +423,9 @@ test('installed overlays preserve native entries except the compaction backend',
   // the Host's !!js nodes. Do not pin presets to the presence of a new service.
   const declarations = enhanced.filter(entry => entry.id.startsWith('preset-'));
   assert.deepEqual(declarations, original);
-  const overlay = enhanced.find(entry => entry.id === 'harness-enhanced-preset-overlay');
-  assert.equal(overlay.name, '@local/dsh-harness-enhanced/preset-overlay');
-  const provider = await import('../../preset-overlay.js');
+  const overlay = enhanced.find(entry => entry.id === 'harness-compaction');
+  assert.equal(overlay.name, '@local/dsh-harness-compaction');
+  const provider = await import('../../compaction/preset-overlay.js');
   const ctx = new cordis.Context();
   ctx.baseUrl = anchor;
   const active = new Map();
@@ -249,7 +433,7 @@ test('installed overlays preserve native entries except the compaction backend',
   const expected = original.map(row => row.config);
   const normalized = structuredClone(original).map(entry => {
     const backend = entry.config.plugins.find(row => row.id === 'compaction').config.find(row => row.id === 'compaction-basic');
-    backend.name = '@local/dsh-harness-enhanced/compaction';
+    backend.name = '@local/dsh-harness-compaction/backend';
     return entry.config;
   });
   try {

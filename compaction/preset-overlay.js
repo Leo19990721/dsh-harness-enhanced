@@ -1,6 +1,7 @@
 // Patch the installed declaration at resolution time, never the Loader's raw
 // configuration. In particular do not ship a copy of an older Host's presets.
-export const name = 'harness-enhanced-preset-overlay';
+import { registerContextHost } from './context-host.js';
+export const name = 'harness-compaction';
 export const inject = ['loader'];
 const presets = new Set(['standard', 'ptc', 'cordis', 'minimal']);
 const ACTIVE = 2, LOADING = 1;
@@ -21,13 +22,14 @@ function overlay(config) {
     if (row.id !== 'compaction' || row.name !== 'cordis:group' || !row.group
       || row.isolate?.compaction !== true || !Array.isArray(row.config)) return row;
     const children = replace(row.config, child => child.id === 'compaction-basic' && child.name === '@deepseek-ai/dsh-compaction-basic'
-      ? { ...child, name: '@local/dsh-harness-enhanced/compaction' } : child);
+      ? { ...child, name: '@local/dsh-harness-compaction/backend' } : child);
     return children === row.config ? row : { ...row, config: children };
   });
   return plugins === config.plugins ? config : { ...config, plugins };
 }
 
 export async function apply(ctx) {
+  registerContextHost(ctx);
   const tree = ctx.loader;
   // Loader's traced service view and internal/config may wrap the same Fiber
   // differently. A uid belongs to one registration in this Cordis root.

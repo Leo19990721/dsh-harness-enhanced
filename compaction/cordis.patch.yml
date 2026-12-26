@@ -1,0 +1,3 @@
+- insert:
+    - id: harness-compaction
+      name: '@local/dsh-harness-compaction'

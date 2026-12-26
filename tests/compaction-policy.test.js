@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { inputBudget, pressurePlan, contextOwner, estimatedInput, trimToolContent, choosePrefix, chooseChunkPrefix, summaryEvidence, summaryDeclarations, summaryMessages, SUMMARY_CAP, CHECKPOINT_MARGIN, SUMMARY_PROMPT_MARGIN } from '../compaction-policy.js';
+import { inputBudget, pressurePlan, contextOwner, estimatedInput, trimToolContent, choosePrefix, chooseChunkPrefix, summaryEvidence, summaryDeclarations, summaryMessages, SUMMARY_CAP, CHECKPOINT_MARGIN, SUMMARY_PROMPT_MARGIN } from '../compaction/compaction-policy.js';
 
 const routed = (provider, model, window, maxTokens) => inputBudget({ provider, model, window, maxTokens });
 

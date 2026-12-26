@@ -46,6 +46,21 @@ test('minute data preserves an incident, not bodies, and merges restarts without
   assert.ok(!JSON.stringify(old).includes('private'));assert.equal(restart.faults,0);
 });
 
+test('search counters survive old archives and accumulate only observation deltas',async t=>{
+  const {archive,trace,dir,rows,file}=await fixture(t);
+  archive.add(sample(start));await archive.flush();
+  const [legacy]=await rows();delete legacy.eventSearches;legacy.searchMs='private';
+  await writeFile(file(start),JSON.stringify([legacy]));
+  const updated=trends(dir,trace);
+  const done=trace.begin('search','private-id');
+  updated.add(sample(start+5000,110,{eventSearches:2,searchMs:10,repeatReads:1,eventRepeats:1}));done();
+  updated.add(sample(start+60000,115,{eventSearches:3,searchMs:25,repeatReads:1,eventRepeats:1}));
+  await updated.flush();const [first,last]=await rows();
+  assert.deepEqual([first.eventSearches,first.searchMs,first.eventRepeats],[2,10,1]);
+  assert.deepEqual([last.eventSearches,last.searchMs,last.repeatReads],[1,15,0]);
+  assert.equal(first.operations[0].kind,'search');assert.doesNotMatch(JSON.stringify(first),/private/);
+});
+
 test('rotation retains the rolling seven-day window, discards expired owned buckets only',async t=>{
   const {dir,archive,rows,file}=await fixture(t);
   const folder=join(dir,'minutes');await mkdir(folder);

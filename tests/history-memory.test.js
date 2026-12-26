@@ -91,6 +91,27 @@ test('trim leaves live leases, unknown entries and migration state intact', () =
   assert.equal(install(storage, query), undefined);
 });
 
+test('bounded reuse extends only small snapshots with spare heap; exact repeats count without IDs', async () => {
+  const {storage,query,read}=fixture();
+  const guard=install(storage,query);
+  const id='private-session-id';
+  const first=await read(id,'revision1');
+  guard.trim(Date.now()+65000,false,true);
+  assert.equal(await read(id,'revision1'),first);
+  guard.trim(Date.now()+6000,true);
+  assert.notEqual(await read(id,'revision1'),first);
+  await read(id,'revision2');
+  await read('big','revision1',undefined,Buffer.alloc(9*1024**2));
+  guard.trim(Date.now()+65000,false,true);
+  assert.ok(!storage.coldLogMemo.has('big'));
+  guard.trim(Date.now()+136000,false,true);
+  assert.ok(!storage.coldLogMemo.has(id));
+  const sample=guard.sample();
+  assert.equal(sample.repeatReads,1);assert.equal(sample.searchScoped,0);
+  assert.doesNotMatch(JSON.stringify(sample),/private-session-id|revision1/);
+  guard.stop();
+});
+
 test('standalone owner is not displaced and an unloaded waiter never reattaches', () => {
   const { storage, query, reader } = fixture();
   const owner = install(storage, query);

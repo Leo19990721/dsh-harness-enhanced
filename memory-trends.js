@@ -4,8 +4,10 @@ import { join } from 'node:path';
 
 const minute = 60_000, hour = minute * 60;
 const counters = ['reads','encodes','waits','splitReads','forkWaits'];
+const searchFields = ['eventSearches','globalSearches','scopedSearches','indexReuses','searchMs','searchErrors','searchAborts',
+  'eventReads','globalReads','repeatReads','eventRepeats','globalRepeats'];
 const fields = ['start','last','samples','heapMin','heapMax','heapLast','externalMax','rssMax','pendingMax',...counters,'limit','peakAt','pid','startedAt'];
-const kinds = new Set(['decode','encode','query','fork','spawn','tool','prepare','request','compact','copy','admit','step']);
+const kinds = new Set(['decode','encode','query','search','globalSearch','fork','spawn','tool','prepare','request','compact','copy','admit','step']);
 const number = n => Number.isSafeInteger(n) && n >= 0 ? n : 0;
 const label = id => typeof id === 'string' && id.length > 0 && id.length <= 512
   ? createHash('sha256').update(id).digest('hex').slice(0,12) : '';
@@ -67,6 +69,7 @@ function clean(row, hourStart) {
   if (!row || !fields.every(k => number(row[k]) === row[k]) || row.start % minute ||
       row.start < hourStart || row.start >= hourStart + hour || row.last < row.start || row.last >= row.start + minute) return;
   const out = Object.fromEntries(fields.map(k => [k,row[k]]));
+  for (const k of searchFields) out[k]=number(row[k]);
   out.operations = [];
   if (Array.isArray(row.operations)) for (const op of row.operations.slice(0,14)) {
     if (!kinds.has(op?.kind) || typeof op.tag !== 'string' || !/^(?:[a-f0-9]{12})?$/.test(op.tag)) continue;
@@ -117,7 +120,7 @@ export function trends(dir, trace) {
         const row = bucket.rows.get(old.start);
         if (!row) bucket.rows.set(old.start,old);
         else {
-          for (const k of ['samples',...counters]) row[k]+=old[k];
+          for (const k of ['samples',...counters,...searchFields]) row[k]+=old[k];
           for (const k of ['rssMax','externalMax','pendingMax']) row[k]=Math.max(row[k],old[k]);
           row.heapMin=Math.min(row.heapMin,old.heapMin);
           if (old.incident && (!row.incident || old.heapMax>row.heapMax)) row.incident=old.incident;
@@ -163,6 +166,7 @@ export function trends(dir, trace) {
     r.heapMin=Math.min(r.heapMin,s.heapMiB); r.externalMax=Math.max(r.externalMax,s.externalMiB);
     r.rssMax=Math.max(r.rssMax,s.rssMiB); r.pendingMax=Math.max(r.pendingMax,s.pending+number(s.forkPending));
     for (const k of counters) r[k]+=Math.max(0,number(s[k])-number(last?.[k]));
+    for (const k of searchFields) r[k]=number(r[k])+Math.max(0,number(s[k])-number(last?.[k]));
     last=s;
     const sample=[s.at,s.heapMiB,s.externalMiB,s.rssMiB,s.pending+number(s.forkPending)];
     const peak=fresh || s.heapMiB > r.heapMax;

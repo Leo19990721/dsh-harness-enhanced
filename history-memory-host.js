@@ -4,8 +4,9 @@ import { createZstdDecompress, zstdCompress, constants } from 'node:zlib';
 import { promisify } from 'node:util';
 import { heavy, laneState, observeLane, underPressure } from './fork-memory-host.js';
 import { activity, trends, watchSessions } from './memory-trends.js';
+import { installSearch } from './search-memory.js';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 const MB = 1024 * 1024;
 const startedAt = Math.trunc(performance.timeOrigin);
@@ -135,7 +136,10 @@ export function install(storage, query, metrics, lane = storage) {
       storage[active]) return;
   const undo = [];
   const stats = { reads:0, queued:0, active:0, maxActive:0, hits:0, equalChars:0, evicted:0, maxHeapMiB:0, splitReads:0, largestFrameMiB:0 };
-  const touched = new WeakMap();
+  Object.assign(stats,{searchScoped:0,eventSearches:0,globalSearches:0,scopedSearches:0,indexReuses:0,
+    searchMs:0,lastSearchMs:0,maxSearchMs:0,searchErrors:0,searchAborts:0,
+    eventReads:0,globalReads:0,repeatReads:0,eventRepeats:0,globalRepeats:0});
+  const touched = new WeakMap(), sizes = new WeakMap(), recent = new Map();
   let disposed = false, pending = 0;
   const stop = () => { disposed = true; for (const f of undo.splice(0).reverse()) f(); };
   function replace(target, key, value) {
@@ -145,7 +149,7 @@ export function install(storage, query, metrics, lane = storage) {
       if (prior) Object.defineProperty(target,key,prior); else delete target[key]; });
   }
   // Only disposable read caches, never writers, migration data, live sessions or leases.
-  function trim(now, pressure) {
+  function trim(now, pressure, spare=false) {
     for (const [id,item] of reader.cache) {
       if (!item || item.refs !== 0) continue;
       if (!touched.has(item)) touched.set(item,now);
@@ -157,7 +161,10 @@ export function install(storage, query, metrics, lane = storage) {
       if (item?.status !== 'current') continue;
       if (!touched.has(item)) touched.set(item,now);
       const age = now - touched.get(item);
-      if (age >= 45000 || (pressure && age >= 5000)) {
+      // Low pressure: allow one extra retry interval only for modest logs.
+      // The native two-entry cap is unchanged. Never pin an object separately.
+      const ttl = spare && sizes.get(item) <= 8*MB ? 135000 : 45000;
+      if (age >= ttl || (pressure && age >= 5000)) {
         storage.coldLogMemo.delete(id); stats.evicted++;
       }
     }
@@ -166,7 +173,8 @@ export function install(storage, query, metrics, lane = storage) {
     const mem=process.memoryUsage();
     const heapMiB=mib(mem.heapUsed), limitMiB=mib(getHeapStatistics().heap_size_limit);
     stats.maxHeapMiB=Math.max(stats.maxHeapMiB,heapMiB);
-    if (maintain) trim(Date.now(), heapMiB >= limitMiB*0.52);
+    if (maintain) trim(Date.now(),heapMiB >= limitMiB*0.52 || heapMiB+mib(mem.external) >= limitMiB*0.72,
+      heapMiB+mib(mem.external) < limitMiB*0.35);
     return {...stats, ...laneState(lane), heapMiB, limitMiB, externalMiB:mib(mem.external), rssMiB:mib(mem.rss),
       pid:process.pid, startedAt, at:Date.now(), readerCap:reader.cacheCapacity,
       readConcurrency:corpus._persistedReadConcurrency, cached:reader.cache.size,
@@ -176,6 +184,7 @@ export function install(storage, query, metrics, lane = storage) {
     replace(storage,active,true);
     replace(reader,'cacheCapacity',1);
     replace(corpus,'_persistedReadConcurrency',1);
+    const searches = installSearch(query,storage,replace,stats,lane.trace);
     const original=storage.decodeStoredLog, parse=storage.readZstdPrefix;
     if (lane.trace && typeof corpus.load === 'function' && Object.isExtensible(corpus)) {
       const load = corpus.load;
@@ -205,6 +214,7 @@ export function install(storage, query, metrics, lane = storage) {
     });
     replace(storage,'decodeStoredLog',function(path,id,bytes,revision,signal) {
       if (disposed || !(bytes?.length>=large)) return original.apply(this,arguments);
+      const job=searches.getStore();
       if (pending || stats.active) stats.queued++;
       pending++;
       let started = false;
@@ -217,12 +227,24 @@ export function install(storage, query, metrics, lane = storage) {
           touched.set(memo,Date.now()); stats.hits++; return memo;
         }
         // Discard stale snapshots before allocating another very large graph.
-        if (!disposed) trim(Date.now(),true);
+        if (!disposed) {
+          const spare = bytes.length <= 8*MB && !pending && !lane.forkPending &&
+            getHeapStatistics().used_heap_size + process.memoryUsage().external < getHeapStatistics().heap_size_limit*0.35;
+          trim(Date.now(),!spare,spare);
+        }
+        const source = job && !job.done ? (job.single ? 'event' : 'global') : undefined;
+        if (source) stats[source+'Reads']++;
+        if (typeof revision==='string' && revision && typeof id==='string') {
+          const key=createHash('sha256').update(JSON.stringify([id,revision])).digest('hex');
+          if (recent.delete(key)) { stats.repeatReads++; if (source) stats[source+'Repeats']++; }
+          recent.set(key,true);
+          if (recent.size>128) recent.delete(recent.keys().next().value);
+        }
         stats.active++; stats.reads++; stats.maxActive=Math.max(stats.maxActive,stats.active);
         const end=lane.trace?.begin('decode',id,undefined,bytes.length);
         try {
           const value=await original.call(this,path,id,bytes,revision,signal);
-          if (value?.status==='current') touched.set(value,Date.now());
+          if (value?.status==='current') { touched.set(value,Date.now()); sizes.set(value,bytes.length); }
           return value;
         } finally { stats.active--; end?.(); }
       }, signal);

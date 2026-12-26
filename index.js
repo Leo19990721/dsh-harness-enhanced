@@ -4,7 +4,7 @@ import { registerDirectoryLinkHost } from './directory-link-host.js';
 import { registerSafeIdleUpgradeHost } from './safe-idle-upgrade-host.js';
 import { registerCacheWindowHost } from './cache-window-host.js';
 import { registerRetention } from './subagent-retention.js';
-import { registerForkMemoryHost } from './fork-memory-host.js';
+import { registerForkMemoryHost, registerDelegation } from './fork-memory-host.js';
 import { registerHistoryMemory } from './history-memory-host.js';
 import { registerContextHost } from './context-host.js';
 export { registerLocalSessionsHost } from './local-sessions-host.js';
@@ -31,8 +31,12 @@ export function apply(ctx) {
   registerSafeIdleUpgradeHost(ctx);
   registerCacheWindowHost(ctx);
   registerContextHost(ctx);
-  registerForkMemoryHost(ctx);
-  registerHistoryMemory(ctx);
+  // Cordis gives separate injections distinct service proxies. Use a private
+  // shared identity for this plugin instance, not the proxy as the queue key.
+  const memoryLane = {};
+  registerForkMemoryHost(ctx, memoryLane);
+  registerDelegation(ctx);
+  registerHistoryMemory(ctx, memoryLane);
   registerRetention(ctx);
   // The Host read is optional. Both sidebar enhancements remain client-only.
   ctx.inject(['connection', 'sessions', 'sessionQuery'], scope => {

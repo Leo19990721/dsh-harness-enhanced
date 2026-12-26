@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { registerForkMemoryHost } from '../fork-memory-host.js';
+import { registerForkMemoryHost, registerDelegation, heavy } from '../fork-memory-host.js';
 
 const header = { id: 'child', origin: 'subagent', isSeeded: true, version: 4 };
 const options = { inheritedEventCount: 2300, parentSource: { sessionId: 'parent' } };
@@ -70,7 +70,7 @@ test('regular spawn and short forks proceed during a long copy, and queued forks
   assert.deepEqual(log, ['spawn', 'short', 'second']);
 });
 
-test('unrelated histories and incompatible backends keep native behavior', async () => {
+test('seeded root copies are batched too; fresh sessions and incompatible backends stay native', async () => {
   const { store, mount } = fixture();
   const original = store.encodeMaterialization;
   store.compression = 'none';
@@ -80,7 +80,8 @@ test('unrelated histories and incompatible backends keep native behavior', async
   const old = mount(), next = mount();
   old();
   await store.encodeMaterialization({ ...header, origin: undefined }, 2300, Array(2301));
-  assert.deepEqual(store.calls, [['header', 2300, 2301]]);
+  await store.encodeMaterialization({ ...header, isSeeded: false }, 0, Array(2301));
+  assert.deepEqual(store.calls, [['header', 2300, 0], ['body',1024], ['body',1024], ['body',253], ['header',0,2301]]);
   next();
   assert.equal(store.encodeMaterialization, original);
 });
@@ -90,4 +91,30 @@ test('an encoding failure rejects the whole result', async () => {
   mount();
   store.encodeEventBatch = async () => { throw new Error('compression failed'); };
   await assert.rejects(store.encodeMaterialization(header, 2300, Array(2301)), /compression failed/);
+});
+
+test('long histories require a brief, without revoking the only available delegation route', () => {
+  let guard, text, available = true;
+  const tools = { registered: () => available, guard: cb => { guard = cb; } };
+  registerDelegation({ inject: (_, fn) => fn({ get: key => key === 'tools' ? tools : { context: entry => { text = entry.text; } } }) });
+  const agent = { session: { header, seq: 24000 } };
+  assert.match(text({ agent }), /self-contained/);
+  assert.equal(guard({ agent, name:'subagent_fork' }).info.code, 'USE_INDEPENDENT_SUBAGENT');
+  assert.equal(guard({ agent, name:'subagent' }), undefined);
+  available = false;
+  assert.equal(guard({ agent, name:'subagent_fork' }), undefined);
+  agent.session.seq = 5; available = true;
+  assert.equal(text({ agent }), '');
+});
+
+test('large reads and snapshot encoding share one lane even across failures', async () => {
+  const { store, mount } = fixture(); const stop = mount();
+  const gate = Promise.withResolvers();
+  const active = heavy(store, 'decode', () => gate.promise);
+  const encoding = store.encodeMaterialization(header, 2300, Array(2301));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(store.calls.length, 0);
+  gate.reject(new Error('read failed'));
+  await assert.rejects(active, /read failed/); await encoding;
+  assert.equal(store.calls.length, 4); stop();
 });

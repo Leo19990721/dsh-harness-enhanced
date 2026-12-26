@@ -1,12 +1,100 @@
 import { getHeapStatistics } from 'node:v8';
-import { mkdir, writeFile, rename, unlink } from 'node:fs/promises';
+import { mkdir, writeFile, rename, unlink, open } from 'node:fs/promises';
+import { createZstdDecompress, zstdCompress, constants } from 'node:zlib';
+import { promisify } from 'node:util';
+import { heavy, laneState, observeLane, underPressure } from './fork-memory-host.js';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 const MB = 1024 * 1024;
+const startedAt = Math.trunc(performance.timeOrigin);
 const active = Symbol.for('@local/dsh-history-memory/instance');
 const large = 2 * MB;
 const mib = n => Math.round(n / MB);
+const compress = promisify(zstdCompress);
+const fast = { params: { [constants.ZSTD_c_checksumFlag]: 1, [constants.ZSTD_c_compressionLevel]: 1 } };
+
+// Optimise ONLY complete, checksummed, dictionary-free v4 snapshots. Offsets
+// for torn-tail recovery must always refer to the original artifact. No disk
+// writes and no independent JSON parser: the native scanner checks every row.
+function snapshotRange(bytes) {
+  let pos = 0, count = 0, range;
+  while (pos < bytes.length) {
+    const start = pos;
+    if (pos + 5 > bytes.length || bytes.readUInt32LE(pos) !== 0xfd2fb528) return;
+    const descriptor = bytes[pos + 4];
+    if ((descriptor & 31) !== 4) return;
+    const single = Boolean(descriptor & 32);
+    const sizeBytes = [single ? 1 : 0, 2, 4, 8][descriptor >> 6];
+    pos += 5 + (single ? 0 : 1);
+    if (pos + sizeBytes > bytes.length) return;
+    if (count === 1 && sizeBytes) {
+      const size = sizeBytes === 8 ? Number(bytes.readBigUInt64LE(pos))
+        : bytes.readUIntLE(pos,sizeBytes) + (sizeBytes === 2 ? 256 : 0);
+      if (size < 3 * bytes.length) return;
+    }
+    pos += sizeBytes;
+    for (;;) {
+      if (pos + 3 > bytes.length) return;
+      const block = bytes.readUIntLE(pos, 3), type = (block >> 1) & 3;
+      if (type === 3) return;
+      pos += 3 + (type === 1 ? 1 : block >> 3);
+      if (block & 1) break;
+    }
+    pos += 4;
+    if (pos > bytes.length) return;
+    if (++count === 2) {
+      // Only target a dominant initial frame. Never duplicate an unbounded
+      // append suffix or spend memory re-packing a small ordinary batch.
+      if (pos - start < 8 * MB || bytes.length - pos > 12 * MB || start > 128 * 1024) return;
+      range = [start, pos];
+    }
+  }
+  return range;
+}
+
+// Bound the native decoder's scratch buffers: it otherwise collects every
+// output chunk and then allocates a second full-size contiguous frame. Use
+// smaller checksummed frames in memory. The native scanner joins split rows.
+export async function boundedSnapshot(bytes, signal, stats) {
+  if (!Buffer.isBuffer(bytes) || bytes.length < 8 * MB) return bytes;
+  const range = snapshotRange(bytes);
+  if (!range) return bytes;
+  signal?.throwIfAborted();
+  const [start, end] = range, parts = [bytes.subarray(0, start)];
+  const input = createZstdDecompress({ chunkSize: 256 * 1024 });
+  const block = Buffer.allocUnsafe(2 * MB);
+  let used = 0, total = 0, budget = Math.min(64 * MB, bytes.length * 2) - start - (bytes.length - end);
+  const emit = async data => {
+    const frame = await compress(data, fast);
+    budget -= frame.length;
+    if (budget < 0) return false;
+    parts.push(frame);
+    return true;
+  };
+  try {
+    input.end(bytes.subarray(start, end));
+    for await (const chunk of input) {
+      signal?.throwIfAborted();
+      total += chunk.length;
+      for (let i = 0; i < chunk.length;) {
+        const n = chunk.copy(block, used, i, i + block.length - used);
+        i += n; used += n;
+        if (used === block.length) {
+          if (!await emit(block)) return bytes;
+          used = 0;
+        }
+      }
+    }
+    if (used && !await emit(block.subarray(0, used))) return bytes;
+    signal?.throwIfAborted();
+    if (!total || input.bytesWritten !== end - start || total < 3 * bytes.length) return bytes;
+    parts.push(bytes.subarray(end));
+    stats.splitReads++;
+    stats.largestFrameMiB = Math.max(stats.largestFrameMiB, mib(total));
+    return Buffer.concat(parts);
+  } finally { input.destroy(); }
+}
 
 // Reuse equal string values within one newly decoded JSON graph only.
 // No cross-session table. No messages, keys, IDs or values are logged.
@@ -35,7 +123,7 @@ function poolStrings(events, stats) {
   for (const event of events) visit(event, 0);
 }
 
-export function install(storage, query, metrics) {
+export function install(storage, query, metrics, lane = storage) {
   const reader = query?._observations, corpus = query?._corpus;
   if (storage?.constructor?.name !== 'JsonlSessionPersistence' ||
       storage.compression !== 'zstd' || storage.generationFormat?.currentVersion !== 4 ||
@@ -45,9 +133,9 @@ export function install(storage, query, metrics) {
       !Number.isSafeInteger(corpus?._persistedReadConcurrency) || corpus._persistedReadConcurrency < 1 ||
       storage[active]) return;
   const undo = [];
-  const stats = { reads:0, queued:0, active:0, maxActive:0, hits:0, equalChars:0, evicted:0, maxHeapMiB:0 };
+  const stats = { reads:0, queued:0, active:0, maxActive:0, hits:0, equalChars:0, evicted:0, maxHeapMiB:0, splitReads:0, largestFrameMiB:0 };
   const touched = new WeakMap();
-  let disposed = false, tail = Promise.resolve(), pending = 0;
+  let disposed = false, pending = 0;
   const stop = () => { disposed = true; for (const f of undo.splice(0).reverse()) f(); };
   function replace(target, key, value) {
     const prior = Object.getOwnPropertyDescriptor(target,key);
@@ -78,8 +166,8 @@ export function install(storage, query, metrics) {
     const heapMiB=mib(mem.heapUsed), limitMiB=mib(getHeapStatistics().heap_size_limit);
     stats.maxHeapMiB=Math.max(stats.maxHeapMiB,heapMiB);
     trim(Date.now(), heapMiB >= limitMiB*0.52);
-    return {...stats, heapMiB, limitMiB, externalMiB:mib(mem.external), rssMiB:mib(mem.rss),
-      pid:process.pid, at:Date.now(), readerCap:reader.cacheCapacity,
+    return {...stats, ...laneState(lane), heapMiB, limitMiB, externalMiB:mib(mem.external), rssMiB:mib(mem.rss),
+      pid:process.pid, startedAt, at:Date.now(), readerCap:reader.cacheCapacity,
       readConcurrency:corpus._persistedReadConcurrency, cached:reader.cache.size,
       memo:storage.coldLogMemo.size, pending};
   };
@@ -89,7 +177,18 @@ export function install(storage, query, metrics) {
     replace(corpus,'_persistedReadConcurrency',1);
     const original=storage.decodeStoredLog, parse=storage.readZstdPrefix;
     replace(storage,'readZstdPrefix',async function(bytes,signal) {
-      const result=await parse.apply(this,arguments);
+      let result;
+      if (!disposed && bytes?.length >= 8 * MB) {
+        try {
+          const input = await boundedSnapshot(bytes, signal, stats);
+          if (input !== bytes) result = await parse.call(this,input,signal);
+        } catch {
+          // Preserve the native error class, validation order and original
+          // physical offset, including unsupported headers and bad checksums.
+          signal?.throwIfAborted();
+        }
+      }
+      result ??= await parse.apply(this, arguments);
       if (!disposed && bytes?.length >= large && Array.isArray(result?.events)) {
         signal?.throwIfAborted();
         poolStrings(result.events,stats);
@@ -100,7 +199,9 @@ export function install(storage, query, metrics) {
       if (disposed || !(bytes?.length>=large)) return original.apply(this,arguments);
       if (pending || stats.active) stats.queued++;
       pending++;
-      const run=tail.then(async ()=>{
+      let started = false;
+      const run=heavy(lane, 'decode', async ()=>{
+        started = true;
         pending--;
         signal?.throwIfAborted();
         const memo=this.coldLogMemo.get(id);
@@ -115,36 +216,71 @@ export function install(storage, query, metrics) {
           if (value?.status==='current') touched.set(value,Date.now());
           return value;
         } finally { stats.active--; }
-      });
-      // A rejected or cancelled read cannot poison the queue or retain its return value.
-      tail=run.then(()=>{},()=>{});
-      return run;
+      }, signal);
+      return run.finally(() => { if (!started) pending--; });
     });
     if (metrics) {
-      const timer=setInterval(()=>{if (!disposed) metrics(sample());},15000);
+      let last = 0;
+      const emit = () => {
+        if (disposed) return;
+        const now = Date.now();
+        if (now - last < 900) return;
+        last = now;
+        metrics(sample());
+      };
+      undo.push(observeLane(lane, emit));
+      const timer=setInterval(()=>{
+        if (Date.now() - last >= 14900 || underPressure() || laneState(lane).phase !== 'idle') emit();
+      },1000);
       timer.unref();
       undo.push(()=>clearInterval(timer));
-      metrics(sample());
+      emit();
     }
     return { stop, sample, trim };
   } catch (e) { stop(); throw e; }
 }
 
-export function registerHistoryMemory(ctx) {
+// Read a bounded, strictly numeric summary of the last distinct process only.
+// Never copy arbitrary fields or text from the old status into the new file.
+export async function previousRun(dir, pid) {
+  let file;
+  try {
+    file = await open(join(dir, 'status.json'), 'r');
+    const buf = Buffer.alloc(65537);
+    const { bytesRead } = await file.read(buf, 0, buf.length, 0);
+    if (bytesRead >= buf.length) return;
+    const old = JSON.parse(buf.toString('utf8', 0, bytesRead));
+    const same = run => run?.pid === pid && (run.startedAt === undefined || run.startedAt === startedAt);
+    const source = same(old) ? old.previous : old;
+    if (!source || same(source) || !Array.isArray(source.history)) return;
+    const { pid: lastPid, at, maxHeapMiB, limitMiB } = source;
+    const valid = n => Number.isSafeInteger(n) && n >= 0;
+    if (![lastPid, at, maxHeapMiB, limitMiB].every(valid)) return;
+    const history = source.history.slice(-90).filter(row => Array.isArray(row) && row.length === 4 && row.every(valid));
+    const operations = (Array.isArray(source.operations) ? source.operations : []).slice(-90)
+      .filter(row => Array.isArray(row) && row.length === 5 && row.every(valid));
+    return { pid:lastPid, ...(valid(source.startedAt) ? { startedAt:source.startedAt } : {}), at, maxHeapMiB, limitMiB, history, operations };
+  } catch { return; } finally { await file?.close().catch(()=>{}); }
+}
+
+export function registerHistoryMemory(ctx, lane) {
   return ctx.inject(['sessionPersistence','sessionQuery','profileContext'],scope=>{
     scope.effect(()=>{
       const dir=join(scope.get('profileContext').dir,'plugin-data','dsh-history-memory');
       let writing=false,done=false;
-      const history=[];
+      const history=[], operations=[];
+      const previous = previousRun(dir, process.pid);
       async function report(state) {
         if (writing || done) return;
         writing=true;
         const temp=join(dir,randomUUID()+'.tmp');
         try {
           history.push([state.at,state.heapMiB,state.externalMiB,state.rssMiB]);
-          if (history.length>24) history.shift();
+          operations.push([state.at, state.phase === 'encode' ? 2 : state.phase === 'decode' ? 1 : 0,
+            state.pending, state.splitReads, state.waits]);
+          if (history.length>90) { history.shift(); operations.shift(); }
           await mkdir(dir,{recursive:true});
-          await writeFile(temp,JSON.stringify({provider:'harness-enhanced',...state,history}),{flag:'wx', mode:0o600});
+          await writeFile(temp,JSON.stringify({provider:'harness-enhanced',...state,history,operations,previous:await previous}),{flag:'wx', mode:0o600});
           if (!done) await rename(temp,join(dir,'status.json'));
           else await unlink(temp);
         } catch { await unlink(temp).catch(()=>{}); }
@@ -162,7 +298,7 @@ export function registerHistoryMemory(ctx) {
           return;
         }
         try {
-          guard = install(storage, scope.get('sessionQuery'), report);
+          guard = install(storage, scope.get('sessionQuery'), report, lane);
         } catch {
           scope.logger.warn('History memory control skipped: service hooks unavailable.');
           return;

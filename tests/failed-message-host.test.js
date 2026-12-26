@@ -37,6 +37,7 @@ function setup({ cold = false, meta, revision = 'r1', header = HEADER, getEvents
     effect(run) { stop = run(); },
   };
   apply({ inject(keys, register) {
+    if (keys.includes('tools') && keys.includes('systemPrompt')) return;
     if (keys.includes('webServer') || keys.includes('pluginManager') || keys.includes('sessionProjections') || keys.includes('tokenMeter')) return;
     if (keys.includes('profileContext') && keys.includes('jobs')) return;
     if (keys.includes('profileContext') && keys.includes('sessionQuery')) {

@@ -144,8 +144,9 @@ function Get-Windows { $au::RootElement.FindAll([Windows.Automation.TreeScope]::
 # Unlike -Inspect, this path must never open a menu, dismiss a popup or invoke Quit.
 # Present uses the same shell lookup required by Open, not window visibility.
 if ($Probe) {
-    if (![DshTray]::CanReadDesktop() -or ![DshTray]::Present($desktop.Id) -or
-        ($ManagedQuit -and (Get-Windows | Where-Object { $_.Current.ClassName -eq '#32770' }))) { exit 3 }
+    if (![DshTray]::CanReadDesktop()) { exit 10 }
+    if (![DshTray]::Present($desktop.Id)) { exit 11 }
+    if ($ManagedQuit -and (Get-Windows | Where-Object { $_.Current.ClassName -eq '#32770' })) { exit 12 }
     [Console]::Out.WriteLine('ready')
     exit 0
 }
@@ -257,39 +258,78 @@ function Get-QuitDecision($win) {
         return $parts
     }
 }
+# Only retry before the first menu handshake. Never re-post after observing
+# a new window (including an incomplete, dismissed or unrecognised popup).
+function Read-TrayMenu($win) {
+    $items = $win.FindAll([Windows.Automation.TreeScope]::Descendants,$item)
+    if ($items.Count -ne 2) { return 16 }
+    $first = $items[0].Current.Name
+    $second = $items[1].Current.Name
+    $labels = @($zh,$en) | Where-Object { $first -ceq $_.open -and $second -ceq $_.exit }
+    if (!$labels) { return 17 }
+    try { $quit = Get-Invoke $items[1] } catch { return 18 }
+    if (!$quit) { return 18 }
+    return @{ Quit=$quit; Handle=$win.Current.NativeWindowHandle; Label=$second }
+}
+function Find-TrayMenu {
+    $reason = 15
+    for ($attempt=1; $attempt -le 2; $attempt++) {
+        if ($desktop.HasExited -or $node.HasExited) { return 13 }
+        if (![DshTray]::CanReadDesktop()) { return 10 }
+        if ($attempt -gt 1) {
+            Start-Sleep -Milliseconds 350
+            if (@(Get-Windows | Where-Object { $before -notcontains $_.Current.NativeWindowHandle }).Count) { return 20 }
+            if ($desktop.HasExited -or $node.HasExited) { return 13 }
+            if (![DshTray]::CanReadDesktop()) { return 10 }
+        }
+        if (![DshTray]::Open($desktop.Id)) { $reason = 14; continue }
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        $reason = 15
+        $seen = $false
+        $candidate = $null
+        do {
+            Start-Sleep -Milliseconds 100
+            if ($desktop.HasExited -or $node.HasExited) { return 13 }
+            try {
+                $fresh = @(Get-Windows | Where-Object { $before -notcontains $_.Current.NativeWindowHandle })
+                if (!$fresh.Count) {
+                    if ($seen) { return 19 }
+                    continue
+                }
+                $seen = $true
+                if ($fresh.Count -ne 1 -or $fresh[0].Current.ClassName -ne 'Chrome_WidgetWin_1') { return 20 }
+                $handle = $fresh[0].Current.NativeWindowHandle
+                if (!$handle -or ($candidate -and $candidate -ne $handle)) { return 20 }
+                $candidate = $handle
+                $result = Read-TrayMenu $fresh[0]
+                if ($result -is [hashtable]) { return $result }
+                $reason = $result
+            } catch { if (!$candidate) { return 21 }; $seen = $true; $reason = 21 }
+        } while ($timer.ElapsedMilliseconds -lt 10000)
+        if ($seen) { break }
+    }
+    return $reason
+}
 $initial = @(Get-Windows)
 if ($ManagedQuit -and ($initial | Where-Object { $_.Current.ClassName -eq '#32770' })) { exit 2 }
 $before = @($initial | ForEach-Object { $_.Current.NativeWindowHandle })
-if ($desktop.HasExited -or $node.HasExited -or ![DshTray]::Open($desktop.Id)) { exit 3 }
-$timer = [Diagnostics.Stopwatch]::StartNew()
+$menu = Find-TrayMenu
+if ($menu -isnot [hashtable]) { exit ([int]$menu) }
+$popup = $menu.Handle
 try {
-    do {
-        Start-Sleep -Milliseconds 60
-        foreach ($win in Get-Windows) {
-            if ($before -contains $win.Current.NativeWindowHandle) { continue }
-            $items = $win.FindAll([Windows.Automation.TreeScope]::Descendants,$item)
-            if ($Inspect -and $observed -ne "$($win.Current.ClassName):$($items.Count)") {
-                $observed = "$($win.Current.ClassName):$($items.Count)"
-                Write-Output "New Desktop window / menu items: $observed at $($timer.ElapsedMilliseconds) ms"
-            }
-            if ($win.Current.ClassName -ne 'Chrome_WidgetWin_1' -or $items.Count -ne 2) { continue }
-            $first = $items[0].Current.Name
-            $second = $items[1].Current.Name
-            $labels = @($zh,$en) | Where-Object { $first -ceq $_.open -and $second -ceq $_.exit }
-            if (!$labels) { continue }
-            $popup = [IntPtr]$win.Current.NativeWindowHandle
-            try { $quit = Get-Invoke $items[1] } catch { exit 3 }
-            break
-        }
-    # Give the Electron accessibility tree time to materialize on a busy
-    # desktop. Do not post another tray request or reuse an existing window.
-    } until ($popup -or $timer.ElapsedMilliseconds -gt 10000 -or $node.HasExited -or $desktop.HasExited)
-    if (!$popup) { exit 3 }
     if ($Inspect) { Write-Output 'Verified Desktop tray open/quit pair and Invoke pattern'; return }
+    $authorization = [Diagnostics.Stopwatch]::StartNew()
     if (!(Confirm-Idle 'menu')) { exit 2 }
-    if ($ManagedQuit -and (Get-Windows | Where-Object { $_.Current.ClassName -eq '#32770' })) { exit 2 }
-    if ($items[1].Current.Name -cne $labels.exit) { exit 2 }
-    $quit.Invoke()
+    $windows = @(Get-Windows)
+    if ($ManagedQuit -and ($windows | Where-Object { $_.Current.ClassName -eq '#32770' })) { exit 2 }
+    $again = @($windows | Where-Object { $before -notcontains $_.Current.NativeWindowHandle })
+    if ($again.Count -ne 1 -or $again[0].Current.NativeWindowHandle -ne $popup -or
+        $again[0].Current.ClassName -ne 'Chrome_WidgetWin_1' -or ![DshTray]::CanReadDesktop()) { exit 2 }
+    $target = Read-TrayMenu $again[0]
+    if ($target -isnot [hashtable] -or $target.Label -cne $menu.Label -or $target.Handle -ne $popup -or
+        $desktop.HasExited -or $node.HasExited -or ![DshTray]::CanReadDesktop() -or
+        $authorization.ElapsedMilliseconds -ge 5500) { exit 2 }
+    $target.Quit.Invoke()
     $popup = $null
     [Console]::Out.WriteLine('invoked')
 } finally {

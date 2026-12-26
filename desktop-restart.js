@@ -68,6 +68,14 @@ export function draftProbe() {
 
 const helperEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:DSH_|ELECTRON_|NODE_|ORIGINAL_XDG_)|KEY|SECRET|TOKEN|PASSWORD/i.test(key)));
 
+// Exit codes are fixed, non-sensitive diagnostics, never helper output or UI text.
+const unavailable = new Map([
+  [10,'desktop_inaccessible'], [11,'tray_not_found'], [12,'dialog_present'],
+  [13,'process_exited'], [14,'tray_open_failed'], [15,'menu_not_seen'],
+  [16,'menu_items_unavailable'], [17,'menu_labels_mismatch'], [18,'quit_not_invokable'],
+  [19,'menu_dismissed'], [20,'unexpected_window'], [21,'menu_read_failed'],
+]);
+
 // A read-only capability check, not permission to quit. Only the later handshake
 // can verify the menu command itself. Never use -Inspect here: it opens a popup.
 export async function probeDesktop(signal, force, run = promisify(execFile)) {
@@ -81,6 +89,7 @@ export async function probeDesktop(signal, force, run = promisify(execFile)) {
     return stdout.trim() === 'ready';
   } catch (error) {
     if (error.code === 3) return false;
+    if ([10,11,12].includes(error.code)) return unavailable.get(error.code);
     throw error;
   }
 }
@@ -104,7 +113,10 @@ export async function requestQuit(check, signal, invoked, relay = fileURLToPath(
   const stop = () => finish('interrupted');
   const failed = () => finish('helper_failed');
   child.on('error', failed);
-  child.on('close', code => finish(code === 2 ? 'cancelled' : code === 3 && phase === 'start' ? 'quit_unavailable' : 'helper_failed'));
+  child.on('close', code => {
+    if (phase === 'start' && unavailable.has(code)) return finish({ status: 'quit_unavailable', reason: unavailable.get(code) });
+    finish(code === 2 ? 'cancelled' : code === 3 && phase === 'start' ? 'quit_unavailable' : 'helper_failed');
+  });
   child.stdin.on('error', failed);
   child.stdout.on('error', failed);
   signal.addEventListener('abort', stop, { once: true });
@@ -224,9 +236,16 @@ export function watchNativeUpdates({ on, get, shared, dispatch, signal, managed,
   }
 }
 
-export async function waitForDesktop({ desktop, activity, continuation, get, id, rootId, signal, valid,
+export async function waitForDesktop({ desktop, activity, continuation, get, id, rootId, signal, valid, diagnostic,
   commit, invoked, idleQuietMs, pollMs, force = true, stopTimeoutMs = 15_000 }) {
   let quietFrom, ticket, rows = [], finalStatus;
+  function outcome(result, acknowledged) {
+    if (result?.status === 'quit_unavailable') {
+      diagnostic?.(result.reason);
+      return 'quit_unavailable';
+    }
+    return result === 'requested' && !acknowledged ? 'helper_failed' : result;
+  }
   const current = () => !signal.aborted && valid() && activity.restartIdle(ticket)
     && continuation.stopped(rows);
   const check = async () => {
@@ -320,7 +339,7 @@ export async function waitForDesktop({ desktop, activity, continuation, get, id,
           return valid() && !signal.aborted && latest.ticket === exitTicket && !latest.active.length
             && activity.restartIdle(exitTicket, { force: true }) && !stateChanged();
         });
-        finalStatus = status === 'requested' && !acknowledged ? 'helper_failed' : status;
+        finalStatus = outcome(status, acknowledged);
         return finalStatus;
       }
       finalStatus = 'expired';
@@ -368,7 +387,7 @@ export async function waitForDesktop({ desktop, activity, continuation, get, id,
             const status = await desktop.restart(check, signal, async () => {
               await invoked?.(); acknowledged = true;
             });
-            finalStatus = status === 'requested' && !acknowledged ? 'helper_failed' : status;
+            finalStatus = outcome(status, acknowledged);
             return finalStatus;
           }
         }

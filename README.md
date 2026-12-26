@@ -158,6 +158,7 @@ GPT 以最近一次实测输入（含缓存）和输出加上之后的新内容�
 - **安装记录**：`installationStatus`、`items[].version`、`result.application` 是原批次结果和目标版本。`restart-required` 仅表示已保存。`needs_review` 需核对；仍有 `inFlight` 时先等原生安装收尾。
 - **当前状态**：`items[].runtime` 展示现装版本 `installedVersion`、启用状态和运行条目核验结果；只有本插件另报实载版本 `loadedVersion`。版本不符或证据不足为 `unverified`。
 - **重开**：`restart.status` 为 `manual_required` 时看 `reason` 和 `nextStep`。`requested` 只表示已请求退出，`verified` 才表示新宿主核验通过。`desktopNoticeConfirmed` 仅证明原通知已显示。根会话可在首包安装前用 `cancel` 取消安装，或在 `waiting` 时取消重开。
+- `0.1.45` 起，`quit_unavailable` 的 `restart.reason` 区分托盘打开失败、菜单未出现、菜单项不完整、文字不匹配、退出按钮不可调用等阶段。只在退出授权前、打开失败或始终未见新窗口时，最多再尝试打开一次托盘菜单。菜单被关闭、出现不明窗口或已请求退出时不重发退出命令。只记录原因代码，不保存窗口内容。
 - **续跑**：`continuation.persisted` 记录已落盘数；`needsReview` 为待核实数。另比对 `continuation.goals.expected` 和 `armed`，确认本次暂停的目标已重新激活。
 
 ## 同机跨会话协作

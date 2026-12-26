@@ -177,7 +177,8 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
     const timeout = AbortSignal.timeout(Math.max(1, Math.min(preflightMs, deadline - Date.now())));
     const guard = AbortSignal.any([signal, timeout]);
     try {
-      if (await observeUntil(desktop.preflight(guard, force), guard) !== true) return 'quit_unavailable';
+      const result = await observeUntil(desktop.preflight(guard, force), guard);
+      if (result !== true) return safeCode(result) ?? 'quit_unavailable';
     } catch {
       signal.throwIfAborted();
       return timeout.aborted ? 'probe_timeout' : 'probe_failed';
@@ -232,6 +233,7 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
           return;
         }
         const status = await waitForDesktop({ desktop, activity, continuation, get, id, signal, valid, idleQuietMs, pollMs,
+          diagnostic: reason => warn(`Desktop restart: ${safeCode(reason) ?? 'quit_unavailable'}`),
           force: nativeForceRestart, stopTimeoutMs,
           commit: async () => {
             const rows = await get('pluginManager').listBundles();
@@ -303,9 +305,10 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
       if (batch.restart.status === 'manual_required' && desktop) await manualNotice(batch);
       return;
     }
-    let status;
+    let status, reason;
     try {
       status = await waitForDesktop({ desktop, activity, continuation, get, id: batch.id, rootId: batch.rootId, signal, valid, idleQuietMs, pollMs,
+        diagnostic: code => { reason = safeCode(code); },
         force, stopTimeoutMs,
         commit: () => ledger.change(async (store, save) => {
           const live = store.batches[batch.id];
@@ -330,7 +333,7 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
     if (signal.aborted) return;
     await update(batch.id, async (live, save) => {
       if (['cancelled', 'unconfirmed'].includes(live.restart?.status)) return;
-      live.restart = { status };
+      live.restart = { status, ...(reason && { reason }) };
       await save();
     });
     if (helperUnavailable(status)) await manualNotice(batch);

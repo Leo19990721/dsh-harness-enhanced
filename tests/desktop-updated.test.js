@@ -430,7 +430,7 @@ test('desktop-restart.ps1 is pure ASCII without BOM and retains Desktop identity
   const probe = source.match(/^if \(\$Probe\) \{[\s\S]*?^\}/m)?.[0];
   assert.ok(probe && source.indexOf(probe) > source.indexOf("throw 'wrong Desktop process'"));
   assert.ok(source.indexOf(probe) < source.indexOf('[DshTray]::Open('));
-  assert.match(probe, /CanReadDesktop\(\).*Present\(\$desktop.Id\)[\s\S]*exit 3[\s\S]*WriteLine\('ready'\)\s+exit 0/);
+  assert.match(probe, /CanReadDesktop\(\).*exit 10[\s\S]*Present\(\$desktop.Id\).*exit 11[\s\S]*exit 12[\s\S]*WriteLine\('ready'\)\s+exit 0/);
   assert.doesNotMatch(probe, /::Open\(|::Dismiss\(|Invoke|Confirm-Idle|Start-Process|PostMessage/);
   assert.match(source, /bool Present\(int pid\) \{ return FindTray\(pid,false\); \}/);
   assert.match(source, /return !open \|\| PostMessage\(/);

@@ -884,7 +884,7 @@ test('market probe failure leaves active sessions running and hot updates skip p
 });
 
 test('failed or cancelled Desktop restart immediately resumes stopped roots in the same process', async t => {
-  for (const outcome of ['cancelled', 'helper_failed', 'quit_unavailable']) {
+  for (const outcome of ['cancelled', 'helper_failed', 'quit_unavailable', {status:'quit_unavailable',reason:'menu_not_seen'}]) {
     const root = makeAgent('initiator', {status: 'running'});
     const h = await setup(t, {
       root,
@@ -905,7 +905,8 @@ test('failed or cancelled Desktop restart immediately resumes stopped roots in t
     await until(() => peer.received.length === 1, Boolean);
     await h.current.settled();
     const st = await h.status(batch.id);
-    assert.equal(st.restart.status, outcome);
+    assert.equal(st.restart.status, outcome.status ?? outcome);
+    assert.equal(st.restart.reason, outcome.reason);
     assert.equal(st.desktopNoticeConfirmed, false);
     assert.equal(st.restart.manualNoticeConfirmed, outcome === 'cancelled' ? undefined : false);
     assert.match(st.nextStep, /无需重复安装/);

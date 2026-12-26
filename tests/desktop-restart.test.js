@@ -56,14 +56,76 @@ function Get-Windows { if ($env:CASE -eq 'dialog') { @{Current=@{ClassName='#327
 ${branch}
 throw 'unexpected fallthrough'`);
     const run = promisify(execFile);
-    for (const [scenario, force, expected] of [['ready', true, true], ['locked', true, false], ['absent', false, false],
-      ['dialog', true, false], ['dialog', false, true]]) {
+    for (const [scenario, force, expected] of [['ready', true, true], ['locked', true, 'desktop_inaccessible'], ['absent', false, 'tray_not_found'],
+      ['dialog', true, 'dialog_present'], ['dialog', false, true]]) {
       const ok = await probeDesktop(AbortSignal.timeout(5000), force, (exe, args, options) => {
         args[3] = script;
         options.env.CASE = scenario;
         return run(exe, args, options);
       });
       assert.equal(ok, expected, scenario);
+    }
+  });
+
+test('Windows: retry only an unseen tray, wait for readiness and never replay Quit',
+  {skip: process.platform !== 'win32', timeout: 30000}, async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh tray fixture '));
+    t.after(()=>rm(dir,{recursive:true,force:true}));
+    const source = await readFile(new URL('../desktop-restart.ps1',import.meta.url),'ascii');
+    const flow = source.slice(source.indexOf('function Read-TrayMenu'),source.indexOf('# Never approve an existing'))
+      .replace('10000)','400)').replace('Milliseconds 350','Milliseconds 1').replace('Milliseconds 100','Milliseconds 4');
+    assert.match(flow,/function Find-TrayMenu/);
+    const script=join(dir,'menu.ps1');
+    // Only the real selection/approval logic, with synthetic windows, no native APIs.
+    await writeFile(script,`param([string]$scenario)
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName UIAutomationTypes
+class DshTray {
+  static [int]$calls=0
+  static [bool] CanReadDesktop(){return $true}
+  static [bool] Open([int]$owner){[DshTray]::calls++;return $global:mode -ne 'failed'}
+  static [void] Dismiss([int]$win,[int]$owner){}
+}
+$global:mode=$scenario
+$ManagedQuit=$true
+$desktop=$node=@{Id=42;HasExited=$false}
+$en=@{open='Open';exit='Quit'}; $zh=@{open='A';exit='B'}
+$win=[pscustomobject]@{Current=@{NativeWindowHandle=7;ClassName='Chrome_WidgetWin_1'}}
+$win | Add-Member ScriptMethod FindAll {
+  if ($global:mode -eq 'labels') { return @(@{Current=@{Name='Other'}},@{Current=@{Name='Quit'}}) }
+  if ($global:mode -eq 'incomplete') { return @() }
+  if ($global:mode -eq 'read') { throw 'unavailable' }
+  return @(@{Current=@{Name='Open'}},@{Current=@{Name='Quit'}})
+}
+$fake=[pscustomobject]@{}
+$fake | Add-Member ScriptMethod Invoke { [Console]::WriteLine('quit') }
+$script:reads=0
+function Get-Invoke($element){
+  $script:reads++
+  if ($scenario -in 'gone','disabled' -or ($scenario -eq 'slow' -and $script:reads -eq 1)) { throw 'not ready' }
+  return $fake
+}
+function Confirm-Idle($name){
+  [Console]::WriteLine('menu')
+  if ($scenario -eq 'swapped') { $win.Current.NativeWindowHandle=9 }
+  return $scenario -ne 'veto'
+}
+function Get-Windows {
+  if (![DshTray]::calls -or $scenario -in 'missing','failed' -or ($scenario -eq 'retry' -and [DshTray]::calls -eq 1)) { return }
+  if ($scenario -eq 'gone' -and $script:reads) { return }
+  if ($scenario -eq 'unexpected') { return @{Current=@{NativeWindowHandle=8;ClassName='#32770'}} }
+  return $win
+}
+try {
+${flow}
+} finally { [Console]::WriteLine('calls='+[DshTray]::calls) }`);
+    const shell=join(process.env.SystemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
+    for (const [mode,code,calls,events] of [['failed',14,2,[]],['missing',15,2,[]],['gone',19,1,[]],
+      ['incomplete',16,1,[]],['labels',17,1,[]],['disabled',18,1,[]],['unexpected',20,1,[]],['read',21,1,[]],
+      ['retry',0,2,['menu','quit','invoked']],['slow',0,1,['menu','quit','invoked']],['swapped',2,1,['menu']],['veto',2,1,['menu']]]) {
+      const result=await promisify(execFile)(shell,['-NoProfile','-NonInteractive','-File',script,mode],{windowsHide:true,timeout:5000}).catch(e=>e);
+      assert.equal(result.code??0,code,`${mode}: ${result.stderr}`);
+      assert.deepEqual(result.stdout.trim().split(/\r?\n/),[...events,`calls=${calls}`],mode);
     }
   });
 
@@ -80,6 +142,13 @@ test('Windows: an empty exit 0 is not a quit; only a complete handshake survives
     assert.equal(await requestQuit(async () => assert.fail(), signal, assert.fail, relay), 'helper_failed');
     await writeFile(script, 'param([int]$HostProcess)\nexit 3');
     assert.equal(await requestQuit(assert.fail, signal, assert.fail, relay), 'quit_unavailable');
+    await writeFile(script, 'param([int]$HostProcess)\nexit 15');
+    assert.deepEqual(await requestQuit(assert.fail, signal, assert.fail, relay), {status:'quit_unavailable',reason:'menu_not_seen'});
+    await writeFile(script, `param([int]$HostProcess)
+[Console]::Out.WriteLine('menu')
+if ([Console]::ReadLine() -ceq 'go') { exit 15 }
+exit 2`);
+    assert.equal(await requestQuit(async()=>true, signal, assert.fail, relay), 'helper_failed');
     await writeFile(script, `param([int]$HostProcess)
 $ErrorActionPreference='Stop'
 $parent=Get-Process -Id $HostProcess

@@ -60,22 +60,64 @@ export function observeLane(storage, notify) {
   return () => { if (lane.notify === notify) delete lane.notify; };
 }
 
-// Never silently convert a fork into a blank-context child: the caller must
-// supply the brief. No restriction on ordinary delegation or manual copies.
-export function registerDelegation(ctx) {
+// Admission wraps only activation, never the subsequent child turn. It has a
+// separate queue so creation can enter the storage lane without deadlocking.
+export function admission(lane, pressure=underPressure, delay=wait) {
+  let tail=Promise.resolve();
+  return (inputs, next) => {
+    const { create, signal }=inputs;
+    const h=create?.parent?.session?.header;
+    if (inputs.kind !== 'local' || h?.version !== 4 || !Number.isSafeInteger(create.forkAsOf) ||
+        (create.forkAsOf < LARGE_FORK && !pressure())) return next();
+    const result=Promise.withResolvers();
+    const cancel=()=>{ next=undefined; lane.forkPending--; result.reject(signal.reason); };
+    lane.forkPending=(lane.forkPending??0)+1;
+    if (signal?.aborted) { cancel(); return result.promise; }
+    signal?.addEventListener('abort',cancel,{once:true});
+    tail=tail.then(async()=>{
+      signal?.removeEventListener('abort',cancel);
+      if (!next) return;
+      const end=lane.trace?.begin('admit',h.id,h.origin==='subagent');
+      try {
+        if (pressure() || laneState(lane).phase !== 'idle') {
+          lane.forkWaits=(lane.forkWaits??0)+1;
+          for (let i=0;i<32;i++) {
+            if (!pressure() && laneState(lane).phase==='idle') break;
+            await delay(125,undefined,{signal});
+          }
+        }
+        signal?.throwIfAborted();
+      } finally { lane.forkPending--; end?.(); }
+      return next();
+    }).then(result.resolve,result.reject);
+    return result.promise;
+  };
+}
+
+export function registerDelegation(ctx, lane={}) {
   return ctx.inject(['tools', 'systemPrompt'], scope => {
     const tools = scope.get('tools');
-    if (typeof tools?.registered !== 'function' || typeof tools.guard !== 'function') return;
-    const long = agent => agent?.session?.header?.version === 4 && agent.session.seq >= 24000;
-    const brief = 'Use subagent with a self-contained prompt (task, constraints, file paths and acceptance criteria) instead of subagent_fork to avoid copying this large history. Reuse an existing child via send_message when appropriate.';
+    if (typeof tools?.registered !== 'function') return;
+    const brief = 'For independent work use subagent with a self-contained task. For a focused handoff include only relevant decisions, constraints, source locations and acceptance checks. Use subagent_fork when the child needs inherited history. Reuse an existing child via send_message for follow-ups.';
     scope.get('systemPrompt').context({ name:'harness-enhanced:long-history', order:135, required:false, interpolate:false,
-      text: ({ agent }) => long(agent) && tools.registered('subagent', agent) && tools.registered('subagent_fork', agent) ? brief : '' });
-    tools.guard(({ agent, name }) => {
-      if (name !== 'subagent_fork' || !agent || (!long(agent) && !underPressure())) return;
-      if (tools.registered('subagent', agent)) return {
-        reason: 'Memory protection: no child was started. ' + brief,
-        info: { name:'HarnessError', code:'USE_INDEPENDENT_SUBAGENT' },
-      };
+      text: ({ agent }) => agent?.session?.header?.version === 4 && agent.session.seq >= LARGE_FORK &&
+        tools.registered('subagent', agent) && tools.registered('subagent_fork', agent) ? brief : '' });
+    scope.on('tools/execute',async ({agent,name},next)=>{
+      const h=agent?.session?.header;
+      const kind=name==='subagent_fork' ? 'fork' : name==='subagent' ? 'spawn' : 'tool';
+      const end=lane.trace?.begin(kind,h?.id,h?.origin==='subagent');
+      try { return await next(); } finally { end?.(); }
+    }, {global:true});
+    // Wait only after native name, route, capacity, policies and history cut
+    // are fixed. Native materialize() still owns releaseSlot on every failure.
+    scope.inject?.(['subagents','agents'], child=>{
+      const manager=child.get('subagents')?.manager;
+      if (manager?.constructor?.name!=='SubagentManager' || !Object.isExtensible(manager) ||
+          typeof manager.materializeTracked!=='function' || typeof manager.trackStartup!=='function') return;
+      const admit=admission(lane);
+      child.effect(()=>wrap(manager,'materializeTracked',original=>async function(inputs) {
+        return admit(inputs,()=>original.apply(this,arguments));
+      }),'harness-enhanced: stagger inherited child activation');
     });
   });
 }
@@ -116,11 +158,14 @@ export function registerForkMemoryHost(ctx, lane) {
       // Native readers accept a header frame and a sequence of whole JSONL
       // batches. Keep publication atomic: nothing is published between frames.
       return heavy(lane ?? storage, 'encode', async () => {
-        const frames = [await encode.call(this, meta, count, [])];
-        for (let i = 0; i < events.length; i += FRAME_EVENTS) {
-          frames.push(await this.encodeEventBatch(events.slice(i, i + FRAME_EVENTS)));
-        }
-        return Buffer.concat(frames);
+        const end=lane?.trace?.begin('encode',meta.id,meta.origin==='subagent',count);
+        try {
+          const frames = [await encode.call(this, meta, count, [])];
+          for (let i = 0; i < events.length; i += FRAME_EVENTS) {
+            frames.push(await this.encodeEventBatch(events.slice(i, i + FRAME_EVENTS)));
+          }
+          return Buffer.concat(frames);
+        } finally { end?.(); }
       });
     }), 'harness-enhanced: encode inherited events in bounded frames');
 
@@ -129,10 +174,11 @@ export function registerForkMemoryHost(ctx, lane) {
       if (!large(header, options?.inheritedEventCount) || !options?.parentSource) {
         return create.apply(this, arguments);
       }
-      const ready = tail.then(() => {
+      const ready = tail.then(async () => {
         options.signal?.throwIfAborted();
         this.assertLive(header.id);
-        return create.call(this, header, options);
+        const end=lane?.trace?.begin('copy',header.id,header.origin==='subagent',options.inheritedEventCount);
+        try { return await create.call(this, header, options); } finally { end?.(); }
       });
       tail = ready.then(() => {}, () => {});
       return ready;

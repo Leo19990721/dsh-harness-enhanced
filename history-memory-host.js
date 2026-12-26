@@ -3,6 +3,7 @@ import { mkdir, writeFile, rename, unlink, open } from 'node:fs/promises';
 import { createZstdDecompress, zstdCompress, constants } from 'node:zlib';
 import { promisify } from 'node:util';
 import { heavy, laneState, observeLane, underPressure } from './fork-memory-host.js';
+import { activity, trends, watchSessions } from './memory-trends.js';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -161,21 +162,28 @@ export function install(storage, query, metrics, lane = storage) {
       }
     }
   }
-  const sample = () => {
+  const sample = (maintain=true) => {
     const mem=process.memoryUsage();
     const heapMiB=mib(mem.heapUsed), limitMiB=mib(getHeapStatistics().heap_size_limit);
     stats.maxHeapMiB=Math.max(stats.maxHeapMiB,heapMiB);
-    trim(Date.now(), heapMiB >= limitMiB*0.52);
+    if (maintain) trim(Date.now(), heapMiB >= limitMiB*0.52);
     return {...stats, ...laneState(lane), heapMiB, limitMiB, externalMiB:mib(mem.external), rssMiB:mib(mem.rss),
       pid:process.pid, startedAt, at:Date.now(), readerCap:reader.cacheCapacity,
       readConcurrency:corpus._persistedReadConcurrency, cached:reader.cache.size,
-      memo:storage.coldLogMemo.size, pending};
+      memo:storage.coldLogMemo.size, pending, forkPending:lane.forkPending??0, forkWaits:lane.forkWaits??0};
   };
   try {
     replace(storage,active,true);
     replace(reader,'cacheCapacity',1);
     replace(corpus,'_persistedReadConcurrency',1);
     const original=storage.decodeStoredLog, parse=storage.readZstdPrefix;
+    if (lane.trace && typeof corpus.load === 'function' && Object.isExtensible(corpus)) {
+      const load = corpus.load;
+      replace(corpus,'load',async function(id) {
+        const end = lane.trace.begin('query',id);
+        try { return await load.apply(this,arguments); } finally { end(); }
+      });
+    }
     replace(storage,'readZstdPrefix',async function(bytes,signal) {
       let result;
       if (!disposed && bytes?.length >= 8 * MB) {
@@ -211,11 +219,12 @@ export function install(storage, query, metrics, lane = storage) {
         // Discard stale snapshots before allocating another very large graph.
         if (!disposed) trim(Date.now(),true);
         stats.active++; stats.reads++; stats.maxActive=Math.max(stats.maxActive,stats.active);
+        const end=lane.trace?.begin('decode',id,undefined,bytes.length);
         try {
           const value=await original.call(this,path,id,bytes,revision,signal);
           if (value?.status==='current') touched.set(value,Date.now());
           return value;
-        } finally { stats.active--; }
+        } finally { stats.active--; end?.(); }
       }, signal);
       return run.finally(() => { if (!started) pending--; });
     });
@@ -229,8 +238,22 @@ export function install(storage, query, metrics, lane = storage) {
         metrics(sample());
       };
       undo.push(observeLane(lane, emit));
+      let minute=-1, peak=0;
+      if (lane.trace) undo.push(lane.trace.listen(() => {
+        if (disposed) return;
+        // Measure at operation boundaries even if a synchronous clone kept
+        // timers off the event loop. The ordinary status ring stays throttled.
+        const now = Math.floor(Date.now()/60000);
+        if (minute!==now) { minute=now; peak=0; }
+        const mem = getHeapStatistics();
+        const heap = mib(mem.used_heap_size);
+        if (heap > peak || heap >= 0.55*mib(mem.heap_size_limit) || mem.used_heap_size+mem.external_memory >= 0.72*mem.heap_size_limit) {
+          peak=Math.max(peak,heap);
+          metrics(sample(false),true);
+        }
+      }));
       const timer=setInterval(()=>{
-        if (Date.now() - last >= 14900 || underPressure() || laneState(lane).phase !== 'idle') emit();
+        if (Date.now() - last >= 14900 || underPressure() || lane.forkPending || laneState(lane).phase !== 'idle') emit();
       },1000);
       timer.unref();
       undo.push(()=>clearInterval(timer));
@@ -263,15 +286,20 @@ export async function previousRun(dir, pid) {
   } catch { return; } finally { await file?.close().catch(()=>{}); }
 }
 
-export function registerHistoryMemory(ctx, lane) {
+export function registerHistoryMemory(ctx, lane = {trace:activity()}) {
   return ctx.inject(['sessionPersistence','sessionQuery','profileContext'],scope=>{
+    watchSessions(scope,lane.trace);
     scope.effect(()=>{
       const dir=join(scope.get('profileContext').dir,'plugin-data','dsh-history-memory');
       let writing=false,done=false;
       const history=[], operations=[];
       const previous = previousRun(dir, process.pid);
-      async function report(state) {
-        if (writing || done) return;
+      const archive=trends(dir,lane.trace ?? activity());
+      async function report(state, boundary=false) {
+        if (done) return;
+        try { archive.add(state); } catch { /* best effort */ }
+        if (writing || boundary) return;
+        state.trendErrors=archive.faults;
         writing=true;
         const temp=join(dir,randomUUID()+'.tmp');
         try {
@@ -306,7 +334,7 @@ export function registerHistoryMemory(ctx, lane) {
         if (!guard) scope.logger.warn('History memory control skipped: unsupported services.');
       }
       attach();
-      return () => { done = true; clearTimeout(retry); guard?.stop(); };
+      return () => { done = true; clearTimeout(retry); guard?.stop(); return archive.flush(); };
     },'limit transient history reads and idle query caches');
   });
 }

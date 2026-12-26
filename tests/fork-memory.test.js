@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { registerForkMemoryHost, registerDelegation, heavy } from '../fork-memory-host.js';
+import { registerForkMemoryHost, registerDelegation, heavy, admission } from '../fork-memory-host.js';
 
 const header = { id: 'child', origin: 'subagent', isSeeded: true, version: 4 };
 const options = { inheritedEventCount: 2300, parentSource: { sessionId: 'parent' } };
@@ -93,18 +93,43 @@ test('an encoding failure rejects the whole result', async () => {
   await assert.rejects(store.encodeMaterialization(header, 2300, Array(2301)), /compression failed/);
 });
 
-test('long histories require a brief, without revoking the only available delegation route', () => {
-  let guard, text, available = true;
-  const tools = { registered: () => available, guard: cb => { guard = cb; } };
-  registerDelegation({ inject: (_, fn) => fn({ get: key => key === 'tools' ? tools : { context: entry => { text = entry.text; } } }) });
+test('a focused handoff is optional; long history retains both tools', async () => {
+  let execute, text, available = true;
+  const tools = { registered: () => available };
+  registerDelegation({ inject: (_, fn) => fn({ get: key => key === 'tools' ? tools : { context: entry => { text = entry.text; } },
+    on: (name,fn)=>{ assert.equal(name,'tools/execute'); execute=fn; } }) });
   const agent = { session: { header, seq: 24000 } };
   assert.match(text({ agent }), /self-contained/);
-  assert.equal(guard({ agent, name:'subagent_fork' }).info.code, 'USE_INDEPENDENT_SUBAGENT');
-  assert.equal(guard({ agent, name:'subagent' }), undefined);
+  assert.match(text({ agent }), /focused handoff.*Use subagent_fork/);
+  for (const name of ['subagent_fork','subagent','custom']) {
+    const result={}; assert.equal(await execute({agent,name},()=>result),result);
+  }
   available = false;
-  assert.equal(guard({ agent, name:'subagent_fork' }), undefined);
+  assert.equal(text({agent}),'');
+  assert.equal(await execute({agent,name:'subagent_fork'},()=>42),42);
   agent.session.seq = 5; available = true;
   assert.equal(text({ agent }), '');
+});
+
+test('fork admission queues before allocation, is cancellable and cannot starve under pressure',async()=>{
+  const lane={}, gate=Promise.withResolvers(), order=[];
+  let ticks=0;
+  const route=admission(lane,()=>true,async()=>{ticks++;});
+  const exec={kind:'local',create:{parent:{session:{header}},forkAsOf:100000}};
+  const first=route(exec,()=>{order.push(1);return gate.promise;});
+  const controller=new AbortController();
+  const aborted=assert.rejects(route({...exec,signal:controller.signal},()=>assert.fail()),{name:'AbortError'});
+  const second=route(exec,async()=>{order.push(2);await heavy(lane,'encode',()=>true);});
+  controller.abort(); await aborted;
+  await route({...exec,create:{...exec.create,forkAsOf:undefined}},()=>order.push(0));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(order,[0,1]); assert.equal(ticks,32);
+  gate.reject(Error('failed')); await assert.rejects(first,/failed/); await second;
+  assert.deepEqual(order,[0,1,2]); assert.equal(lane.forkPending,0); assert.equal(lane.forkWaits,2);
+  const drop=admission(lane,()=>ticks<67,async()=>{ticks++;});
+  await drop(exec,()=>order.push(3)); assert.equal(ticks,67);
+  const short={...exec,create:{...exec.create,forkAsOf:15}};
+  assert.equal(drop(short,()=>4),4);
 });
 
 test('large reads and snapshot encoding share one lane even across failures', async () => {

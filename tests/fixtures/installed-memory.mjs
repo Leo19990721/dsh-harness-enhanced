@@ -8,6 +8,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { install } from '../../history-memory-host.js';
 import { registerForkMemoryHost, registerDelegation } from '../../fork-memory-host.js';
+import { activity, watchSessions } from '../../memory-trends.js';
 
 const load = createRequire(join(process.env.DSH_INSTALL_DIR, 'package.json'));
 const native = n => load('@deepseek-ai/' + n);
@@ -54,16 +55,40 @@ if (mode === 'verify') {
   }
   ctx.subagents.registerProvider({ name:'fixture', capabilities:{agentOptions:true,depthLimit:true}, start(){assert.fail('no dispatch');} });
   for (const name of ['subagent','subagent_fork']) await ctx.plugin(native('dsh-tool-subagent'), {provider:'fixture', toolName:name});
-  await ctx.plugin({ name:'memory-probe', apply(scope){registerDelegation(scope);} });
+  const trace=activity(),lane={trace};
+  await ctx.plugin({ name:'memory-probe', apply(scope){registerDelegation(scope,lane);watchSessions(scope,trace);} });
+  assert.equal(Object.hasOwn(ctx.subagents.manager,'materializeTracked'),true);
   const {agent} = await ctx.agents.create({sessionId:randomUUID(), agentOptions:{provider:'fixture',model:'fixture'}});
   assert.ok(ctx.tools.registered('subagent',agent));
   assert.ok(ctx.tools.registered('subagent_fork',agent));
   const exec = { agent, name:'subagent_fork', arguments:{} };
   assert.equal(ctx.tools.checkGuards(exec),undefined);
   for (let i=0;i<24000;i++) agent.session.append('session/title',title('memory check'));
-  assert.equal(ctx.tools.checkGuards(exec)?.info?.code,'USE_INDEPENDENT_SUBAGENT');
+  assert.equal(ctx.tools.checkGuards(exec),undefined);
   assert.equal(ctx.tools.checkGuards({...exec,name:'subagent'}),undefined);
-  console.log('PASS native fork policy, snapshot content, checksum, torn tail');
+  const result = {ok:true};
+  const observed = await ctx.waterfall('tools/execute',exec,async()=>result);
+  assert.equal(observed,result);
+  assert.equal(trace.snapshot(Date.now()).at(-1).kind,'fork');
+  const brief='Current decision: preserve the source; acceptance: digest matches.';
+  const call=ctx.subagents.startActivation;
+  const submitted=[];
+  Object.defineProperty(ctx.subagents,'startActivation',{configurable:true,value:async args=>{
+    submitted.push(args.prompt[0].text);return {name:'fixture-child'};
+  }});
+  try {
+    for (const [name,prompt] of [['subagent','independent'],['subagent',brief],['subagent_fork','inherit']]) {
+      const input={agent,name,signal:new AbortController().signal};
+      const result=await ctx.waterfall('tools/execute',input,()=>ctx.tools.get(name).execute({description:'memory check',prompt},input));
+      assert.equal(result.name,'fixture-child');
+    }
+    assert.deepEqual(submitted,['independent',brief,'inherit']);
+  } finally { delete ctx.subagents.startActivation; }
+  assert.equal(typeof call,'function');
+  const info = {kind:'local',create:{parent:agent,forkAsOf:agent.session.seq},signal:AbortSignal.abort()};
+  await assert.rejects(ctx.subagents.manager.materializeTracked(info,()=>{}),{name:'AbortError'});
+  assert.equal(lane.forkPending,0);
+  console.log('PASS native long-history fork policy, snapshot content, checksum, torn tail');
 } else {
   const raw = (await readFile(process.argv[3])).subarray(0, Number(process.argv[4]));
   const t = performance.now();

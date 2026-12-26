@@ -6,6 +6,7 @@ import { registerCacheWindowHost } from './cache-window-host.js';
 import { registerRetention } from './subagent-retention.js';
 import { registerForkMemoryHost, registerDelegation } from './fork-memory-host.js';
 import { registerHistoryMemory } from './history-memory-host.js';
+import { activity } from './memory-trends.js';
 import { registerContextHost } from './context-host.js';
 export { registerLocalSessionsHost } from './local-sessions-host.js';
 export { registerSubagentDiagnosticsHost } from './subagent-diagnostics-host.js';
@@ -33,9 +34,9 @@ export function apply(ctx) {
   registerContextHost(ctx);
   // Cordis gives separate injections distinct service proxies. Use a private
   // shared identity for this plugin instance, not the proxy as the queue key.
-  const memoryLane = {};
+  const memoryLane = { trace:activity() };
   registerForkMemoryHost(ctx, memoryLane);
-  registerDelegation(ctx);
+  registerDelegation(ctx, memoryLane);
   registerHistoryMemory(ctx, memoryLane);
   registerRetention(ctx);
   // The Host read is optional. Both sidebar enhancements remain client-only.

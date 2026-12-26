@@ -25,9 +25,12 @@ async function setup(optimized) {
   const ctx=new (native('cordis').Context)(); contexts.push(ctx);
   for (const n of ['dsh-session-store','dsh-session-persistence-jsonl','dsh-session-data-persisted','dsh-session-projection','dsh-session-query-sqlite']) {
     const mod=native(n);
-    await ctx.plugin(mod.default??mod,n.endsWith('sqlite')?{path:':memory:'}:n.endsWith('jsonl')?{root,compression:'zstd'}:undefined);
+    await ctx.plugin(mod.default??mod,n.endsWith('sqlite')?{path:':memory:',openAt:'never'}:n.endsWith('jsonl')?{root,compression:'zstd'}:undefined);
   }
-  const query=ctx.get('sessionQuery'), storage=ctx.get('sessionPersistence');
+  const child=ctx.isolate('sessionQuery'),sql=native('dsh-session-query-sqlite').default;
+  const activate=()=>child.plugin(sql,{path:':memory:',openAt:'first-search'});
+  const fiber=await activate();
+  const query=child.get('sessionQuery'), storage=ctx.get('sessionPersistence');
   const opens=[], snapshots=[];
   const open=storage.open;
   Object.defineProperty(storage,'open',{configurable:true,writable:true,value:async function(id,...args){opens.push(id);return open.call(this,id,...args);}});
@@ -36,9 +39,16 @@ async function setup(optimized) {
       snapshotEvents(){snapshots.push(h.id);return log.get(h.id).slice();}}});
   }
   attach(a); attach(d);
-  const guard=optimized?install(storage,query,undefined,{trace:activity()}):undefined;
+  let guard;
+  if(optimized) await ctx.plugin({name:'search-scope-test',apply(scope){
+    scope.inject(['sessionPersistence','sessionQuery'], local=>{
+      guard=install(local.get('sessionPersistence'),local.get('sessionQuery'),undefined,{trace:activity()},local);
+      local.effect(()=>guard.stop);
+    });
+  }});
+  await assert.rejects(ctx.sessionQuery.searchEvents({get sessionId(){throw Error('disabled');}}),{code:'SESSION_QUERY_SEARCH_DISABLED'});
   if (optimized) assert.equal(guard.sample().searchScoped,1);
-  return {ctx,query,storage,guard,opens,snapshots,attach};
+  return {ctx,query,storage,guard,opens,snapshots,attach,child,activate,fiber};
 }
 async function save(storage,h) {
   const path=storage.locate(h).path;
@@ -62,6 +72,18 @@ try {
   assert.equal(test.guard.sample().scopedSearches,1);
   assert.equal(base.opens.length,2);assert.equal(base.snapshots.length,2);
   console.log({nativeMs,scopedMs,nativeOpens:base.opens.length,scopedOpens:test.opens.length});
+  const tools=new Map();
+  const toolContext={systemPrompt:{section(){},getSectionOrder(){return 0;}},
+    tools:{register(t){tools.set(t.name,t);}},agents:{turnBoundaryOf:()=>({lastStepStartSeq:2})},
+    get sessionQuery(){return test.child.get('sessionQuery');}};
+  native('dsh-tool-session-query').apply(toolContext,{});
+  const execute=tools.get('session_event_search').execute;
+  const exec={agent:{session:test.ctx.sessions.get(a.id)},signal:new AbortController().signal};
+  const output=await execute({query:'needle'},exec);
+  assert.match(JSON.stringify(output),/seq 1/);assert.doesNotMatch(JSON.stringify(output),/seq [23]/);
+  await assert.rejects(execute({query:'needle',session_id:b.id},{...exec,agent:{session:{id:'foreign',header:{cwd:root+'-other'}}}}),
+    {code:'SESSION_QUERY_TOOL_UNAUTHORIZED'});
+  assert.deepEqual(test.opens,[]);
   assert.deepEqual(compare(await search(test,a,{cursor:first.nextCursor})),compare(await search(base,a,{cursor:expected.nextCursor})));
   for (const filters of [[{kind:'seq',from:1,to:2}],[{kind:'type',values:['user/message']},{kind:'surface',values:['current']}],
       [{kind:'time',from:a.createdAt+2}],[{kind:'surface',values:['log-only']}]]) {
@@ -118,6 +140,11 @@ try {
     await test.query.searchSessions(global);
   }
   assert.ok(!JSON.stringify(test.guard.sample()).includes(a.id));
+  await test.fiber.dispose();assert.equal(test.guard.sample().searchScoped,0);
+  assert.ok(!Object.hasOwn(test.query,'_observeStable')&&!Object.hasOwn(test.query,'searchEvents'));
+  await test.activate();test.query=test.child.get('sessionQuery');
+  assert.equal(test.guard.sample().searchScoped,1);assert.equal(test.guard.sample().searchHookErrors,0);
+  const openCount=test.opens.length;await search(test,a);assert.equal(test.opens.length,openCount);
   test.guard.stop();assert.ok(!Object.hasOwn(test.query,'_observeStable')&&!Object.hasOwn(test.query,'searchEvents'));
   await search(test,a);
   console.log('PASS native event results, mixed search, pagination, cancellation, update, deletion, unload');

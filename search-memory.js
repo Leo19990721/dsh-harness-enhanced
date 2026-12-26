@@ -48,9 +48,64 @@ async function observeOne(engine, observe, indexed, signal, id, binding) {
   return result;
 }
 
-export function installSearch(query, storage, replace, stats, trace) {
+// Desktop mounts the tool's SQLite service in an isolated child group. The
+// base service has openAt:never. Keep each engine's own receiver and index.
+export function installSearch(query, storage, stats, trace, scope) {
   const context = new AsyncLocalStorage();
-  if (!compatible(query)) return context;
+  const mounted = new Map();
+  let off, stopped = false;
+  const unwrap = obj => obj?.[Symbol.for('cordis.original')] ?? obj;
+  const root = unwrap(query);
+  function refresh() {
+    if (stopped) return;
+    const engines = new Set([root]);
+    if (scope?.registry?.values && root?.constructor?.name === 'SqliteSessionQueryEngine') {
+      for (const runtime of scope.registry.values()) {
+        if (runtime.callback !== root.constructor) continue;
+        for (const fiber of runtime.fibers) {
+          if (fiber.state !== 2) continue;
+          for (const provision of fiber.provisions) {
+            if (provision.name !== 'sessionQuery') continue;
+            const engine = unwrap(provision.value);
+            if (engine?.constructor !== root.constructor || engine._closed ||
+                unwrap(engine.ctx.get('sessions')) !== unwrap(root.ctx.get('sessions')) ||
+                unwrap(engine.ctx.get('sessionPersistence')) !== unwrap(storage)) continue;
+            engines.add(engine);
+          }
+        }
+      }
+    }
+    for (const [engine,release] of mounted) if (!engines.has(engine)) {
+      release(); mounted.delete(engine);
+    }
+    for (const engine of engines) {
+      if (mounted.has(engine) || !compatible(engine)) continue;
+      const undo=[];
+      const release=()=>{for(const restore of undo.splice(0).reverse()) restore();};
+      function replace(target,key,value) {
+        Object.defineProperty(target,key,{configurable:true,writable:true,value});
+        undo.push(()=>{if (Object.getOwnPropertyDescriptor(target,key)?.value===value) delete target[key];});
+      }
+      try {
+        wrap(engine,storage,replace,stats,trace,context);
+        mounted.set(engine,release);
+      } catch { release(); stats.searchHookErrors++; }
+    }
+    stats.searchScoped = mounted.size;
+  }
+  function sync() { try { refresh(); } catch { stats.searchHookErrors++; } }
+  if (scope?.on) off=scope.on('internal/service',name=>{
+    if (name==='sessionQuery' || name==='sessionPersistence') sync();
+  },{global:true});
+  sync();
+  return {getStore:()=>context.getStore(),stop(){
+    stopped=true; off?.();
+    for (const release of mounted.values()) release();
+    mounted.clear(); stats.searchScoped=0;
+  }};
+}
+
+function wrap(query, storage, replace, stats, trace, context) {
   const nativeObserve = Object.getPrototypeOf(query)._observeStable;
   const original = query._observeStable;
   replace(query,'_observeStable',async function(indexed,signal) {
@@ -104,6 +159,4 @@ export function installSearch(query, storage, replace, stats, trace) {
       }
     });
   }
-  stats.searchScoped = 1;
-  return context;
 }

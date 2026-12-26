@@ -125,7 +125,7 @@ function poolStrings(events, stats) {
   for (const event of events) visit(event, 0);
 }
 
-export function install(storage, query, metrics, lane = storage) {
+export function install(storage, query, metrics, lane = storage, scope) {
   const reader = query?._observations, corpus = query?._corpus;
   if (storage?.constructor?.name !== 'JsonlSessionPersistence' ||
       storage.compression !== 'zstd' || storage.generationFormat?.currentVersion !== 4 ||
@@ -136,7 +136,7 @@ export function install(storage, query, metrics, lane = storage) {
       storage[active]) return;
   const undo = [];
   const stats = { reads:0, queued:0, active:0, maxActive:0, hits:0, equalChars:0, evicted:0, maxHeapMiB:0, splitReads:0, largestFrameMiB:0 };
-  Object.assign(stats,{searchScoped:0,eventSearches:0,globalSearches:0,scopedSearches:0,indexReuses:0,
+  Object.assign(stats,{searchScoped:0,searchHookErrors:0,eventSearches:0,globalSearches:0,scopedSearches:0,indexReuses:0,
     searchMs:0,lastSearchMs:0,maxSearchMs:0,searchErrors:0,searchAborts:0,
     eventReads:0,globalReads:0,repeatReads:0,eventRepeats:0,globalRepeats:0});
   const touched = new WeakMap(), sizes = new WeakMap(), recent = new Map();
@@ -184,7 +184,8 @@ export function install(storage, query, metrics, lane = storage) {
     replace(storage,active,true);
     replace(reader,'cacheCapacity',1);
     replace(corpus,'_persistedReadConcurrency',1);
-    const searches = installSearch(query,storage,replace,stats,lane.trace);
+    const searches = installSearch(query,storage,stats,lane.trace,scope);
+    undo.push(searches.stop);
     const original=storage.decodeStoredLog, parse=storage.readZstdPrefix;
     if (lane.trace && typeof corpus.load === 'function' && Object.isExtensible(corpus)) {
       const load = corpus.load;
@@ -348,7 +349,7 @@ export function registerHistoryMemory(ctx, lane = {trace:activity()}) {
           return;
         }
         try {
-          guard = install(storage, scope.get('sessionQuery'), report, lane);
+          guard = install(storage, scope.get('sessionQuery'), report, lane, scope);
         } catch {
           scope.logger.warn('History memory control skipped: service hooks unavailable.');
           return;

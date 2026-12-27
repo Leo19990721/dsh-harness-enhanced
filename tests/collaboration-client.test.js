@@ -28,11 +28,11 @@ test('built client uses same-host titles and original ID tooltips; missing or ma
   });
   const slot = 'conversation.user.text.node';
   const scope = {
-    uiConversation: { userText: { register(value) { rule = value; return () => { rule = undefined; }; } } },
-    effect(fn) { off = fn(); },
+    uiConversation: { userText: { register(value) { if (value.id === collaborationRule.id) rule = value; return () => { if (value === rule) rule = undefined; }; } } },
+    effect(fn) { const dispose = fn(); off ??= dispose; },
     slots: {
       inject(name, fn) { if (name === slot) fn(); },
-      register(options, fn) { assert.equal(options.key, collaborationRule.id); render = fn; },
+      register(options, fn) { if (options.key === collaborationRule.id) render = fn; },
     },
   };
   module.factory(() => ({ createElement: (tag, props, ...children) => ({ tag, props, children }) })).apply({

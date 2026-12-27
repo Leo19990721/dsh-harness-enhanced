@@ -378,7 +378,8 @@ test('settlement bounce-back: child/job wakeups during stop are caught and re-ca
   assert.equal(final.status, 'completed');
   assert.equal(child.status, 'idle');
   assert.equal(parent.received.length, 1);
-  assert.ok(parent.inbox.nextTurn.some(m => m.id === settledNotice.id), 'keepInbox must preserve child settlement notice');
+  assert.deepEqual(parent.inbox.nextStep, [settledNotice], 'the exact child settlement must accompany the restart step once');
+  assert.deepEqual(parent.inbox.nextTurn, parent.received, 'the settlement must not start another turn');
   assert.ok(parent.cancels.every(c => c.opts.keepInbox === true));
 });
 
@@ -513,6 +514,101 @@ test('hot upgrade joins only verified child relays to the restart step, without 
   assert.deepEqual(a.inbox.nextStep.map(m=>m.id),['r1','r2']);
   assert.deepEqual(a.inbox.nextTurn.map(m=>m.id),[a.received[0].id,'u1','unknown','u2']);
   assert.equal(a.received.length,1);
+});
+
+// The native driver claims all next-step steering and, on the first step,
+// one next-turn prompt. Cancellation before step/start returns both to next-turn.
+function interruptClaim(agent, steps, turn) {
+  const claims = [...steps];
+  for (const message of steps) agent.inject(message);
+  if (turn) {
+    agent.queueTurn(turn);
+    claims.push(turn);
+  }
+  for (const [target, queue] of [['next-step', agent.inbox.nextStep], ['next-turn', agent.inbox.nextTurn]]) {
+    if (queue.length) agent.log.push({ type: 'agent/inbox/spliced', data: { target, start: 0, removedCount: queue.splice(0).length, inserted: [] } });
+  }
+  const cancel = agent.cancel;
+  agent.cancel = (cause, options) => {
+    if (options.keepInbox && agent.status === 'running') {
+      agent.inbox.nextTurn.unshift(...claims);
+      agent.log.push({ type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, inserted: claims } });
+    }
+    cancel(cause, options);
+  };
+}
+
+for (const cold of [false, true]) test(`native receipts: ${cold ? 'cold restart' : 'hot apply'} folds pending notices into one step, preserving message order and provenance`, async t => {
+  const name = 'native-receipts';
+  const h = await setup(t, {
+    install: () => ({ changed: true, application: cold ? 'restart-required' : 'applied' }),
+    desktop: cold ? { async restart(check, _signal, invoked) {
+      assert.equal(await check(), true); await invoked(); return 'requested';
+    } } : undefined,
+  });
+  const report = (id, kind) => ({ ...ownerMsg(`private payload ${id}`, id), source: { kind, form: 'notice',
+    ...(kind === 'subagent-settled' ? { senderSessionId: 'worker', stopReason: 'completed' } : {}) } });
+  const child = report('child', 'subagent-settled'), job = report('job', 'tool-jobs');
+  const peer = h.register(makeAgent('working', { status: 'running' }));
+  const later = report('later', 'tool-jobs');
+  const steer = ownerMsg('private payload adjust course');
+  // Native Inbox.splice logs an insertion without re-queueing an existing steer.
+  peer.inbox.splice = function (target, start, removedCount, inserted) {
+    const removed = (target === 'next-step' ? this.nextStep : this.nextTurn).splice(start, removedCount, ...inserted);
+    peer.log.push({ type: 'agent/inbox/spliced', data: { target, start, removedCount, inserted } });
+    return removed;
+  };
+  const relay = { ...ownerMsg('private payload relay', 'relay'), source: { kind: 'agent-message', form: 'relay', senderSessionId: 'worker' } };
+  peer.log.push({ type: 'subagent/catalog', data: { childId: 'worker', mode: 'continuable' } },
+    { type: 'step/start', data: { turn: 1, step: 1 } }, { type: 'step/end', data: { turn: 1, step: 1 } });
+  interruptClaim(peer, [child, relay, steer, job]);
+  peer.inject(later);
+  const ownerA = ownerMsg('one'), ownerB = ownerMsg('two');
+  const scheduled = { ...ownerMsg('task'), source: { kind: 'schedule' } };
+  h.services.schedule = { catalog: async () => [{ id: 'task', status: 'ended', lastDelivery: { targetSessionId: peer.id, messageId: scheduled.id } }] };
+  const tail = [report('tail-child', 'subagent-settled'), report('tail-job', 'tool-jobs')];
+  for (const m of [ownerA, tail[0], scheduled, tail[1], ownerB]) peer.queueTurn(m);
+
+  // This root never got as far as its first step, and has no human input to wake it.
+  const first = h.register(makeAgent('reports-only', { status: 'running' }));
+  first.log.length = 1;
+  const early = [report('early-job', 'tool-jobs'), report('early-child', 'subagent-settled'), report('late-job', 'tool-jobs')];
+  interruptClaim(first, [early[0]], early[1]);
+  first.inject(early[2]);
+  const manual = h.register(makeAgent('manual', { status: 'running' }));
+  manual.queueTurn(report('manual-notice', 'tool-jobs'));
+  manual.cancel({ kind: 'user' }, { keepInbox: true });
+  const foreign = h.register(makeAgent('foreign', { status: 'running' }));
+  foreign.queueTurn({ ...child, source: { ...child.source, principal: { kind: 'guest' } } });
+
+  const batch = await h.queue([await h.pack(name)]);
+  await h.current.settled();
+  let engine = h.current;
+  if (cold) {
+    assert.equal((await h.status(batch.id)).restart.status, 'requested');
+    const raw = await readFile(join(h.dataDir, 'ledger.json'), 'utf8');
+    assert.doesNotMatch(raw, /private payload/);
+    h.current.stop();
+    h.bundles.push({ name, version: '1.0.0', installed: true, enabled: true, rows: [{ entryId: 'e1', moduleName: name }] });
+    for (const agent of [peer, first, manual, foreign]) {
+      agent.cancel({ kind: 'disposed' }, { keepInbox: false });
+      agent.log.push({ type: 'session/end-seed', data: { inherited: false } });
+    }
+    h.live.length = 0;
+    engine = h.mount('0.1.33', 'proc-2');
+    await engine.settled();
+    await h.services.sessionController.resolveAgent(h.root.id);
+  }
+  assert.equal((await h.status(batch.id, engine)).status, 'completed');
+  for (const agent of [manual, foreign]) {
+    assert.deepEqual(agent.received, []);
+    assert.deepEqual(agent.inbox.nextStep, []);
+  }
+  for (const [agent, reports, turns] of [[first, early, []], [peer, [child, relay, steer, job, later, ...tail], [ownerA, scheduled, ownerB]]]) {
+    assert.deepEqual(agent.received.map(m => m.source.kind), ['plugin:harness-restart'], agent.id);
+    assert.deepEqual(agent.inbox.nextStep, reports, agent.id);
+    assert.deepEqual(agent.inbox.nextTurn, [agent.received[0], ...turns], agent.id);
+  }
 });
 
 test('an idle child job notice allows hot installation but cannot be discarded during restart',async t=>{

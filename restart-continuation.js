@@ -76,9 +76,11 @@ function currentOpenTurnSeq(session) {
 }
 
 function collectClaimedNextStepIds(session) {
+  // A first step can claim one queued report after its steering batch. All
+  // claimed reports precede later arrivals, but human/scheduled turns stay turns.
   return replayUnsettledClaims(session)
-    .filter(c => c.target === 'next-step' && c.msg?.id && (isDirectOwnerInput(c.msg.source)
-      || isLocalCollaboration(c.msg.source) || childRelay(session, c.msg.source)))
+    .filter(({ msg, target }) => msg?.id && (isPendingReport(session, msg.source)
+      || (target === 'next-step' && (isDirectOwnerInput(msg.source) || isLocalCollaboration(msg.source)))))
     .map(c => c.msg.id);
 }
 
@@ -324,11 +326,11 @@ function snapshotOwnerInboxPointers(agent, scheduleSnapshot = null, receiptsOnly
   const pointers = [];
   const seen = new Set();
   for (const [target, queue] of buckets) {
-    for (const msg of queue) {
+    for (const [index, msg] of queue.entries()) {
       if (!msg?.id || seen.has(msg.id)) continue;
       const scheduled = isScheduledDeliveryMessage(msg);
       if (receiptsOnly) {
-        if (!isReceipt(msg.source) && !childRelay(agent.session, msg.source)) continue;
+        if (!isPendingReport(agent.session, msg.source)) continue;
       } else if (scheduled) {
         if (!isVerifiedScheduleDelivery(msg, agent.id, scheduleSnapshot)) continue;
       } else if (!isDirectOwnerInput(msg.source) && !isLocalCollaboration(msg.source)) {
@@ -342,6 +344,9 @@ function snapshotOwnerInboxPointers(agent, scheduleSnapshot = null, receiptsOnly
             seq,
             id: msg.id,
             target,
+            // Owner steering is restored separately before this root's reports.
+            // An older checkpoint without a position keeps its append behavior.
+            ...(receiptsOnly && target === 'next-step' && { stepIndex: index }),
             ...(scheduled && { kind: 'schedule', ...(scheduleSnapshot !== null && { scheduleVerified: true }) }),
           });
           seen.add(msg.id);
@@ -444,6 +449,7 @@ function stoppedAtBoundary(agent, row, { restarted = false, allowQueueEdit = fal
 
 const isReceipt = source => !isForeignSource(source)
   && (source?.kind === 'subagent-settled' || source?.kind === 'tool-jobs');
+const isPendingReport = (session, source) => isReceipt(source) || childRelay(session, source);
 // A relay is not owner input. Only a direct, continuable child from this
 // parent's own catalog may participate in an internal wake.
 function childRelay(session, source) {
@@ -545,8 +551,8 @@ function settlementTail(agent, row, { restarted = false, restoredSeqs } = {}) {
       for (const msg of data.inserted ?? []) {
         if (isForeignSource(msg.source)) return;
         if (isPassiveInboxMessage(msg)) continue;
-        if (!isReceipt(msg.source) && !nextGoal(msg.source) && !childRelay(session, msg.source)) return;
-        if (isReceipt(msg.source) || childRelay(session, msg.source)) sawWake = true;
+        if (isPendingReport(session, msg.source)) sawWake = true;
+        else if (!nextGoal(msg.source)) return;
         if (msg.id) pending.add(msg.id);
       }
     } else if (type === 'turn/start') {
@@ -576,7 +582,7 @@ function settlementTail(agent, row, { restarted = false, restoredSeqs } = {}) {
       const source = data.source;
       if (isForeignSource(source)) return;
       pending.delete(data.id);
-      if (isReceipt(source) || childRelay(session, source)) sawWake = admitted = true;
+      if (isPendingReport(session, source)) sawWake = admitted = true;
       else if (!goalRound && nextGoal(source)) sawWake = admitted = goalRound = true;
       else if (!stepContext.has(source?.kind) && !isPassiveInboxMessage(data) && !isContinuityNotice(source)
           && !(source?.kind?.startsWith('plugin:') && source.form === 'instructions')) return;
@@ -1355,7 +1361,7 @@ export function restartContinuation({ get, on, ledger, shared, freezeMessage, si
       const msg = ev.data.inserted.find(item => item?.id === ptr.id);
       if (!msg || isForeignSource(msg.source)) continue;
       if (receiptsOnly) {
-        if (!isReceipt(msg.source) && !childRelay(agent.session, msg.source)) continue;
+        if (!isPendingReport(agent.session, msg.source)) continue;
       } else if (isScheduledDeliveryMessage(msg)) {
         if (!isVerifiedScheduleDelivery(msg, agent.id, scheduleSnapshot)) continue;
       } else if (!isDirectOwnerInput(msg.source) && !isLocalCollaboration(msg.source)) {
@@ -1385,15 +1391,16 @@ export function restartContinuation({ get, on, ledger, shared, freezeMessage, si
   }
 
   // returnClaims() puts even next-step steering at the next-turn head when
-  // an upgrade aborts pre-step. Rejoin verified child relays to the first
+  // an upgrade aborts pre-step. Rejoin child relays and native receipts to the first
   // resumed request, without waking the driver while rebuilding either FIFO.
   function restoreReports(agent, row, restarted) {
     if (row.mode !== 'interrupt') return;
     const { inbox, session } = agent;
-    const live = new Map(inbox.nextTurn.filter(m => m.id && childRelay(session, m.source)).map(m => [m.id, m]));
+    const live = new Map(inbox.nextTurn.filter(m => m.id && isPendingReport(session, m.source)).map(m => [m.id, m]));
     const saved = restarted ? row.receipts ?? [] : [];
     if (!live.size && !saved.length) return;
     const missing = new Map(readRestorableOwnerMessages(agent, saved, null, true).map(({ msg }) => [msg.id, msg]));
+    const order = new Map(saved.map(ptr => [ptr.id, ptr.stepIndex]));
     const ids = new Set([...saved.map(ptr => ptr.id), ...live.keys()]);
     for (const id of ids) {
       const message = live.get(id) ?? missing.get(id);
@@ -1404,8 +1411,11 @@ export function restartContinuation({ get, on, ledger, shared, freezeMessage, si
         if (!inbox.remove(id)) continue;
       }
       try {
-        if (!inbox.nextStep.some(m => m.id === id) && !appendQuietly(agent, 'next-step', message))
-          throw new Error('Cannot restore pending report');
+        if (inbox.nextStep.some(m => m.id === id)) continue;
+        const before = order.get(id);
+        if (Number.isSafeInteger(before) && before >= 0 && before < inbox.nextStep.length && typeof inbox.splice === 'function')
+          inbox.splice('next-step', before, 0, [freezeMessage(message)]);
+        else if (!appendQuietly(agent, 'next-step', message)) throw new Error('Cannot restore pending report');
       } catch (error) {
         if (![...inbox.nextStep, ...inbox.nextTurn].some(m => m.id === id)) {
           if (index >= 0 && typeof inbox.splice === 'function') inbox.splice('next-turn', index, 0, [message]);
@@ -1639,9 +1649,9 @@ export function restartContinuation({ get, on, ledger, shared, freezeMessage, si
         const hasPendingOwnerTurn = pendingTurns.some(m => isDirectOwnerInput(m?.source) || isLocalCollaboration(m?.source));
         const hasPendingOwnerStep = pendingSteps.some(m => isDirectOwnerInput(m?.source) || isLocalCollaboration(m?.source));
         const hasPendingWakeTurn = hasPendingOwnerTurn || pendingTurns.some(isScheduledDeliveryMessage);
-        const hasPendingRelay = pendingSteps.some(m => childRelay(agent.session, m.source));
+        const hasPendingReport = pendingSteps.some(m => isPendingReport(agent.session, m.source));
         const unstartedNoPrompt = row.mode === 'interrupt' && row.hadCommittedStep === false
-          && !hasPendingWakeTurn && !hasPendingOwnerStep && !hasPendingRelay && !row.hadSubagents && !row.hadJobs;
+          && !hasPendingWakeTurn && !hasPendingOwnerStep && !hasPendingReport && !row.hadSubagents && !row.hadJobs;
         let sent = false;
         if (unstartedNoPrompt) {
           if (!row.goal?.armed) {

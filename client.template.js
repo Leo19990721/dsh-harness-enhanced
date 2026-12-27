@@ -159,6 +159,7 @@ window.__ModuleLoader__.load({
         hideSidebarMore(ctx.slots);
         ctx.inject(['slots', 'uiConversation'], scope => {
           registerCollaborationLabel(scope, require('react'));
+          registerQueuePreview(scope, require('react'));
         });
         ctx.inject(['slots', 'sessions', 'connection', 'locale', 'contextMenus'], scope => {
           scope.effect(() => attachDirectoryLinks(scope), 'harness-enhanced: local Chat links');

@@ -2266,7 +2266,7 @@ for (const { title, cold, relay } of [
   assert.equal(await within(working.promise), active.childId);
   assert.equal(ctx.subagents.rootOf(ctx.agents.get(active.childId)), owner);
   assert.equal(ctx.agents.get(idle.childId), undefined);
-  let relayA, relayB, wrapperId;
+  let relayA, relayB, wrapperId, returnedNotice;
   const followups = [user('owner-a'), user('owner-b')];
   if (relay) {
     const claimed = Promise.withResolvers();
@@ -2287,6 +2287,12 @@ for (const { title, cold, relay } of [
     };
     owner.followup(user('continue until upgrade'));
     assert.ok((await within(claimed.promise)).includes(relayA));
+    // A native settlement returned to next-turn can otherwise arrive long
+    // after the resumed child has completed. Keep its original clock and ID.
+    returnedNotice = llm.createUserMessage({source:{kind:'subagent-settled',form:'notice',senderSessionId:idle.childId,
+      stopReason:'aborted',summary:'Background subagent probe was stopped before it finished.'},
+      content:text('Background subagent probe was stopped before it finished.It left no closing message.')});
+    owner.inbox.append('next-turn', returnedNotice);
     // B arrives while A is already claimed; it remains queued when cancellation returns A.
     relayB = await ctx.subagents.sendMessage(ctx.agents.get(active.childId), owner.id, text('worker progress B'), { signal });
     assert.deepEqual(owner.inbox.nextStep.map(m => m.id), [relayB]);
@@ -2309,10 +2315,10 @@ for (const { title, cold, relay } of [
     const returned = events(owner.session, 'agent/inbox/spliced').filter(e => e.data.target === 'next-turn'
       && e.data.inserted.some(m => m.id === relayA));
     assert.equal(returned.length, 1, 'native returnClaims must return A to next-turn exactly once');
-    assert.deepEqual(checkpoint.receipts.map(r => [r.id, r.target]), [[relayA, 'next-step'], [relayB, 'next-step']]);
+    assert.deepEqual(checkpoint.receipts.map(r => [r.id, r.target]), [[relayA, 'next-step'], [relayB, 'next-step'],[returnedNotice.id,'next-turn']]);
     assert.ok(returned[0].seq < events(owner.session, 'turn/end').at(-1).seq && returned[0].seq < checkpoint.receipts[0].seq);
     assert.deepEqual(owner.inbox.nextStep.map(m => m.id), [relayA, relayB]);
-    assert.deepEqual(owner.inbox.nextTurn.map(m => m.id), followups.map(m => m.id));
+    assert.deepEqual(owner.inbox.nextTurn.map(m => m.id), [...followups.map(m => m.id), returnedNotice.id]);
   }
   if (cold) {
     assert.deepEqual(sent, []);
@@ -2332,13 +2338,15 @@ for (const { title, cold, relay } of [
     assert.deepEqual(sent, []);
     const parent = after.ctx.agents.get(owner.id);
     await within(parent.whenIdle());
-    const head = [relayA, relayB, wrapperId];
+    const head = [relayA, relayB, returnedNotice.id, wrapperId];
     const ids = [...head, ...followups.map(m => m.id)];
     const requests = after.adapter.ordinary.filter(r => r.sessionId === owner.id);
     const firstBatch = requests[0].messages.filter(m => ids.includes(m.id));
     assert.deepEqual(firstBatch.map(m => m.id), head, 'the parent must see A then B before the restart wrapper');
     assert.deepEqual(firstBatch.slice(0, 2).map(m => m.source.senderSessionId), [active.childId, active.childId]);
-    assert.equal(firstBatch[2].source.kind, 'plugin:harness-restart');
+    assert.equal(firstBatch[2].source.kind, 'subagent-settled');
+    assert.equal(firstBatch[2].source.stopReason, 'aborted');
+    assert.equal(firstBatch[3].source.kind, 'plugin:harness-restart');
     assert.equal(requests.length, 3, 'only the wrapper and two human prompts should start turns');
     const batches = [];
     for (const e of parent.session.snapshotEvents()) {

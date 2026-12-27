@@ -6,6 +6,8 @@
       name: '@local/dsh-harness-enhanced/subagent-models'
     - id: goal-awareness
       name: '@local/dsh-harness-enhanced/goal-awareness'
+    - id: harness-task-continuity
+      name: '@local/dsh-harness-enhanced/task-continuity'
     - id: local-sessions
       name: '@local/dsh-harness-enhanced/local-sessions'
     - id: subagent-diagnostics

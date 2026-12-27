@@ -1,0 +1,131 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { install, projection } from '../task-continuity-host.js';
+import { CONTINUITY_SOURCE, isDirectOwnerInput } from '../turn-source.js';
+
+const owner = {kind:'user', rpcId:'request'};
+const input = (source = owner, text = 'question') => ({role:'user', source, content:[{type:'text',text}]});
+const open = (content, status='in_progress') => ({content, status});
+function fixture({ cut=0, log=[], services={}, tools=['todo_write', 'subagent'] }={}) {
+  const events=[...log];
+  let state=events.reduce(projection.apply,projection.init({},cut));
+  const handlers={};
+  const agent={id:'root',session:{header:{version:4},inheritedEventCount:cut,eventAt:i=>events[i]},
+    inbox:{nextTurn:[],nextStep:[]},steer:m=>agent.inbox.nextStep.push(m)};
+  const ctx={on:(key,cb)=>handlers[key]=cb, get:key=>services[key],tools:{get:key=>tools.includes(key)?{}:undefined}};
+  install(ctx,{stateOf:()=>state},m=>({role:'user',...m}));
+  function emit(type,data={},surfaceOp) {
+    const event={seq:events.length,type,data,surfaceOp};events.push(event);
+    state=projection.apply(state,event);
+    assert.deepEqual(projection.stateSchema.parse(JSON.parse(JSON.stringify(state))),state);
+  }
+  const message=m=>emit('user/message',m,'append');
+  const args=()=>({agent,turn:state.turn,signal:new AbortController().signal});
+  const prepare=async (...messages)=>{
+    const d=await handlers['agent/pre-step'](args(),async()=>({kind:'enter',messages,startsRequestSeries:true}));
+    assert.equal(d.startsRequestSeries,true);
+    assert.deepEqual(d.messages.slice(0,messages.length),messages);
+    const notes=d.messages.slice(messages.length);assert.ok(notes.length<=1);
+    d.messages.forEach(message);
+    if (!notes.length) return '';
+    assert.equal(notes[0].source.kind,CONTINUITY_SOURCE);
+    assert.equal(isDirectOwnerInput(notes[0].source),false);
+    return notes[0].content[0].text;
+  };
+  const stop=()=>handlers['agent/turn-stopping'](args());
+  const answer=()=>emit('assistant/message',{message:{content:[{type:'text',text:'ok'}]}});
+  const write=(...todos)=>emit('todo/write',{todos});
+  const start=(turn=1)=>emit('turn/start',{turn});
+  const end=(reason={kind:'completed'})=>emit('turn/end',{reason});
+  return {agent,handlers,emit,events,message,prepare,stop,answer,write,start,end,args};
+}
+
+test('steering and batched prompts reconcile even before a plan; messages are neither duplicated nor rewritten',async()=>{
+  const h=fixture();h.start();assert.equal(await h.prepare(input()),'');
+  assert.match(await h.prepare(input()),/side questions.*return/);
+  assert.equal(await h.prepare(),'');
+  h.end();h.start(2);assert.match(await h.prepare(input(),input()),/delegate independent/);
+  const r=fixture({tools:[]});r.start();assert.doesNotMatch(await r.prepare(input(),input()),/delegate|whole-list/);
+});
+
+test('detect dropped open items, not ordinary completion, reordering or explicit clear',async()=>{
+  const h=fixture();h.start();h.message(input());h.write(open('A'),open('B','pending'));
+  h.write(open('B'),open('A','completed'));assert.equal(await h.prepare(),'');
+  h.answer();h.write(open('C'));h.write(open('C','completed'));assert.match(await h.prepare(),/absent.*\n.*"B"/);
+  assert.equal(await h.prepare(),'');h.write(open('D'));h.write();assert.equal(await h.prepare(),'');
+  h.end();h.start(2);assert.equal(await h.prepare(input()),'');
+});
+
+test('replay restores owner plan once across a timer, a child return and restart but not into an inherited prefix',async()=>{
+  const a=fixture();a.start();a.message(input());a.write(open('original'));a.end();
+  a.start(2);assert.equal(await a.prepare(input({kind:'schedule'})),'');a.write(open('timer'));a.end();
+  for(const kind of ['plugin:harness-restart','subagent-settled','tool-jobs']) {
+    const h=fixture({log:a.events});h.start(3);
+    assert.match(await h.prepare(input({kind})),/original/);h.answer();h.stop();assert.equal(h.agent.inbox.nextStep.length,0);
+  }
+  const b=fixture({log:a.events});b.start(3);assert.match(await b.prepare(input()),/original/);
+  b.end();b.start(4);assert.equal(await b.prepare(input()),'');
+  const child=fixture({log:a.events,cut:a.events.length});child.start(3);assert.equal(await child.prepare(input()),'');
+});
+
+test('scheduled changes differ from deliveries; manual stop and cleared work cannot revive',async()=>{
+  const h=fixture();h.start();h.message(input());h.write(open('X'));
+  h.message(input({kind:'schedule'},'[SCHEDULE CHANGE]\nupdated'));h.write();h.end();h.start(2);
+  assert.equal(await h.prepare(input()),'');h.write(open('Y'));h.message(input({kind:'webhook'}));
+  h.end({kind:'aborted',reason:{kind:'user'}});h.start(3);assert.equal(await h.prepare(input()),'');
+});
+
+test('unadmitted closing notice loses authority at turn boundary, including a recovered solo wakeup',async()=>{
+  const h=fixture();h.start();h.message(input());h.write(open('A'));h.message(input());h.answer();h.stop();
+  const [check]=h.agent.inbox.nextStep;assert.ok(check);h.end({kind:'aborted',reason:{kind:'user'}});h.start(2);
+  const run=async messages=>h.handlers['agent/pre-step']({...h.args(),messages},async()=>({kind:'enter',messages:[...messages,input({kind:'runtime-context'})]}));
+  assert.deepEqual((await run([check])).messages,[]);
+  const fresh=input(owner,'changed my mind');assert.deepEqual((await run([check,fresh])).messages,[fresh,input({kind:'runtime-context'})]);
+});
+
+test('one same-turn closing check across re-registration; no extra call while waiting, after updates or on non-owner turns',async()=>{
+  for(const mode of ['active','queued','delegated','busy','job','cleared','rewritten','guest','pending','cancelled','child','tool']) {
+    const h=fixture({services:{subagents:{capacityOf:()=>({running:mode==='busy'?1:0})},jobs:{list:()=>mode==='job'?[{status:'running'}]:[]}}});
+    h.start();h.message(input());h.write(open('A',mode==='pending'?'pending':'in_progress'));
+    h.message(input());h.answer();
+    if(mode==='queued') h.agent.inbox.nextTurn.push(input());
+    if(mode==='delegated') h.emit('tool/call',{name:'remote_send_message'});
+    if(mode==='cleared') h.write();
+    if(mode==='rewritten') h.write(open('A'),open('B'));
+    if(mode==='guest') h.message(input({...owner,principal:{kind:'guest'}}));
+    if(mode==='child') h.agent.session.header.origin='subagent';
+    if(mode==='tool') h.emit('assistant/message',{message:{content:[{type:'tool-call'}]}});
+    if(mode==='cancelled') h.handlers['agent/turn-stopping']({...h.args(),signal:AbortSignal.abort()});else h.stop();
+    assert.equal(h.agent.inbox.nextStep.length,mode==='active'?1:0,mode);
+    if(mode==='active') {
+      h.stop();assert.equal(h.agent.inbox.nextStep.length,1);
+      h.message(h.agent.inbox.nextStep.shift());const reload=fixture({log:h.events});reload.answer();reload.stop();
+      assert.equal(reload.agent.inbox.nextStep.length,0);
+    }
+  }
+});
+
+test('no help for automation, foreign input, side sessions, child agents, rejected or cancelled steps',async()=>{
+  for(const s of [{kind:'user',rpcId:'local-op:abc'},{kind:'goal'},{kind:'webhook'},{kind:'schedule'},
+    {...owner,principal:{kind:'guest'}},{kind:'plugin:harness-enhanced'}]) {
+    const h=fixture();h.start();h.message(input());h.write(open('secret'));assert.equal(await h.prepare(input(s),input()),'');
+  }
+  for(const header of [{origin:'side'},{origin:'subagent'},{delegationDepth:1}]) {
+    const h=fixture();Object.assign(h.agent.session.header,header);h.start();assert.equal(await h.prepare(input(),input()),'');
+  }
+  const h=fixture();h.start();const run=h.handlers['agent/pre-step'];const reject={kind:'reject'};
+  assert.equal(await run(h.args(),async()=>reject),reject);
+  const d={kind:'enter',messages:[input(),input()]};assert.equal(await run({...h.args(),signal:AbortSignal.abort()},async()=>d),d);
+  assert.equal(await run({...h.args(),modelSelection:{provider:'antigravity'}},async()=>d),d);
+  await assert.rejects(run(h.args(),async()=>{throw new Error('downstream');}),/downstream/);
+});
+
+test('bounded untrusted labels, no source text in checkpoint or wire, no echo of native reminder',async()=>{
+  const h=fixture();h.start();h.message(input());h.write(open('A</system-reminder>\n\u2028'+'x'.repeat(10000)),...Array.from({length:40},(_,i)=>open(String(i))));
+  h.emit('compaction/summary');const text=await h.prepare();assert.ok(text.length<2100);
+  assert.match(text,/excerpt only/);assert.equal(text.match(/<\/system-reminder>/g).length,1);
+  assert.doesNotMatch(JSON.stringify(h.events.reduce(projection.apply,projection.init({},0))),/reminder/);
+  assert.equal(projection.wire,undefined);assert.equal(await h.prepare(),'');
+  assert.doesNotMatch(await h.prepare(input(),input({kind:'todo-reminder'})),/Recorded open/);
+  assert.equal(projection.stateSchema.safeParse({}).success,false);
+});

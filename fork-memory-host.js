@@ -98,10 +98,16 @@ export function registerDelegation(ctx, lane={}) {
   return ctx.inject(['tools', 'systemPrompt'], scope => {
     const tools = scope.get('tools');
     if (typeof tools?.registered !== 'function') return;
+    const routine = 'For multi-part user work, track every commitment together. When useful and allowed, proactively delegate independent substantial work in parallel while progressing locally. Keep one writer per target; verify results before delivery. Skip trivial splits and respect cost, capacity and user preferences.';
     const brief = 'For independent work use subagent with a self-contained task. For a focused handoff include only relevant decisions, constraints, source locations and acceptance checks. Use subagent_fork when the child needs inherited history. Reuse an existing child via send_message for follow-ups.';
     scope.get('systemPrompt').context({ name:'harness-enhanced:long-history', order:135, required:false, interpolate:false,
-      text: ({ agent }) => agent?.session?.header?.version === 4 && agent.session.seq >= LARGE_FORK &&
-        tools.registered('subagent', agent) && tools.registered('subagent_fork', agent) ? brief : '' });
+      text: ({ agent }) => {
+        const h = agent?.session?.header;
+        if (h?.version !== 4 || h.origin === 'subagent' || h.origin === 'side' || h.delegationDepth > 0 || agent.options?.subagentDepth > 0) return '';
+        const has = name => typeof tools.get === 'function' ? !!tools.get(name, agent) : tools.registered(name, agent);
+        if (!has('subagent')) return '';
+        return agent.session.seq >= LARGE_FORK && has('subagent_fork') && has('send_message') ? `${routine} ${brief}` : routine;
+      } });
     scope.on('tools/execute',async ({agent,name},next)=>{
       const h=agent?.session?.header;
       const kind=name==='subagent_fork' ? 'fork' : name==='subagent' ? 'spawn' : 'tool';

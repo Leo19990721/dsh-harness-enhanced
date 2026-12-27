@@ -918,6 +918,18 @@ test('failed or cancelled Desktop restart immediately resumes stopped roots in t
   }
 });
 
+test('a continuity notice preserves normal restart planning eligibility but cannot supply it', async t => {
+  const h = await setup(t);
+  const source = {kind:'harness-task-continuity',form:'notice',summary:'Checking task continuity'};
+  const human = h.register(makeAgent('human-continuity',{status:'running'}));
+  human.log.push({type:'user/message',surfaceOp:'append',data:{source}});
+  const solo = h.register(makeAgent('solo-continuity',{status:'running',userSource:source}));
+  for (const agent of [human,solo]) agent.log.push({type:'step/end',data:{turn:1,step:1}});
+  const rc = restartContinuation({get:key=>h.services[key]});
+  assert.equal(rc.plan([human])[0].id,human.id);
+  assert.equal(rc.plan([solo]),undefined);
+});
+
 test('user manual takeover, archival, and foreign-principal turns are respected during interrupt-and-resume', async t => {
   const h = await setup(t, {
     desktop: {

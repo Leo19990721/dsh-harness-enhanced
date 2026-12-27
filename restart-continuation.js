@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isPassiveInboxMessage, observeUntil, ownEventsBackwards, REPORT_SOURCE, rootOf } from './safe-idle-upgrade-runtime.js';
-import { isDirectOwnerInput, isForeignSource, isLocalCollaboration } from './turn-source.js';
+import { isContinuityNotice, isDirectOwnerInput, isForeignSource, isLocalCollaboration } from './turn-source.js';
 
 const SOURCE = 'plugin:harness-restart';
 const reasonFor = row => `harness-restart:${row.messageId}`;
@@ -512,7 +512,7 @@ function settlementTail(agent, row, { restarted = false, restoredSeqs } = {}) {
       pending.delete(data.id);
       if (isReceipt(source)) sawWake = admitted = true;
       else if (!goalRound && nextGoal(source)) sawWake = admitted = goalRound = true;
-      else if (!stepContext.has(source?.kind) && !isPassiveInboxMessage(data)
+      else if (!stepContext.has(source?.kind) && !isPassiveInboxMessage(data) && !isContinuityNotice(source)
           && !(source?.kind?.startsWith('plugin:') && source.form === 'instructions')) return;
     }
   }

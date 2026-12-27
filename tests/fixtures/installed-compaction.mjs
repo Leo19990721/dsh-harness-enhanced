@@ -238,6 +238,142 @@ function assertAdmittedOnce(agent, id) {
   assert.equal(agent.session.deriveMessages().filter(message => message.id === id).length, 1);
 }
 
+const continuitySource = 'harness-task-continuity';
+const taskA = '核对甲项目的发票明细';
+const taskB = '汇总乙项目的合同金额';
+const writeTask = content => ({ name: 'todo_write', arguments: JSON.stringify({ todos: [{ content, status: 'in_progress' }] }) });
+
+async function continuityHarness(t, { turns = [], steering, secondCall } = {}) {
+  const { ctx, adapter, create } = await harness(t, { stockOnly: true });
+  // Load the module namespace after the fixture's installed-package resolver is registered.
+  const plugin = await import('../../task-continuity-host.js');
+  await ctx.plugin(await fromDsh('dsh-tool-todo'), { allowParallelInProgress: true, reminder: { enabled: false } }).await();
+  await ctx.plugin(plugin).await();
+  const agent = await create(turns);
+  const { session } = agent;
+  if (steering) {
+    const stop = ctx.on('tools/result', () => {
+      stop();
+      agent.steer(steering); // The first real todo/write is committed before the interruption.
+    });
+  }
+  adapter.toolSteps = secondCall ? 2 : 1;
+  adapter.onOrdinary = () => {
+    const step = adapter.ordinary.length;
+    if (step > 4) agent.cancel({ kind: 'user' }); // Bound a broken stop hook even if it starves timers.
+    adapter.toolCall = step === 1 ? writeTask(taskA) : secondCall;
+  };
+  return { ctx, adapter, agent, session };
+}
+
+function assertContinuityNotice({ adapter, session }, afterSeq, requests) {
+  const notice = events(session, 'user/message').find(e => e.seq > afterSeq && e.data.source.kind === continuitySource);
+  assert.ok(notice, 'expected a new, committed continuity notice');
+  assert.equal(notice.data.source.form, 'notice');
+  assert.ok(visible(notice.data).includes(taskA));
+  assert.ok(requests.some(req => req.messages.some(m => m.id === notice.data.id && visible(m).includes(taskA))),
+    'the ordinary model request must contain the new notice, not merely an older todo or prompt');
+  assert.equal(events(session, 'turn/end').at(-1).data.reason.kind, 'completed');
+  assert.ok(adapter.ordinary.length <= 4);
+  return notice;
+}
+
+test('continuity: a replacement todo after steering surfaces the dropped item before the next reply', async t => {
+  const steering = user(taskB);
+  const h = await continuityHarness(t, { steering, secondCall: writeTask(taskB) });
+  const { ctx, agent, session, adapter } = h;
+  assertAdmittedOnce(agent, await send(ctx, agent, taskA));
+  assertAdmittedOnce(agent, steering.id);
+  const writes = events(session, 'todo/write');
+  assert.deepEqual(writes.map(e => e.data.todos.map(todo => todo.content)), [[taskA], [taskB]]);
+  const interruption = events(session, 'user/message').find(e => e.data.id === steering.id);
+  assert.ok(writes[0].seq < interruption.seq && interruption.seq < writes[1].seq);
+  assert.equal(events(session, 'turn/start').length, 1);
+  const combined = adapter.ordinary[1].messages.filter(m => m.source?.kind === continuitySource);
+  assert.equal(combined.length, 1, 'one notice covers both the todo update and steering');
+  assert.equal(combined[0].source.form, 'notice');
+  assertContinuityNotice(h, writes[1].seq, [adapter.ordinary[2]]);
+});
+
+test('continuity: stopping after steering with an untouched open todo allows just one same-turn recheck', async t => {
+  const steering = user(taskB);
+  const h = await continuityHarness(t, { steering });
+  const { ctx, agent, session, adapter } = h;
+  assertAdmittedOnce(agent, await send(ctx, agent, taskA));
+  assertAdmittedOnce(agent, steering.id);
+  assert.equal(events(session, 'todo/write').length, 1);
+  assert.equal(events(session, 'turn/start').length, 1);
+  assert.equal(events(session, 'turn/end').length, 1);
+  assert.equal(adapter.ordinary.length, 3);
+  assert.ok(adapter.ordinary[1].messages.some(m => m.id === steering.id));
+  const boundary = events(session, 'step/end')[1].seq;
+  const notice = assertContinuityNotice(h, boundary, [adapter.ordinary[2]]);
+  const queued = events(session, 'agent/inbox/spliced').filter(e => e.seq > boundary && e.data.target === 'next-step')
+    .flatMap(e => e.data.inserted).filter(m => m.source.kind === continuitySource);
+  assert.deepEqual(queued.map(m => m.id), [notice.data.id]);
+});
+
+test('continuity: native mid-turn compaction restores the open todo on the current or next step', async t => {
+  // The stock engine has no routed header until the first request. On step two
+  // it can compact the seed; a harmless read leaves one further ordinary step.
+  const h = await continuityHarness(t, { turns: [{ userTokens: 50_000, responseTokens: 50_000 }],
+    secondCall: { name: 'read_fixture', arguments: '{}' } });
+  const { ctx, agent, session, adapter } = h;
+  ctx.tools.register(fixtureTool('read_fixture', 'read'));
+  assertAdmittedOnce(agent, await send(ctx, agent, taskA));
+  assert.equal(adapter.summaries.length, 1);
+  const summary = events(session, 'compaction/summary')[0];
+  assert.ok(events(session, 'todo/write')[0].seq < summary.seq);
+  assert.ok(adapter.ordinary[1].messages.some(m => m.source?.kind === 'compact-checkpoint'));
+  assert.equal(events(session, 'user/message').some(e => e.seq < summary.seq && e.data.source.kind === continuitySource), false);
+  assertContinuityNotice(h, summary.seq, adapter.ordinary.slice(1, 3));
+});
+
+test('continuity: scheduled input and a local collaboration relay do not count as owner steering', async t => {
+  const steering = llm.createUserMessage({ source: { kind: 'user', rpcId: 'local-op:fixture_collaboration_002' }, content: text(taskB) });
+  const { agent, adapter, session } = await continuityHarness(t, { steering });
+  agent.followup(llm.createUserMessage({ source: { kind: 'schedule' }, content: text(taskA) }));
+  await agent.whenIdle();
+  assertAdmittedOnce(agent, steering.id);
+  assert.equal(events(session, 'todo/write').length, 1);
+  assert.equal(events(session, 'turn/end').at(-1).data.reason.kind, 'completed');
+  assert.equal(adapter.ordinary.length, 2);
+  assert.equal(events(session, 'user/message').some(e => e.data.source.kind === continuitySource), false);
+});
+
+test('continuity: cold reopen retains the plan but does not start a model request on its own', async t => {
+  const dir = await mkdtemp(join(await realpath(tmpdir()), 'dsh-continuity-'));
+  t.after(() => rm(dir, {recursive:true,force:true}));
+  const start = async t => {
+    const h = await collabFixture(t, dir);
+    await h.ctx.plugin(await fromDsh('dsh-tool-todo'), {allowParallelInProgress:true,reminder:{enabled:false}}).await();
+    await h.ctx.plugin(await import('../../task-continuity-host.js')).await();
+    return h;
+  };
+  let id;
+  await t.test('persist a committed task and notice',async t=>{
+    const {ctx,ws,adapter} = await start(t);
+    id = (await ctx.sessionController.create({workspaceId:ws.id,agentPreset:'fixture'})).sessionId;
+    const agent = ctx.agents.get(id);
+    adapter.toolSteps=1;adapter.toolCall=writeTask(taskA);
+    const off=ctx.on('tools/result',()=>{off();agent.steer(user(taskB));});
+    await send(ctx,agent,taskA);
+    assert.equal(events(agent.session,'todo/write').length,1);
+    assert.ok(events(agent.session,'user/message').some(e=>e.data.source.kind===continuitySource));
+    assert.equal(await ctx.sessions.flush(agent.session),true);
+  });
+  await t.test('recover on the next user input only',async t=>{
+    const {ctx,adapter}=await start(t);
+    const {agent}=await ctx.sessionController.resolveAgent(id);
+    assert.ok(agent);assert.equal(adapter.ordinary.length,0);
+    const cut=agent.session.seq;
+    await send(ctx,agent,'continue');
+    assertContinuityNotice({adapter,session:agent.session},cut-1,adapter.ordinary);
+    assert.equal(adapter.ordinary.length,1);
+    assert.equal(events(agent.session,'todo/write').length,1);
+  });
+});
+
 test('installed HMR: a retained preset still requires restart after removing its declaration', async t => {
   const { ctx, createHandle, unregister } = await harness(t);
   const resident = await createHandle();

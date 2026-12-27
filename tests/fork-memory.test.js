@@ -98,7 +98,7 @@ test('a focused handoff is optional; long history retains both tools', async () 
   const tools = { registered: () => available };
   registerDelegation({ inject: (_, fn) => fn({ get: key => key === 'tools' ? tools : { context: entry => { text = entry.text; } },
     on: (name,fn)=>{ assert.equal(name,'tools/execute'); execute=fn; } }) });
-  const agent = { session: { header, seq: 24000 } };
+  const agent = { session: { header: {version:4}, seq: 24000 } };
   assert.match(text({ agent }), /self-contained/);
   assert.match(text({ agent }), /focused handoff.*Use subagent_fork/);
   for (const name of ['subagent_fork','subagent','custom']) {
@@ -108,6 +108,8 @@ test('a focused handoff is optional; long history retains both tools', async () 
   assert.equal(text({agent}),'');
   assert.equal(await execute({agent,name:'subagent_fork'},()=>42),42);
   agent.session.seq = 5; available = true;
+  assert.match(text({ agent }), /proactively delegate/);
+  agent.session.header = header;
   assert.equal(text({ agent }), '');
 });
 

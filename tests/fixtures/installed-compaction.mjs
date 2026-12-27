@@ -2183,6 +2183,125 @@ test('a native external grandchild outlives its creator; only its tree keeps mak
   assert.equal(events(peer.session, 'turn/end').at(-1).data.reason.kind, 'completed');
 });
 
+for (const cold of [false, true]) test(`active child upgrade: ${cold ? 'cold JSONL restart' : 'hot apply'} resumes the original worker exactly once`, async t => {
+  const { createSafeIdleUpgrade } = await import('../../safe-idle-upgrade-host.js');
+  const { withFileLock, writeFileAtomic } = await fromDsh('dsh-atomic-write');
+  const dir = await mkdtemp(join(await realpath(tmpdir()), 'dsh-child-upgrade-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dataDir = join(dir, 'data');
+  const name = 'fixture-child-upgrade', tarball = join(dir, 'bundle.tgz');
+  await mkdir(join(dir, 'package'));
+  await writeFile(join(dir, 'package', 'package.json'), JSON.stringify({ name, version: '2.0.0', dsh: { bundle: { patch: './cordis.patch.yml' } } }));
+  await writeFile(join(dir, 'package', 'cordis.patch.yml'), '[]\n');
+  await writeFile(join(dir, 'package.json'), '{}');
+  await tar({ cwd: dir, file: tarball, gzip: true }, ['package']);
+
+  const sent = [], restarted = Promise.withResolvers(), signal = new AbortController().signal;
+  const bundle = { name, version: '1.0.0', installed: true, enabled: true, rows: [{ entryId: 'entry', moduleName: name }] };
+  const pluginManager = {
+    listBundles: async () => [{ ...bundle }],
+    listPlugins: async () => [{ entryId: 'entry', moduleName: name, enabled: true, fiberPhase: 'active' }],
+    async installBundle() {
+      assert.equal(bundle.version, '1.0.0');
+      bundle.version = '2.0.0';
+      return { changed: true, application: cold ? 'restart-required' : 'applied', stage: 'enable', target: name };
+    },
+  };
+  async function mount(runId) {
+    const h = await collabFixture(t, dir), { ctx } = h;
+    await ctx.plugin((await fromDsh('dsh-jobs-local')).default);
+    await ctx.plugin((await fromDsh('dsh-schedule')).default);
+    await ctx.plugin((await fromDsh('dsh-working-directory')).default);
+    await ctx.plugin((await fromDsh('dsh-subagent')).default);
+    await ctx.plugin(await fromDsh('dsh-subagent-spawn-in-process'));
+    const native = ctx.subagents;
+    // Observe the product call but let the installed service authorize, restore and deliver it.
+    const subagents = Object.create(native);
+    subagents.sendMessage = async (sender, id, content, options) => {
+      const receipt = { sender: sender.id, id, runId };
+      sent.push(receipt);
+      assert.equal(sender, ctx.agents.get(sender.id));
+      assert.ok(options.signal instanceof AbortSignal);
+      receipt.messageId = await native.sendMessage(sender, id, content, options);
+      return receipt.messageId;
+    };
+    const services = { pluginManager, subagents, terminalController: { list: () => [] } };
+    const engine = createSafeIdleUpgrade({
+      get: key => services[key] ?? ctx.get(key), on: ctx.on.bind(ctx), runId, profileDir: dir, dataDir,
+      self: { name: 'test', version: '1.0.0' }, idleQuietMs: 15, stopGraceMs: 0, pollMs: 5,
+      approveEscalation: async () => 'danger-full-access', freezeMessage: llm.freezeMessage, withFileLock, writeFileAtomic,
+      desktop: { preflight: async () => true, notify: async () => true, ready: async () => true,
+        async restart(check, _signal, invoked) {
+          assert.equal(cold && runId === 'before', true);
+          assert.equal(await check(), true);
+          await invoked(); restarted.resolve(); return 'requested';
+        } },
+    });
+    t.after(() => engine.dispose());
+    await within(engine.settled(), 8_000);
+    return { ...h, engine };
+  }
+  const before = await mount('before'), { ctx, adapter } = before;
+  const create = async () => ctx.agents.get((await ctx.sessionController.create({ workspaceId: before.ws.id, agentPreset: 'fixture' })).sessionId);
+  const initiator = await create(), owner = await create();
+  await send(ctx, owner, 'coordinate the isolated test');
+  const spawn = label => ctx.subagents.startActivation({ provider: 'spawn', parent: owner, delivery: 'parent',
+    label, prompt: text(label), cwd: before.wsDir, signal });
+  const idle = await spawn('completed-sibling');
+  await within(idle.result);
+  await within(owner.whenIdle());
+  const working = Promise.withResolvers();
+  adapter.onOrdinary = request => {
+    adapter.onOrdinary = undefined;
+    working.resolve(request.sessionId);
+    return new Promise(resolve => request.signal.addEventListener('abort', resolve, { once: true }));
+  };
+  const active = await spawn('unfinished-worker');
+  assert.equal(await within(working.promise), active.childId);
+  assert.equal(ctx.subagents.rootOf(ctx.agents.get(active.childId)), owner);
+  assert.equal(ctx.agents.get(idle.childId), undefined);
+  const exec = agent => ({ agent, callId: llm.ToolCallId('fixture-upgrade'), signal });
+  const queued = await before.engine.execute({ action: 'install_bundle', paths: [tarball], waitTimeoutMs: 5_000 }, exec(initiator));
+  assert.equal(queued.status, 'queued');
+  await within(active.result, 6_000);
+  if (cold) await within(restarted.promise, 8_000);
+  await within(before.engine.settled(), 8_000);
+  const history = async (h, child) => (await h.ctx.sessionQuery.readSession(child.childId)).events;
+  const stopped = (await history(before, active)).find(e => e.type === 'turn/end');
+  assert.equal(stopped.data.reason.kind, 'aborted');
+  assert.deepEqual(stopped.data.reason.reason, { kind: 'hook', reason: `harness-upgrade:${queued.id}` });
+  if (cold) {
+    assert.deepEqual(sent, []);
+    before.engine.dispose();
+    await ctx.fiber.dispose();
+  }
+  const after = cold ? await mount('after') : before;
+  const caller = (await after.ctx.sessionController.resolveAgent(initiator.id)).agent;
+  const status = () => after.engine.execute({ action: 'status', id: queued.id }, exec(caller));
+  const result = await status();
+  assert.equal(result.status, 'completed');
+  if (cold) assert.equal(result.restart.status, 'verified');
+  assert.deepEqual(result.continuation?.children, { expected: 1, resumed: 1, needsReview: 0 },
+    `child recovery: ${JSON.stringify(result.continuation)}, native sends=${sent.length}`);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].sender, owner.id);
+  assert.equal(sent[0].id, active.childId);
+  assert.equal(sent[0].runId, cold ? 'after' : 'before');
+  await eventually(() => after.ctx.agents.get(active.childId) === undefined, Boolean);
+  const resumed = await history(after, active);
+  const inputs = resumed.filter(e => e.type === 'user/message' && e.data.source.kind === 'agent-message');
+  assert.deepEqual(inputs.map(e => e.data.id), [active.messageId, sent[0].messageId]);
+  assert.equal(inputs[1].data.source.senderSessionId, owner.id);
+  assert.match(visible(inputs[1].data), /插件升级/);
+  assert.ok(stopped.seq < inputs[1].seq);
+  assert.deepEqual(resumed.filter(e => e.type === 'turn/end').map(e => e.data.reason.kind), ['aborted', 'completed']);
+  assert.equal((await history(after, idle)).filter(e => e.type === 'turn/start').length, 1);
+  assert.equal(after.adapter.ordinary.filter(r => r.sessionId === active.childId && r.messages.some(m => m.id === sent[0].messageId)).length, 1);
+  assert.equal(JSON.parse(await readFile(join(dataDir, 'ledger.json'), 'utf8')).checkpoint, undefined);
+  await status(); await within(after.engine.settled());
+  assert.equal(sent.length, 1, 'observing the completed batch must not replay delivery');
+});
+
 test('Desktop: cold native SessionController takes the next step once from JSONL, including a committed scheduler turn', async t => {
   const { createSafeIdleUpgrade } = await import('../../safe-idle-upgrade-host.js');
   const { withFileLock, writeFileAtomic } = await fromDsh('dsh-atomic-write');

@@ -157,7 +157,7 @@ function reminder(create, tools, agent, s, messages) {
   const show = !sources.some(x => x?.kind === 'todo-reminder');
   return note(create, due ? LANES : diff.length ? 'Reviewing changed tasks' : 'Checking task continuity', [
     steering && 'Consider all requests together. Add independent work; answer side questions briefly then return to ongoing work. Reprioritize rather than replace unless directed.',
-    steering && tools.get('subagent', agent) && 'When allowed and worthwhile, delegate independent work only after required plan confirmation; avoid concurrent writes to the same target and keep working locally.',
+    steering && tools.get('subagent', agent) && 'When allowed and worthwhile, briefly explain the approach and delegate independent work; avoid concurrent writes to the same target and keep working locally.',
     returning && 'A handoff or notification is not completion. Verify and report each result promptly; include the overall delivery stage, remaining work and next step. Do not duplicate requests.',
     (due || child || diff.length || history && s.multi) && 'Check every still-relevant workstream, not just the latest. A stage result is not final acceptance. Continue authorized next steps with the original assignee. If stopping short, tell the user what is done, where and why it stopped, who acts next and any decision needed. One busy agent does not block unrelated work.',
     history && 'Historical plan only: check relevance against the user’s intent before carrying anything forward. Do not bring unrelated work into this reply.',

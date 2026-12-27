@@ -128,6 +128,8 @@ function projectBatch(batch, redact) {
     && !reportPending(report) && { nextStep: MANUAL_REOPEN }),
   ...(batch.continuation && { continuation: { persisted: batch.continuation.persisted, needsReview: batch.continuation.needsReview,
     ...(batch.continuation.goals && { goals: { expected: batch.continuation.goals.expected, armed: batch.continuation.goals.armed } }),
+    ...(batch.continuation.children && { children: { expected: batch.continuation.children.expected,
+      resumed: batch.continuation.children.resumed, needsReview: batch.continuation.children.needsReview } }),
   } }),
   ...(blockers && { blockers: redact(blockers) }), items: items.map(item => {
     const result = projectResult(item.result), error = safeCode(item.error?.code);
@@ -165,7 +167,7 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
   profileWorkers.set(filename, shared);
   const ledger = upgradeLedger(filename, withFileLock, writeFileAtomic, shared);
   const activity = upgradeActivity(get, on, warn);
-  const continuation = restartContinuation({ get, ledger, shared, freezeMessage, signal, warn, pollMs });
+  const continuation = restartContinuation({ get, on, ledger, shared, freezeMessage, signal, warn, pollMs });
   const sleep = ms => delay(ms, undefined, { signal, ref: false });
   let worker, wake = false;
   let cancelledBatch, cancelledRestart, nativeRestart;
@@ -393,7 +395,7 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
       if (new Set(items.map(item => item.name)).size !== items.length) throw new Error('Each bundle name must be unique within the batch');
       items.sort((a, b) => Number(a.name === self.name) - Number(b.name === self.name));
       const modeNote = interrupt
-        ? 'Active chats, subagents and background jobs will be stopped immediately, then stopped root sessions will automatically resume after the upgrade or restart.'
+        ? 'Active chats, subagents and background jobs will be stopped immediately, then eligible root sessions and interrupted continuable children will automatically resume after the upgrade or restart.'
         : 'All chats including this one can pause between steps. If needed, Windows Desktop requests one restart after the Desktop notice is rendered and drafts are clear. Eligible tasks resume in their original sessions via a plugin follow-up after restart or cancellation.';
       const granted = await approveEscalation({ requestedMode: 'danger-full-access', effectiveMode: policy.resolve({ session: agent.session }).mode, subject: 'plugin management operation',
         justification: `${NAME} ${JSON.stringify({ action: 'install_bundle', enabled, interrupt, items })}. ${modeNote} Profile changes persist across sessions; installed Host code runs outside the workspace sandbox.`,
@@ -926,7 +928,7 @@ export function registerSafeIdleUpgradeHost(ctx, timing) {
     scope.effect(() => () => engine.dispose(), 'harness-enhanced: stop safe idle upgrade worker');
     scope.tools.register(defineTool({
       name: NAME,
-      description: 'Queue local plugin upgrades. By default (interrupt: true), stops active chats, subagents and jobs, installs bundles, then resumes eligible roots after upgrade or restart. Pass interrupt: false to wait for idle. When required, Windows Desktop checks automatic restart availability. If unavailable, finish work and reopen normally; do not reinstall. Check status for installationStatus, items[].runtime, restart, desktopNoticeConfirmed and continuation.goals separately. Only the root can cancel a queued batch or waiting restart.',
+      description: 'Queue local plugin upgrades. By default (interrupt: true), immediately stops active chats, subagents and jobs, installs bundles, then resumes eligible roots and interrupted continuable children after upgrade or restart. Pass interrupt: false only when asked to wait for idle. If automatic restart is unavailable, reopen normally; do not reinstall. Check installationStatus, items[].runtime, restart, desktopNoticeConfirmed, continuation.children and continuation.goals separately. Only the root can cancel a queued batch or waiting restart.',
       parameters: {
         action: { type: 'string', required: true, enum: ['install_bundle', 'status', 'cancel'] },
         paths: { type: 'array', items: { type: 'string' }, description: 'Absolute paths to already-downloaded local .tgz files; required for install_bundle.' },

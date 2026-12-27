@@ -322,6 +322,11 @@ export async function waitForDesktop({ desktop, activity, continuation, get, id,
           await delay(pollMs, undefined, { signal });
           continue;
         }
+        if (activity.pendingChildNotice?.()) {
+          diagnostic?.('pending_child_notice');
+          finalStatus = 'unconfirmed';
+          return finalStatus;
+        }
         const snapped = await captureExitSnapshot();
         if (snapped.unconfirmed) { finalStatus = 'unconfirmed'; return finalStatus; }
         if (!snapped.ok) {

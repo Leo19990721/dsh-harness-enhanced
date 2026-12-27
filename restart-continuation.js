@@ -327,7 +327,7 @@ function snapshotOwnerInboxPointers(agent, scheduleSnapshot = null, receiptsOnly
       if (!msg?.id || seen.has(msg.id)) continue;
       const scheduled = isScheduledDeliveryMessage(msg);
       if (receiptsOnly) {
-        if (!isReceipt(msg.source)) continue;
+        if (!isReceipt(msg.source) && !childRelay(agent.session, msg.source)) continue;
       } else if (scheduled) {
         if (!isVerifiedScheduleDelivery(msg, agent.id, scheduleSnapshot)) continue;
       } else if (!isDirectOwnerInput(msg.source) && !isLocalCollaboration(msg.source)) {
@@ -443,6 +443,71 @@ function stoppedAtBoundary(agent, row, { restarted = false, allowQueueEdit = fal
 
 const isReceipt = source => !isForeignSource(source)
   && (source?.kind === 'subagent-settled' || source?.kind === 'tool-jobs');
+// A relay is not owner input. Only a direct, continuable child from this
+// parent's own catalog may participate in an internal wake.
+function childRelay(session, source) {
+  if (source?.kind !== 'agent-message' || source.form !== 'relay' || isForeignSource(source)
+      || typeof source.senderSessionId !== 'string' || !source.senderSessionId) return false;
+  for (const event of ownEventsBackwards(session)) {
+    if (event?.type === 'subagent/catalog' && event.data.childId === source.senderSessionId)
+      return event.data.mode === 'continuable';
+  }
+  return false;
+}
+
+// The upgrader that starts a self-update can predate child checkpoints.
+// Recover candidates only from recent native abort receipts plus the original
+// direct catalog. The exact per-child stop cause is still mandatory below.
+function legacyChildren(session, row) {
+  if (row.mode !== 'interrupt' || !row.hadSubagents || row.children !== undefined || !Number.isSafeInteger(row.stopSeq)) return;
+  const ids = new Set();
+  const start = Math.max(session.inheritedEventCount, row.stopSeq - 128);
+  for (let i = start; i < session.seq; i++) {
+    const e = session.eventAt(i);
+    const items = e?.type === 'agent/inbox/spliced' ? e.data.inserted : e?.type === 'user/message' ? [e.data] : [];
+    for (const { source } of items ?? []) {
+      if (source?.kind === 'subagent-settled' && source.stopReason === 'aborted' && !isForeignSource(source)
+          && typeof source.senderSessionId === 'string') ids.add(source.senderSessionId);
+    }
+  }
+  if (!ids.size) return;
+  const children = [];
+  for (const event of ownEventsBackwards(session)) {
+    if (event?.type !== 'subagent/catalog' || !ids.delete(event.data.childId)) continue;
+    if (event.data.mode === 'continuable') children.push({ id: event.data.childId, parent: row.id, createdAt: event.data.childCreatedAt, from: 0 });
+    if (!ids.size) break;
+  }
+  if (children.length) row.children = children;
+}
+
+function childIdentity(agent) {
+  const { session } = agent;
+  if (!session.header.parentSession || session.header.id !== agent.id || !Number.isSafeInteger(session.header.createdAt)
+      || hasForeignOrReportInput(agent)) return;
+  for (let i = session.inheritedEventCount; i < session.seq; i++) {
+    const event = session.eventAt(i);
+    if (event?.type !== 'subagent/descriptor') continue;
+    if (event.data.mode !== 'continuable') return;
+    return { id: agent.id, parent: session.header.parentSession, createdAt: session.header.createdAt, from: session.seq };
+  }
+}
+
+// No name lookup, prompt replay or fallback to a fresh child. A newer turn,
+// input, manual stop or different upgrade supersedes this checkpoint.
+function interruptedChild(header, end, at, child, batchId) {
+  if (header?.id !== child.id || header.parentSession !== child.parent || header.origin !== 'subagent'
+      || header.createdAt !== child.createdAt || !Number.isSafeInteger(child.from) || child.from < 0) return false;
+  for (let i = end - 1; i >= child.from; i--) {
+    const event = at(i);
+    if (event?.type === 'turn/end') {
+      const reason = event.data?.reason;
+      return reason?.kind === 'aborted' && reason.reason?.kind === 'hook'
+        && reason.reason.reason === `harness-upgrade:${batchId}`;
+    }
+    if (!event || !['workspace/changes', 'session/end-seed', 'job/settled'].includes(event.type)) return false;
+  }
+  return false;
+}
 const stepContext = new Set(['runtime-context', 'time-context', 'agent-instructions', 'skill-catalog', 'ptc-mode',
   'model-selection', 'repeat-tool-reminder', 'working-directory', 'compact-checkpoint']);
 
@@ -479,8 +544,8 @@ function settlementTail(agent, row, { restarted = false, restoredSeqs } = {}) {
       for (const msg of data.inserted ?? []) {
         if (isForeignSource(msg.source)) return;
         if (isPassiveInboxMessage(msg)) continue;
-        if (!isReceipt(msg.source) && !nextGoal(msg.source)) return;
-        if (isReceipt(msg.source)) sawWake = true;
+        if (!isReceipt(msg.source) && !nextGoal(msg.source) && !childRelay(session, msg.source)) return;
+        if (isReceipt(msg.source) || childRelay(session, msg.source)) sawWake = true;
         if (msg.id) pending.add(msg.id);
       }
     } else if (type === 'turn/start') {
@@ -510,7 +575,7 @@ function settlementTail(agent, row, { restarted = false, restoredSeqs } = {}) {
       const source = data.source;
       if (isForeignSource(source)) return;
       pending.delete(data.id);
-      if (isReceipt(source)) sawWake = admitted = true;
+      if (isReceipt(source) || childRelay(session, source)) sawWake = admitted = true;
       else if (!goalRound && nextGoal(source)) sawWake = admitted = goalRound = true;
       else if (!stepContext.has(source?.kind) && !isPassiveInboxMessage(data) && !isContinuityNotice(source)
           && !(source?.kind?.startsWith('plugin:') && source.form === 'instructions')) return;
@@ -562,7 +627,7 @@ export async function scheduleClear(get, rows, parking = false) {
   return tasks.every(task => !task.executionActive || (parking && planned.some(row => row.scheduled === task.lastDelivery?.messageId)));
 }
 
-export function restartContinuation({ get, ledger, shared, freezeMessage, signal, warn, pollMs }) {
+export function restartContinuation({ get, on, ledger, shared, freezeMessage, signal, warn, pollMs }) {
   const workspace = id => {
     const registry = get('workspaceRegistry');
     if (!registry || registry.archivedSessionIds.includes(id)) return;
@@ -664,7 +729,12 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
     };
     for (const root of snapRoots) mark(root, 'wasRunning');
     for (const child of snapSubagents) {
-      try { mark(agents.get(rootOf(child, get)), 'hadSubagents'); }
+      try {
+        const root = agents.get(rootOf(child, get));
+        mark(root, 'hadSubagents');
+        const identity = root && childIdentity(child);
+        if (identity) (active.get(root).children ??= []).push(identity);
+      }
       catch { /* Unresolvable child still gets cancelled below. */ }
     }
     for (const ext of snapExternal) {
@@ -733,6 +803,11 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
       for (const [agent, flags] of activeMap) {
         const existing = rowsById.get(agent.id);
         if (existing) {
+          for (const child of flags.children ?? []) {
+            if (existing.children?.some(item => item.id === child.id)) continue;
+            (existing.children ??= []).push(child);
+            dirty = true;
+          }
           // Keep the original stop and goal through any number of verified
           // receipt turns. Everything else supersedes the interruption.
           if (Number.isSafeInteger(existing.stopSeq)) {
@@ -781,6 +856,7 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
           initialSeq: agent.session.seq,
           wasRunning: flags.wasRunning,
           hadSubagents: flags.hadSubagents,
+          children: flags.children ?? [],
           hadJobs: flags.hadJobs,
           ...(claimedNextStepIds.length && { claimedNextStepIds }),
           ...(goal?.phase === 'active' && goal.activation === 'armed' && {
@@ -1012,6 +1088,12 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
         const waiters = [];
         for (const agent of snapSubagents) {
           if (agent.status !== 'idle') {
+            // Do not abort after the initial delegation left the inbox but
+            // before the child has committed its task to its own history.
+            if (inUncommittedStepStart(agent.session) || replayUnsettledClaims(agent.session).length) {
+              deferredForPrepare = true;
+              continue;
+            }
             try {
               if (typeof agent.cancel === 'function') agent.cancel({ kind: 'hook', reason: `harness-upgrade:${id}` }, { keepInbox: true });
               else subagents?.interrupt?.(agent.id, { kind: 'user' });
@@ -1266,7 +1348,7 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
       const msg = ev.data.inserted.find(item => item?.id === ptr.id);
       if (!msg || isForeignSource(msg.source)) continue;
       if (receiptsOnly) {
-        if (!isReceipt(msg.source)) continue;
+        if (!isReceipt(msg.source) && !childRelay(agent.session, msg.source)) continue;
       } else if (isScheduledDeliveryMessage(msg)) {
         if (!isVerifiedScheduleDelivery(msg, agent.id, scheduleSnapshot)) continue;
       } else if (!isDirectOwnerInput(msg.source) && !isLocalCollaboration(msg.source)) {
@@ -1370,10 +1452,61 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
     return restoredSeqsByAgent;
   }
 
+  async function resumeChildren(agent, row, batchId) {
+    const stop = new AbortController();
+    const lifetime = AbortSignal.any([signal, stop.signal, AbortSignal.timeout(30_000)]);
+    const supersedes = event => {
+      if (event.type === 'turn/end') return event.data.reason?.kind === 'aborted';
+      if (event.type === 'goal/change' || event.type === 'command/run') return true;
+      const messages = event.type === 'agent/inbox/spliced' ? event.data.inserted : event.type === 'user/message' ? [event.data] : [];
+      return messages?.some(m => m.source?.kind === 'user' || isForeignSource(m.source));
+    };
+    const off = on?.('session/event', (session, event) => {
+      if (session === agent.session && supersedes(event)) stop.abort();
+    }, { global: true });
+    let cursor = agent.session.seq;
+    function valid() {
+      while (cursor < agent.session.seq) if (supersedes(agent.session.eventAt(cursor++))) stop.abort();
+      return !lifetime.aborted && matching(agent, row);
+    }
+    try { return await sendContinuations(agent, row, batchId, lifetime, valid); }
+    finally { off?.(); stop.abort(); }
+  }
+
+  async function sendContinuations(agent, row, batchId, lifetime, valid) {
+    let resumed = 0;
+    for (const child of row.children ?? []) {
+      if (!valid()) break;
+      const guard = AbortSignal.any([lifetime, AbortSignal.timeout(15_000)]);
+      let observation;
+      try {
+        const live = get('agents').get(child.id);
+        if (live && live.status !== 'idle') continue;
+        const session = live?.session ?? get('sessions')?.get?.(child.id);
+        if (!session) observation = await get('sessionQuery')?.observeSession(child.id, { projectionMode: 'none', signal: guard });
+        const events = observation?.events;
+        const exact = session ? interruptedChild(session.header, session.seq, i => session.eventAt(i), child, batchId)
+          : Array.isArray(events) && interruptedChild(observation.header, events.length, i => events[i], child, batchId);
+        if (!exact || guard.aborted || get('workspaceRegistry').archivedSessionIds.includes(child.id)
+            || get('agents').get(child.id) !== live || !valid()) continue;
+        // Native send verifies the immutable creation ancestry and capacity,
+        // including when the original child has been unloaded by Desktop.
+        const messageId = await get('subagents').sendMessage(agent, child.id, [{ type: 'text',
+          text: '插件升级中断了你的工作。请在原授权范围内从已有结果继续，先核对执行状态，避免重复操作。已完成、已取消或暂停的工作不要重做。' }], { signal: guard });
+        if (messageId) resumed++;
+      } catch (error) {
+        signal.throwIfAborted();
+        warn('Desktop restart: child continuation could not be confirmed', error);
+      } finally { observation?.[Symbol.dispose]?.(); }
+    }
+    return resumed;
+  }
+
   async function recover(checkpoint, { outcome, restarted = false } = {}) {
     if (!checkpoint) return;
     const restoredSeqsByAgent = await recoverPreservedInboxes(checkpoint, restarted);
-    for (const row of checkpoint.rows ?? []) {
+    for (const saved of checkpoint.rows ?? []) {
+      const row = { ...saved };
       const restoredSeqs = restoredSeqsByAgent.get(row.id);
       let agent, unavailable = false;
       try { agent = await resolve(row, { restarted, restoredSeqs }); }
@@ -1382,6 +1515,7 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
         unavailable = true;
         warn('Desktop restart: session unavailable for continuation', error);
       }
+      if (agent) legacyChildren(agent.session, row);
       // Reserve once before delivery. Until the original session confirms
       // persistence, a crash, unload or rejected send remains visible for review.
       const claimed = await ledger.change(async (store, save) => {
@@ -1393,19 +1527,28 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
         if (batch && (agent || unavailable)) {
           const result = batch.continuation ??= { persisted: 0, needsReview: 0 };
           result.needsReview++;
+          if (row.children?.length) {
+            const children = result.children ??= { expected: 0, resumed: 0, needsReview: 0 };
+            children.expected += row.children.length;
+            children.needsReview += row.children.length;
+          }
           if (row.goal?.armed) (result.goals ??= { expected: 0, armed: 0 }).expected++;
         }
         await save();
         return true;
       }, signal);
       if (!claimed || !agent) continue;
-      async function settled(persisted, armed = false) {
+      async function settled(persisted, armed = false, resumed = 0) {
         await ledger.change(async (store, save) => {
           const result = store.batches[checkpoint.id]?.continuation;
           if (!result) return;
           if (!row.goal?.armed || armed) result.needsReview--;
           if (armed) result.goals.armed++;
           if (persisted) result.persisted++;
+          if (resumed && result.children) {
+            result.children.resumed += resumed;
+            result.children.needsReview -= resumed;
+          }
           await save();
         }, signal);
       }
@@ -1426,8 +1569,8 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
           continue;
         }
         if (restarted && row.mode === 'interrupt' && row.receipts?.length) {
-          for (const { msg } of readRestorableOwnerMessages(agent, row.receipts, null, true)) {
-            appendQuietly(agent, 'next-step', msg);
+          for (const { msg, target } of readRestorableOwnerMessages(agent, row.receipts, null, true)) {
+            appendQuietly(agent, childRelay(agent.session, msg.source) ? target : 'next-step', msg);
           }
         }
         if (typeof agent.inbox?.remove === 'function') {
@@ -1493,7 +1636,8 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
             // keeping queued next-turn followups behind the continuation turn!
             const deferredTurns = row.mode === 'interrupt' && typeof agent.inbox?.remove === 'function' ? pendingTurns : [];
             for (const m of deferredTurns) agent.inbox.remove(m.id);
-            const text = buildContinuationText(row, { outcome, restarted });
+            const text = buildContinuationText(row, { outcome, restarted }) + (row.children?.length
+              ? ' 系统会直接续接此次中断的可续子代理，请先核对实际进度，勿重复派单。' : '');
             agent.followup(freezeMessage({ id: row.messageId, role: 'user', source: { kind: SOURCE }, content: [{ type: 'text', text }] }));
             for (const m of deferredTurns) {
               if (!appendQuietly(agent, 'next-turn', m)) agent.followup(freezeMessage(m));
@@ -1521,8 +1665,10 @@ export function restartContinuation({ get, ledger, shared, freezeMessage, signal
           await settled(false);
           continue;
         }
+        const resumed = row.children?.length && !hasPendingOwnerTurn && !hasPendingOwnerStep
+          ? await resumeChildren(agent, row, checkpoint.id) : 0;
         const flushed = await observeUntil(get('sessions').flush(agent.session), AbortSignal.any([signal, AbortSignal.timeout(5000)]));
-        if (flushed === true) await settled(true, rearmed);
+        if (flushed === true) await settled(true, rearmed, resumed);
         else warn('Desktop restart: continuation persistence not confirmed');
       } catch (error) {
         signal.throwIfAborted();

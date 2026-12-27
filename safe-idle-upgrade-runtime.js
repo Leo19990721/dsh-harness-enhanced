@@ -26,6 +26,16 @@ export function isPassiveInboxMessage(message) {
 
 const hasActiveInbox = queue => Array.isArray(queue) && queue.some(message => !isPassiveInboxMessage(message));
 
+// inject() alone cannot start an idle child. A hot install keeps its inbox;
+// Desktop teardown, in contrast, can clear an unclaimed job result.
+function heldChildNotice(agent) {
+  return agent.status === 'idle' && agent.session.header.origin === 'subagent'
+    && !hasActiveInbox(agent.inbox.nextTurn) && agent.inbox.nextStep?.length > 0
+    && agent.inbox.nextStep.every(m => isPassiveInboxMessage(m) || (m.source?.kind === 'tool-jobs'
+      && m.source.form === 'notice' && m.source.principal === undefined))
+    && agent.inbox.nextStep.some(m => m.source?.kind === 'tool-jobs');
+}
+
 export function isReportTurn(session) {
   let receipt = false;
   for (const event of ownEventsBackwards(session)) {
@@ -323,7 +333,7 @@ export function upgradeActivity(get, on, warn) {
       if (!parked) {
         const inbox = hasBlockingInbox(agent);
         if (!waiting && inbox.nextTurn) add('inbox_next_turn', agent.id);
-        if (!waiting && inbox.nextStep) add('inbox_next_step', agent.id);
+        if (!waiting && inbox.nextStep && !(force && heldChildNotice(agent))) add('inbox_next_step', agent.id);
         const reason = questionBlocker(projections, agent.session);
         if (reason && !(force && reason === 'question_continued')) add(reason, agent.id);
       }
@@ -471,6 +481,7 @@ export function upgradeActivity(get, on, warn) {
   const restartIdle = (ticket, options) => !gate && !paused.size && restartSteps(ticket, options)?.length === 0;
   return {
     sample, claim, coordinate, releaseSteps, restartSteps, restartIdle,
+    pendingChildNotice: () => agents().some(a => heldChildNotice(a) && !stoppedWithInbox(a.session)),
     externalRuns: () => [...external.values()],
     liveJobs: () => collectLiveJobs(),
     active: () => scan(agents(), activeHolds),

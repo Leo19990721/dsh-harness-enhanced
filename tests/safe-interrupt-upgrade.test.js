@@ -479,6 +479,78 @@ test('finalized stop: two child receipts in the quiet window preserve the checkp
   assert.deepEqual(final.continuation,{persisted:1,needsReview:0,goals:{expected:1,armed:1}});
 });
 
+test('a verified child relay alongside settlements is internal, but unknown and foreign senders cannot take over', async t => {
+  for (const mode of ['known','foreign','unknown','single']) {
+    const h=await setup(t,{install(){
+      const relay={...ownerMsg(),source:{kind:'agent-message',form:'relay',senderSessionId:mode==='unknown'?'other':'c',
+        ...(mode==='foreign'?{principal:{kind:'guest'}}:{})}};
+      if (h.calls.length===1) {
+        a.startTurn(relay);a.inbox.nextTurn.shift();
+        a.log.push({type:'agent/inbox/spliced',data:{target:'next-turn',start:0,removedCount:1,inserted:[]}},
+          {type:'step/start',data:{turn:2,step:1}},{type:'user/message',data:relay});
+        if(mode!=='single')a.log.push({type:'user/message',data:{source:{kind:'subagent-settled',senderSessionId:'c'}}});
+      }
+      return {application:'applied',changed:true};
+    }});
+    const a=h.register(makeAgent('parent',{status:'running'}));
+    a.log.push({type:'subagent/catalog',data:{mode:'continuable',childId:'c'}});
+    const batch=await h.queue([await h.pack('one'),await h.pack('two')]);await h.current.settled();
+    assert.equal((await h.status(batch.id)).status,['known','single'].includes(mode)?'completed':'partial',mode);
+  }
+});
+
+test('an idle child job notice allows hot installation but cannot be discarded during restart',async t=>{
+  for(const cold of [false,true]){
+    const h=await setup(t,{install:()=>({application:cold?'restart-required':'applied',changed:true}),
+      desktop:{async restart(){assert.fail('unread child job result');}}});
+    const idle=h.register(makeAgent('idle',{header:{origin:'subagent',parentSession:h.root.id}}));
+    idle.log.push({type:'turn/end',data:{turn:1,reason:{kind:'error'}}});
+    idle.inject({...ownerMsg(),source:{kind:'tool-jobs',form:'notice'}});
+    const batch=await h.queue([await h.pack('held')],{waitTimeoutMs:5000});await h.current.settled();
+    const result=await h.status(batch.id);
+    assert.equal(h.calls.length,1);assert.equal(idle.inbox.nextStep.length,1);assert.equal(idle.received.length,0);
+    if(cold)assert.equal(result.restart.reason,'pending_child_notice');else assert.equal(result.status,'completed');
+  }
+});
+
+test('child recovery stops at a parent intervention, rejects newer turns and only continues this exact hook',async t=>{
+  for(const mode of ['stop','steer','newer','different','ok']){
+    const h=await setup(t,{install(){
+      if(mode==='different')b.log.at(-1).data.reason.reason.reason='other';
+      if(mode==='newer')b.log.push({type:'turn/start',data:{turn:2}},{type:'turn/end',data:{turn:2,reason:{kind:'completed'}}});
+      return {application:'applied',changed:true};
+    }});
+    const a=h.register(makeAgent('owner',{status:'running'}));
+    function child(id){const c=h.register(makeAgent(id,{header:{origin:'subagent',parentSession:a.id},status:'running'}));
+      c.log.unshift({type:'subagent/descriptor',data:{mode:'continuable'}});return c;}
+    child('first');const b=child('second');const sent=[];
+    h.services.subagents.sendMessage=async(root,id)=>{
+      sent.push(id);if(mode==='stop')root.cancel({kind:'user'});if(mode==='steer')root.inject(ownerMsg());return randomUUID();};
+    const batch=await h.queue([await h.pack('children')]);await h.current.settled();
+    assert.deepEqual(sent,mode==='ok'?['first','second']:['first'],mode);
+    assert.deepEqual((await h.status(batch.id)).continuation.children,{expected:2,resumed:sent.length,needsReview:2-sent.length});
+  }
+});
+
+test('legacy self-update: recover a cataloged interrupted child only with exact matching stop evidence', async t=>{
+  const h=await setup(t,{install:()=>({application:'restart-required',changed:true}),
+    desktop:{async restart(check,_signal,invoked){assert.equal(await check(),true);await invoked();return 'requested';}}});
+  const parent=h.register(makeAgent('legacy-parent',{status:'running'}));
+  const child=h.register(makeAgent('child',{header:{origin:'subagent',parentSession:parent.id},status:'running'}));
+  parent.log.push({type:'subagent/catalog',data:{mode:'continuable',childId:child.id,childCreatedAt:child.session.header.createdAt}});
+  const stop=parent.cancel;parent.cancel=(...args)=>{
+    stop(...args);parent.inject({...ownerMsg(),source:{kind:'subagent-settled',stopReason:'aborted',senderSessionId:child.id}});
+  };
+  const sent=[];h.services.subagents.sendMessage=async(root,id)=>{sent.push([root.id,id]);return randomUUID();};
+  const batch=await h.queue([await h.pack('legacy')]);await h.current.settled();h.current.stop();
+  const file=join(h.dataDir,'ledger.json');const state=JSON.parse(await readFile(file,'utf8'));
+  for(const row of state.checkpoint.rows)delete row.children;
+  await writeFile(file,JSON.stringify(state));
+  const next=h.mount('0.1.50','proc-2');await next.settled();
+  assert.deepEqual(sent,[[parent.id,child.id]]);
+  assert.equal((await h.status(batch.id,next)).continuation.children.resumed,1);
+});
+
 test('finalized stop: completed receipts and another running job survive a cancelled or failed restart', async t => {
   for (const outcome of ['cancelled','helper_failed']) {
     const h = await setup(t, {

@@ -174,6 +174,7 @@ GPT 以最近一次实测输入（含缓存）和输出加上之后的新内容�
 - **重开**：`restart.status` 为 `manual_required` 时看 `reason` 和 `nextStep`。`requested` 只表示已请求退出，`verified` 才表示新宿主核验通过。`desktopNoticeConfirmed` 仅证明原通知已显示。根会话可在首包安装前用 `cancel` 取消安装，或在 `waiting` 时取消重开。
 - `0.1.45` 起，`quit_unavailable` 的 `restart.reason` 区分托盘打开失败、菜单未出现、菜单项不完整、文字不匹配、退出按钮不可调用等阶段。只在退出授权前、打开失败或始终未见新窗口时，最多再尝试打开一次托盘菜单。菜单被关闭、出现不明窗口或已请求退出时不重发退出命令。只记录原因代码，不保存窗口内容。
 - **续跑**：`continuation.persisted` 记录已落盘数；`needsReview` 为待核实数。另比对 `continuation.goals.expected` 和 `armed`，确认本次暂停的目标已重新激活。
+- **子会话**：从 `0.1.50` 开始，升级前记录运行中的本地可续子会话。核实最后一次中止确由本批升级引起后，通过原生同树消息继续原任务，不重新派发原始请求。`continuation.children` 分别报告候选数 `expected`、确认接收数 `resumed` 和待核数 `needsReview`。接收不等于完成，仍需验收结果。已空闲、手动停止、已接管或无法验证归属的子会话不会自动续办；后台命令和外部一次性任务不自动重放。
 
 ## 同机跨会话协作
 

@@ -359,6 +359,155 @@ test('continuity: scheduled input and a local collaboration relay do not count a
   assert.equal(events(session, 'user/message').some(e => e.data.source.kind === continuitySource), false);
 });
 
+async function teamContinuity(t, request) {
+  const h = await collabFixture(t);
+  const { ctx, ws, adapter } = h;
+  await ctx.plugin((await fromDsh('dsh-working-directory')).default);
+  await ctx.plugin((await fromDsh('dsh-subagent')).default);
+  await ctx.plugin(await fromDsh('dsh-subagent-spawn-in-process'));
+  await ctx.plugin(await fromDsh('dsh-tool-subagent'), { provider: 'spawn' });
+  await ctx.plugin((await fromDsh('dsh-agent-team')).default);
+  await ctx.plugin(await fromDsh('dsh-tool-agent-team'));
+  await ctx.plugin(await fromDsh('dsh-tool-todo'), { allowParallelInProgress: true, reminder: { enabled: false } }).await();
+  await ctx.plugin(await import('../../task-continuity-host.js')).await();
+  const { sessionId } = await ctx.sessionController.create({ workspaceId: ws.id, agentPreset: 'fixture' });
+  const agent = ctx.agents.get(sessionId), { session } = agent;
+  await ctx.agentTeams.setEnabled(agent, true);
+  assert.equal(ctx.agentTeams.isEnabled(agent), true);
+  const todos = [taskA, taskB].map(content => ({ content, status: 'in_progress' }));
+  adapter.toolSession = agent.id;
+  adapter.toolSteps = 1;
+  adapter.toolCall = { name: 'todo_write', arguments: JSON.stringify({ todos }) };
+  assertAdmittedOnce(agent, await send(ctx, agent, request ?? `请你统筹推进两项独立工作，已授权分别核对：${taskA}；${taskB}。`));
+  assert.deepEqual(events(session, 'todo/write').map(e => e.data.todos), [todos]);
+  const requests = () => adapter.ordinary.filter(r => r.sessionId === agent.id);
+  assert.ok(requests()[0].tools.some(t => t.name === 'team_task_list'));
+  assert.ok(requests()[0].tools.some(t => t.name === 'subagent'));
+  return { ...h, agent, session, requests };
+}
+
+// Only count fresh notices admitted to this request; seeing a label in an
+// earlier todo/tool transcript is not proof the reminder survived this turn.
+function teamNotice(h, after, request) {
+  const notes = events(h.session, 'user/message').filter(e => e.seq >= after && e.data.source.kind === continuitySource);
+  assert.equal(notes.length, 1);
+  const [note] = notes;
+  assert.equal(note.data.source.form, 'notice');
+  assert.deepEqual(request.messages.filter(m => m.id === note.data.id), [note.data]);
+  return visible(note.data);
+}
+
+test('continuity: Team root rechecks both authorized lanes across three progress questions without assigning work', async t => {
+  const h = await teamContinuity(t);
+  const { ctx, agent, session, requests } = h;
+  const lead = requests()[0].messages.find(m => m.source?.kind === continuitySource);
+  assert.ok(lead, 'the explicit 请你统筹 instruction should reach the very first model request');
+  assert.match(visible(lead), /Coordination request:.*approach.*assignee.*verify/i);
+  const before = events(session, 'tool/call').length;
+  for (const question of ['进度怎么样？', '为什么这么慢，合同评审和问答这么难搞吗', '还要多久？']) {
+    const start = session.seq, count = requests().length;
+    const id = await send(ctx, agent, question);
+    assertAdmittedOnce(agent, id);
+    assert.equal(requests().length, count + 1);
+    const note = teamNotice(h, start, requests()[count]);
+    assert.match(note, /Progress question:.*check existing assignments/i);
+    assert.match(note, /does not authorize new tasks/i);
+    assert.match(note, /Continue previously authorized work/i);
+    for (const task of [taskA, taskB]) assert.ok(note.includes(task), `${question}: missing ${task}`);
+    assert.equal(events(session, 'turn/end').at(-1).data.reason.kind, 'completed');
+    assert.equal(agent.inbox.nextTurn.length + agent.inbox.nextStep.length, 0);
+  }
+  assert.equal(events(session, 'todo/write').length, 1);
+  assert.equal(events(session, 'tool/call').length, before);
+  assert.equal(events(session, 'subagent/catalog').length, 0);
+  assert.deepEqual(ctx.agentTeams.listTasks(agent), []);
+});
+
+test('continuity: Team readiness does not wake the root; a real child receipt reaches its next request', async t => {
+  const h = await teamContinuity(t);
+  const { ctx, agent, session, requests, wsDir } = h;
+  const count = requests().length;
+  const first = await ctx.agentTeams.createTask(agent, { subject: 'source check', description: 'fixture source' });
+  const second = await ctx.agentTeams.createTask(agent, { subject: 'independent review', description: 'fixture review', blockedBy: [first.id] });
+  assert.equal(second.ready, false);
+  const claimed = await ctx.agentTeams.updateTask(agent, { taskId: first.id, expectedRevision: first.revision, action: 'claim' });
+  await ctx.agentTeams.updateTask(agent, { taskId: first.id, expectedRevision: claimed.revision, action: 'complete' });
+  assert.equal(ctx.agentTeams.getTask(agent, second.id).ready, true);
+  assert.equal(agent.status, 'idle');
+  assert.equal(requests().length, count);
+  const start = session.seq;
+  const child = await ctx.subagents.startActivation({ provider: 'spawn', parent: agent, delivery: 'parent',
+    label: 'isolated verification', cwd: wsDir, prompt: text('return one fixture finding'), signal: new AbortController().signal });
+  await within(child.result);
+  await within(agent.whenIdle());
+  assert.equal(requests().length, count + 1);
+  const request = requests()[count];
+  assert.equal(request.messages.filter(m => m.source?.kind === 'subagent-settled' && m.source.senderSessionId === child.childId).length, 1);
+  const notice = teamNotice(h, start, request);
+  assert.match(notice, /Team board/i);
+  assert.ok(notice.includes(JSON.stringify([second.id, second.revision, 'ready', null, second.subject])));
+  assert.equal(ctx.agentTeams.getTask(agent, second.id).ready, true);
+  assert.equal(events(session, 'subagent/catalog').length, 1);
+});
+
+test('continuity: Team coordinator gets a delegation check during sustained local work without a blocked tool', async t => {
+  const { ctx, agent, adapter, session, requests } = await teamContinuity(t);
+  const start = session.seq, count = requests().length;
+  let reads = 0;
+  ctx.tools.register(tools.defineTool({ name: 'read', description: 'isolated in-memory read', parameters: {},
+    output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
+    async execute() { return `safe read ${++reads}`; } }));
+  adapter.toolSteps = count + 5;
+  adapter.toolCall = { name: 'read', arguments: '{}' };
+  assertAdmittedOnce(agent, await send(ctx, agent, '你来统筹本次任务，安排分工并验收'));
+  assert.equal(reads, 5);
+  assert.equal(requests().length, count + 6);
+  const log = session.snapshotEvents(start);
+  const checks = log.filter(e => e.type === 'user/message' && e.data.source.kind === continuitySource && /Coordinator check/i.test(visible(e.data)));
+  assert.equal(checks.length, 1);
+  const results = log.filter(e => e.type === 'tool/result');
+  assert.equal(results.length, 5);
+  assert.ok(checks[0].seq > results.at(-1).seq);
+  assert.ok(requests().at(-1).messages.some(m => m.id === checks[0].data.id));
+  assert.match(visible(checks[0].data), /delegat|assign|hand off/i);
+  assert.equal(log.at(-1).data.reason.kind, 'completed');
+  assert.equal(events(session, 'subagent/catalog').length, 0);
+});
+
+test('continuity: Team availability and a discussion of coordination do not put the owner in lead mode', async t => {
+  const { ctx, agent, session, requests, adapter } = await teamContinuity(t, '请直接核对这两项数据。');
+  let reads = 0;
+  ctx.tools.register(tools.defineTool({ name: 'read', description: 'fixture read', parameters: {},
+    output: { schema: { type: 'string' }, render: (_args,value) => text(value) },
+    async execute() { return `check ${++reads}`; } }));
+  const count = requests().length;
+  adapter.toolSteps = count + 5;
+  adapter.toolCall = {name:'read',arguments:'{}'};
+  assertAdmittedOnce(agent, await send(ctx, agent, '我没让你统筹，我说的是如果我说统筹了ai应该怎么做'));
+  assert.equal(reads, 5);
+  for (const e of events(session, 'user/message').filter(e => e.data.source.kind === continuitySource)) {
+    assert.doesNotMatch(visible(e.data), /Coordination request:|Coordinator check:|delegate independent|Team board:/i);
+  }
+  assert.equal(events(session,'subagent/catalog').length,0);
+  assert.deepEqual(ctx.agentTeams.listTasks(agent),[]);
+});
+
+test('continuity: Team user cancellation retires the old plan without another wake', async t => {
+  const { ctx, agent, session, adapter, requests } = await teamContinuity(t);
+  adapter.onOrdinary = () => { adapter.onOrdinary = undefined; agent.cancel({ kind: 'user' }); };
+  await send(ctx, agent, '继续核对两项原工作');
+  const end = events(session, 'turn/end').at(-1);
+  assert.equal(end.data.reason.kind, 'aborted');
+  assert.equal(end.data.reason.reason.kind, 'user');
+  const count = requests().length;
+  assertAdmittedOnce(agent, await send(ctx, agent, '只说明这个词是什么意思。'));
+  assert.equal(requests().length, count + 1);
+  const fresh = events(session, 'user/message').filter(e => e.seq > end.seq && e.data.source.kind === continuitySource);
+  for (const note of fresh) for (const task of [taskA, taskB]) assert.ok(!visible(note.data).includes(task));
+  assert.equal(events(session, 'todo/write').length, 1);
+  assert.equal(agent.inbox.nextTurn.length + agent.inbox.nextStep.length, 0);
+});
+
 test('continuity: cold reopen retains the plan but does not start a model request on its own', async t => {
   const dir = await mkdtemp(join(await realpath(tmpdir()), 'dsh-continuity-'));
   t.after(() => rm(dir, {recursive:true,force:true}));

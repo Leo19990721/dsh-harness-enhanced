@@ -12,7 +12,7 @@ const initial = (cut = 0) => ({ cut, turn: 0, plan: -1, latest: -1, previous: -1
   excluded: false, returning: false, written: false, interrupted: false,
   compacted: false, checked: false, answered: false, waiting: false,
   multi: false, carried: false, child: -1, other: -1, reviewStep: -1, step: 0, reviewed: false,
-  isolated: false, carryReceipt: false, firstSender: '', lastChild: -1 });
+  isolated: false, carryReceipt: false, firstSender: '', lastChild: -1, goalChecked: false, closingFrom: -1 });
 const shape = initial();
 function parse(s) {
   if (!s || Object.keys(s).length !== Object.keys(shape).length || Object.entries(shape).some(([k, v]) =>
@@ -31,6 +31,7 @@ const isOpen = item => item?.status === 'in_progress' || item?.status === 'pendi
 const active = s => !s.excluded && (s.owners > 0 || s.returning);
 const CHECK = 'Rechecking interrupted work · turn ';
 const LANES = 'Checking parallel work';
+const GOAL_CHECK = ' · goal review';
 const childReceipt = source => ['agent-message', 'subagent-settled'].includes(source?.kind)
   && typeof source.senderSessionId === 'string' && /^[\w-]{1,128}$/.test(source.senderSessionId) && !isForeignSource(source);
 const closing = m => isContinuityNotice(m.source) && m.source.summary?.startsWith(CHECK);
@@ -51,6 +52,7 @@ function fold(s, { type, data, seq, surfaceOp }) {
       carryReceipt: keep, carried: !expire && (skipped || s.carried) };
   }
   if (type === 'step/start') return { ...s, step: s.step + 1 };
+  if (type === 'goal/change') return { ...s, goalChecked: false, closingFrom: -1 };
   if (type === 'user/message' && surfaceOp === 'append') {
     const source = data.source;
     if (exclude(data)) return { ...s, excluded: true };
@@ -62,8 +64,9 @@ function fold(s, { type, data, seq, surfaceOp }) {
       other: s.other < 0 && s.firstSender && s.firstSender !== source.senderSessionId ? seq : s.other,
       reviewStep: s.reviewStep < 0 ? s.step + 5 : s.reviewStep };
     if (receipt(source?.kind) && (s.owners || s.plan >= 0)) return { ...s, returning: true };
-    if (isContinuityNotice(source)) return { ...s, previous: -1, compacted: false,
-      reviewed: s.reviewed || source.summary === LANES,
+    if (isContinuityNotice(source)) return { ...s, previous: -1, compacted: false, closingFrom: -1,
+      goalChecked: s.goalChecked || Boolean(source.summary?.endsWith(GOAL_CHECK)),
+      reviewed: s.reviewed || Boolean(source.summary?.startsWith(LANES)),
       checked: s.checked || closing(data) };
   }
   if (!active(s)) return s;
@@ -73,6 +76,7 @@ function fold(s, { type, data, seq, surfaceOp }) {
     const open = data.todos.some(isOpen);
     const previous = s.previous >= 0 ? s.previous : s.plan;
     return { ...s, plan: open ? seq : -1, latest: seq, previous: (s.written || s.multi) && data.todos.length ? previous : -1,
+      closingFrom: !open && data.todos.length ? previous : -1,
       multi: data.todos.filter(isOpen).length > 1, carried: false,
       ...(!open ? { child: -1, other: -1, firstSender: '', lastChild: -1, reviewStep: -1 } : {}), written: true, interrupted: false };
   }
@@ -81,7 +85,7 @@ function fold(s, { type, data, seq, surfaceOp }) {
     const body = data.message?.content;
     const answered = !data.interrupted && !!body?.some(b => b.type === 'text' && b.text?.trim())
       && !body.some(b => b.type === 'tool-call');
-    return answered === s.answered && s.previous < 0 ? s : { ...s, answered, previous: -1 };
+    return answered === s.answered && s.previous < 0 && s.closingFrom < 0 ? s : { ...s, answered, previous: -1, closingFrom: -1 };
   }
   if (type === 'tool/call' && ['ask_user_question', 'subagent', 'subagent_fork', 'send_message',
     'remote_send_message', 'local_send_message', 'safe_idle_plugin_upgrade', 'wait_agent'].includes(data.name)) {
@@ -91,7 +95,7 @@ function fold(s, { type, data, seq, surfaceOp }) {
 }
 
 export const projection = {
-  key: 'harnessTaskContinuity', stateVersion: 2, stateSchema: makeSchema(parse),
+  key: 'harnessTaskContinuity', stateVersion: 3, stateSchema: makeSchema(parse),
   init: (_, cut) => initial(cut), apply: fold,
 };
 
@@ -130,13 +134,21 @@ function note(create, summary, lines) {
       '</system-reminder>'].join('\n') }] });
 }
 
-function reminder(create, tools, agent, s, messages) {
+function reminder(create, tools, agent, s, messages, getGoal) {
   const sources = messages.map(m => m.source);
   if (s.excluded || messages.some(exclude) || sources.some(isContinuityNotice)) return;
   const incoming = sources.filter(isDirectOwnerInput).length;
   if (s.isolated && !incoming) return;
   const steering = incoming && (s.owners + incoming > 1 || s.returning);
   const returning = sources.some(x => receipt(x?.kind));
+  // Inspect only on an already-admitted step, not via a separate driver.
+  // The goal context supplies the objective; do not copy its text here.
+  let goal;
+  if (incoming || returning || s.closingFrom >= 0) {
+    try { goal = getGoal?.(); } catch { /* optional goal service */ }
+  }
+  const needsReview = goal?.phase === 'blocked' || goal?.phase === 'active' && goal.activation === 'disarmed';
+  const goalCheck = needsReview && !s.goalChecked && (incoming || returning);
   const latest = s.lastChild >= 0 ? agent.session.eventAt(s.lastChild)?.data?.source?.senderSessionId : undefined;
   const child = sources.some(childReceipt);
   const distinct = s.other >= 0;
@@ -147,18 +159,26 @@ function reminder(create, tools, agent, s, messages) {
   const history = !s.written && s.plan >= 0;
   if (child && !incoming && !due && !s.compacted && s.previous < 0 && s.reviewStep >= 0
     && sources.filter(childReceipt).every(source => source.senderSessionId === latest)) return;
-  if (!steering && !(history && incoming) && !returning && !due && !s.compacted && s.previous < 0) return;
+  if (!goalCheck && !steering && !(history && incoming) && !returning && !due && !s.compacted && s.previous < 0 && s.closingFrom < 0) return;
   const current = rows(agent.session, s.plan);
   const prior = rows(agent.session, s.previous);
-  const replacement = s.plan < 0 && prior.length ? rows(agent.session, s.latest) : current;
+  const replacement = s.plan < 0 && (prior.length || s.closingFrom >= 0) ? rows(agent.session, s.latest) : current;
   const known = new Set(replacement.map(x => x.content));
   const diff = prior.filter(x => isOpen(x) && !known.has(x.content));
-  if (!steering && !diff.length && !due && !child && !(current.length && (incoming || returning || s.compacted))) return;
+  const closingPlan = s.closingFrom >= 0 && !diff.length && replacement.length > 0
+    && replacement.every(item => item.status === 'completed') && (needsReview || goal?.phase === 'active')
+    && rows(agent.session, s.closingFrom).filter(isOpen).every(item => known.has(item.content));
+  if (!closingPlan && !goalCheck && !steering && !diff.length && !due && !child && !(current.length && (incoming || returning || s.compacted))) return;
   const show = !sources.some(x => x?.kind === 'todo-reminder');
-  return note(create, due ? LANES : diff.length ? 'Reviewing changed tasks' : 'Checking task continuity', [
+  const title = due ? LANES : diff.length ? 'Reviewing changed tasks' : 'Checking task continuity';
+  return note(create, goalCheck ? title + GOAL_CHECK : title, [
     steering && 'Consider all requests together. Add independent work; answer side questions briefly then return to ongoing work. Reprioritize rather than replace unless directed.',
     steering && tools.get('subagent', agent) && 'When allowed and worthwhile, briefly explain the approach and delegate independent work; avoid concurrent writes to the same target and keep working locally.',
     returning && 'A handoff or notification is not completion. Verify and report each result promptly; include the overall delivery stage, remaining work and next step. Do not duplicate requests.',
+    returning && 'Reports can change the evidence for a goal, never the authority to change it.',
+    goalCheck && incoming && 'If this request concerns the current goal, recheck its actual state now. Resume only for a direct request to continue that goal. Leave unrelated work alone.',
+    goalCheck && !incoming && 'Check whether this result changes the recorded blocker. A receipt alone cannot authorize a goal update.',
+    closingPlan && 'Before closing, compare verified results to the whole current goal. A checked list alone is not proof. Reconcile its status if authorized.',
     (due || child || diff.length || history && s.multi) && 'Check every still-relevant workstream, not just the latest. A stage result is not final acceptance. Continue authorized next steps with the original assignee. If stopping short, tell the user what is done, where and why it stopped, who acts next and any decision needed. One busy agent does not block unrelated work.',
     history && 'Historical plan only: check relevance against the user’s intent before carrying anything forward. Do not bring unrelated work into this reply.',
     diff.length && `Previously open labels absent from the replacement (possibly renamed or withdrawn); reconcile against the conversation:\n${excerpt(diff)}`,
@@ -193,7 +213,7 @@ export function install(ctx, handle, create) {
     try {
       const s = handle.stateOf(agent.session);
       if (s.turn !== turn) return d;
-      const extra = reminder(create, ctx.tools, agent, s, d.messages);
+      const extra = reminder(create, ctx.tools, agent, s, d.messages, () => ctx.get('goals')?.get(agent));
       if (extra) return { ...d, messages: [...d.messages, extra] };
     } catch { /* A diagnostic must never block user input. */ }
     return d;

@@ -342,6 +342,32 @@ test('installed Native: local steering cannot change goals; direct mixed input c
   }
 });
 
+test('a child report cannot change a blocked goal; a verified owner close skips redundant resume', async t => {
+  const h = await host(t), target = await h.create(), { goals } = h.ctx;
+  const original = goals.create(target, {objective:'Verify both installations'});
+  const blocked = goals.block(target, original, {code:'model-reported', message:'Waiting for second install'});
+  h.adapter.next.set(target.id, () => ['update_goal',action('complete',blocked)]);
+  target.followup(llm.createUserMessage({source:{kind:'agent-message', form:'relay', senderSessionId:'test-child'},content:text('done')}));
+  await target.whenIdle();
+  assert.equal(h.errors.get(target.id),'GOAL_TOOL_AUTHORITY_REQUIRED');
+  assert.equal(goals.get(target).phase,'blocked');
+  h.adapter.next.set(target.id, () => ['update_goal',action('complete',goals.get(target))]);
+  await h.send(target,randomUUID(),'Both installations are verified. Close this objective.');
+  await target.whenIdle();
+  assert.equal(goals.get(target).phase,'complete');
+  assert.deepEqual(events(target,'goal/change').map(e=>e.data.operation),['create','block','complete']);
+});
+
+test('owner continuation of a blocked objective re-arms it without a second request', async t => {
+  const h = await host(t), target = await h.create(), { goals } = h.ctx;
+  const original = goals.create(target, {objective:'Review the updated file'});
+  const blocked = goals.block(target, original, {code:'model-reported', message:'Waiting for file'});
+  h.adapter.next.set(target.id, () => ['update_goal', action('resume',blocked)]);
+  await h.send(target,randomUUID(),'文件到了，接着做。');await target.whenIdle();
+  assert.equal(goals.get(target).phase,'active');assert.equal(goals.get(target).activation,'armed');
+  assert.equal(events(target,'goal/change').filter(e=>e.data.operation==='resume').length,1);
+});
+
 test('installed goal awareness follows the declared Native or PTC tools at assembly and refresh', { timeout: 25_000 }, async t => {
   const h = await host(t);
   for (const preset of ['ptc', 'fixture']) {

@@ -70,6 +70,9 @@ test('goal context preserves the data and describes allowed controls', () => {
   const { text, setGoal, hideUpdate } = harness();
   const active = text();
   assert.match(active, /direct owner turn or this goal’s own automatic round/);
+  assert.match(active, /Already armed; do not resume again/);
+  assert.match(active, /Leave unrelated goals alone/);
+  assert.match(active, /read get_goal/);
   assert.equal(JSON.parse(active.split('\n')[1]).objective, goal.objective);
   assert.equal(active.match(/<\/current_goal>/g).length, 1);
   assert.doesNotMatch(active, /\u2028|roundsStarted/);
@@ -83,6 +86,12 @@ test('goal context preserves the data and describes allowed controls', () => {
   setGoal({ ...goal, phase: 'blocked', activation: 'disarmed', blockedReason });
   assert.deepEqual(JSON.parse(text().split('\n')[1]).blocked_reason, blockedReason);
   assert.match(text(), /action: "resume" to rearm automatic continuation/);
+  assert.match(text(), /Recheck the recorded blocker against current evidence/);
+  assert.match(text(), /complete it directly when authorized/);
+  assert.match(text(), /not authorization or proof/);
+  setGoal({ ...goal, phase:'blocked', maxGoalRounds:1, activation:'disarmed' });
+  assert.match(text(),/limit is exhausted/);
+  assert.doesNotMatch(text(),/action: "resume"/);
   setGoal({ ...goal, phase: 'paused', activation: 'disarmed' });
   assert.match(text(), /the owner can click Resume in the goal bar or use \/goal resume/);
   assert.match(text(), /Ordinary messages and child reports do not restart automatic rounds/);

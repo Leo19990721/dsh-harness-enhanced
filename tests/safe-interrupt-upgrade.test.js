@@ -499,6 +499,22 @@ test('a verified child relay alongside settlements is internal, but unknown and 
   }
 });
 
+test('hot upgrade joins only verified child relays to the restart step, without touching the human FIFO',async t=>{
+  const h=await setup(t);
+  const relay=id=>({...ownerMsg('child',id),source:{kind:'agent-message',form:'relay',senderSessionId:'c'}});
+  const a=h.register(makeAgent('parent',{status:'running',onCancel(agent){
+    agent.queueTurn(ownerMsg('one','u1'));agent.queueTurn(relay('r1'));
+    agent.queueTurn({...relay('unknown'),source:{...relay().source,senderSessionId:'other'}});
+    agent.queueTurn(relay('r2'));agent.queueTurn(ownerMsg('two','u2'));
+  }}));
+  a.log.push({type:'subagent/catalog',data:{mode:'continuable',childId:'c'}});
+  const batch=await h.queue([await h.pack('hot-relay')]);await h.current.settled();
+  assert.equal((await h.status(batch.id)).status,'completed');
+  assert.deepEqual(a.inbox.nextStep.map(m=>m.id),['r1','r2']);
+  assert.deepEqual(a.inbox.nextTurn.map(m=>m.id),[a.received[0].id,'u1','unknown','u2']);
+  assert.equal(a.received.length,1);
+});
+
 test('an idle child job notice allows hot installation but cannot be discarded during restart',async t=>{
   for(const cold of [false,true]){
     const h=await setup(t,{install:()=>({application:cold?'restart-required':'applied',changed:true}),

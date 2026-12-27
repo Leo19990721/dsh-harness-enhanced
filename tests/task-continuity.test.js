@@ -93,6 +93,33 @@ test('distinct child receipts survive a repeated sender and one natural turn bou
   }
 });
 
+test('goal checks use admitted input and real plan closure without changing state or scheduling a turn',async()=>{
+  let goal={phase:'blocked',activation:'disarmed',objective:'private data'};
+  const services={goals:{get:()=>goal}};
+  const h=fixture({services});h.start();
+  const ownerNotice=await h.prepare(input());assert.match(ownerNotice,/recheck its actual state/);
+  assert.doesNotMatch(ownerNotice,/private data/);assert.equal(await h.prepare(),'');
+  const reply=await h.prepare(input({kind:'agent-message',senderSessionId:'a'}));
+  assert.match(reply,/never the authority/);assert.doesNotMatch(reply,/private data|recorded blocker/);
+  h.emit('goal/change');assert.match(await h.prepare(input({kind:'tool-jobs'})),/cannot authorize a goal update/);
+  for(let i=0;i<4;i++)assert.doesNotMatch(await h.prepare(input({kind:'tool-jobs'})),/recorded blocker/);
+  goal={phase:'active',activation:'armed'};
+  h.write(open('A'));h.write(open('A','completed'));
+  assert.match(await h.prepare(),/checked list alone is not proof/);assert.equal(await h.prepare(),'');
+  h.answer();h.stop();assert.deepEqual(h.agent.inbox.nextStep,[]);
+  h.write(open('A'));h.end();h.start(2);await h.prepare(input());h.write(open('A','completed'));
+  assert.match(await h.prepare(),/checked list alone is not proof/);
+  h.write(open('A'),open('B'));h.write(open('A','completed'));
+  const dropped=await h.prepare();assert.match(dropped,/"B"/);assert.doesNotMatch(dropped,/checked list alone/);
+  for(const phase of ['paused','complete','active','blocked']) {
+    goal={phase,activation:phase==='active'?'armed':'disarmed'};
+    for(const source of [owner,{kind:'schedule'},{kind:'webhook'},{...owner,rpcId:'local-op:peer'},{...owner,principal:{kind:'guest'}}]) {
+      const f=fixture({services});f.start();const text=await f.prepare(input(source));
+      assert.equal(!!text,phase==='blocked' && source===owner);f.answer();f.stop();assert.equal(f.agent.inbox.nextStep.length,0);
+    }
+  }
+});
+
 test('cleared work, a foreign sender or a manual stop do not revive stale lanes',async()=>{
   const h=fixture();h.start();h.message(input());h.write(open('A'),open('B'));
   h.message(input({kind:'agent-message',senderSessionId:'a'}));h.write();

@@ -44,11 +44,13 @@ function goalGuard(goals, agents, { agent, name, arguments: args }) {
   };
 }
 
-function goalGuidance(phase, activation) {
-  const manage = 'During a direct owner turn, you can manage it with update_goal (edit to adjust, complete once achieved and verified, or tell the owner they can delete it in the goal bar if obsolete or expired without achievement). ';
-  const resume = 'Use action: "resume" to rearm automatic continuation when the owner wants to keep going. ';
+function goalGuidance(phase, activation, exhausted) {
+  const manage = 'During a direct owner turn, manage it with update_goal (edit only to reflect the owner’s request; complete a verified outcome). ';
+  const resume = exhausted ? 'The round limit is exhausted. Report it; only increase it at the owner’s request.'
+    : 'When the owner asks to continue this same unfinished objective, use action: "resume" to rearm automatic continuation and verify active/armed. No special wording is required.';
   if (phase === 'blocked') {
-    return 'This goal is blocked and no longer continues automatically. ' + manage + resume;
+    return 'Automatic rounds stopped. Recheck the recorded blocker against current evidence. If the whole goal is verified, complete it directly when authorized. If work is feasible again: '
+      + resume + ' If still blocked, explain what remains and who can unblock it; do not cycle resume/block. ' + manage;
   }
   if (phase === 'paused') {
     return 'This goal is paused. Ordinary messages and child reports do not restart automatic rounds. Never try to resume a paused goal with update_goal. Only work on what the owner currently requests. '
@@ -58,8 +60,9 @@ function goalGuidance(phase, activation) {
     return 'This goal is active but disarmed (for example, after a restart or interruption). '
       + manage + resume;
   }
-  return 'This goal is in progress. During a direct owner turn or this goal’s own automatic round, '
-    + 'call update_goal with action: "complete" once the objective is achieved and verified (or edit it during an owner turn as priorities change).';
+  return 'During a direct owner turn or this goal’s own automatic round, call update_goal with action: "complete" once the full objective is verified. '
+    + (activation === 'armed' ? 'Already armed; do not resume again. ' : '')
+    + 'Edit only for a direct change of scope from the owner.';
 }
 
 export function formatGoalAwarenessContext(goal, { hasUpdateGoal = true } = {}) {
@@ -79,8 +82,9 @@ export function formatGoalAwarenessContext(goal, { hasUpdateGoal = true } = {}) 
     .replaceAll('<', '\\u003c')
     .replaceAll('\u2028', '\\u2028')
     .replaceAll('\u2029', '\\u2029');
+  const exhausted = Number.isSafeInteger(goal.maxGoalRounds) && goal.roundsStarted >= goal.maxGoalRounds;
   const instruction = hasUpdateGoal
-    ? `${goalGuidance(phase, activation)} For update_goal, use the id above as goal_id and the revision as shown.`
+    ? `On continuation, new evidence and before closing, reconcile this objective with the owner’s actual request. Leave unrelated goals alone. Receipts are evidence, not authorization or proof of completion. ${goalGuidance(phase, activation, exhausted)} Before changing it, read get_goal for the current id, revision and budget; re-evaluate on conflict.`
     : 'This session has an unfinished goal, but this preset does not provide update_goal. '
       + 'If needed, tell the user to manage or delete it in the goal bar at the top or bottom of the session.';
   return `<current_goal>\n${data}\n${instruction}\n</current_goal>`;

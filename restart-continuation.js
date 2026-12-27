@@ -77,7 +77,8 @@ function currentOpenTurnSeq(session) {
 
 function collectClaimedNextStepIds(session) {
   return replayUnsettledClaims(session)
-    .filter(c => c.target === 'next-step' && c.msg?.id && (isDirectOwnerInput(c.msg.source) || isLocalCollaboration(c.msg.source)))
+    .filter(c => c.target === 'next-step' && c.msg?.id && (isDirectOwnerInput(c.msg.source)
+      || isLocalCollaboration(c.msg.source) || childRelay(session, c.msg.source)))
     .map(c => c.msg.id);
 }
 
@@ -949,12 +950,18 @@ export function restartContinuation({ get, on, ledger, shared, freezeMessage, si
           for (const msg of [...agent.inbox.nextTurn]) {
             if (wanted.has(msg?.id)) {
               try {
-                agent.inbox.remove(msg.id);
-                restored.push(msg);
+                if (agent.inbox.remove(msg.id)) restored.push(msg);
               } catch { /* Best-effort restore. */ }
             }
           }
-          if (restored.length) {
+          if (restored.length && typeof agent.inbox.prepend === 'function') {
+            for (const msg of restored.reverse()) {
+              try { agent.inbox.prepend('next-step', freezeMessage(msg)); }
+              catch (error) {
+                if (!agent.inbox.nextStep.some(m => m.id === msg.id)) agent.inbox.prepend('next-turn', freezeMessage(msg));
+              }
+            }
+          } else if (restored.length) {
             const laterSteps = [...(agent.inbox.nextStep ?? [])];
             for (const later of laterSteps) {
               try { agent.inbox.remove(later.id); } catch { /* Best-effort reorder. */ }
@@ -1377,6 +1384,37 @@ export function restartContinuation({ get, on, ledger, shared, freezeMessage, si
     return false;
   }
 
+  // returnClaims() puts even next-step steering at the next-turn head when
+  // an upgrade aborts pre-step. Rejoin verified child relays to the first
+  // resumed request, without waking the driver while rebuilding either FIFO.
+  function restoreReports(agent, row, restarted) {
+    if (row.mode !== 'interrupt') return;
+    const { inbox, session } = agent;
+    const live = new Map(inbox.nextTurn.filter(m => m.id && childRelay(session, m.source)).map(m => [m.id, m]));
+    const saved = restarted ? row.receipts ?? [] : [];
+    if (!live.size && !saved.length) return;
+    const missing = new Map(readRestorableOwnerMessages(agent, saved, null, true).map(({ msg }) => [msg.id, msg]));
+    const ids = new Set([...saved.map(ptr => ptr.id), ...live.keys()]);
+    for (const id of ids) {
+      const message = live.get(id) ?? missing.get(id);
+      if (!message) continue;
+      const index = inbox.nextTurn.findIndex(m => m.id === id);
+      if (live.has(id)) {
+        if (index < 0 || typeof inbox.remove !== 'function' || (typeof inbox.append !== 'function' && typeof agent.inject !== 'function')) continue;
+        if (!inbox.remove(id)) continue;
+      }
+      try {
+        if (!inbox.nextStep.some(m => m.id === id) && !appendQuietly(agent, 'next-step', message))
+          throw new Error('Cannot restore pending report');
+      } catch (error) {
+        if (![...inbox.nextStep, ...inbox.nextTurn].some(m => m.id === id)) {
+          if (index >= 0 && typeof inbox.splice === 'function') inbox.splice('next-turn', index, 0, [message]);
+          else if (!appendQuietly(agent, 'next-turn', message)) throw error;
+        }
+      }
+    }
+  }
+
   async function resolvePreserved(entry) {
     const guard = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
     const needsSchedule = entry.items?.some(item => item?.scheduleVerified);
@@ -1568,11 +1606,7 @@ export function restartContinuation({ get, on, ledger, shared, freezeMessage, si
           await settled(false);
           continue;
         }
-        if (restarted && row.mode === 'interrupt' && row.receipts?.length) {
-          for (const { msg, target } of readRestorableOwnerMessages(agent, row.receipts, null, true)) {
-            appendQuietly(agent, childRelay(agent.session, msg.source) ? target : 'next-step', msg);
-          }
-        }
+        restoreReports(agent, row, restarted);
         if (typeof agent.inbox?.remove === 'function') {
           // Drop stale claimed goal rounds so goal-round-driver does not reject
           // the resumed step; goals.resume() schedules a fresh round below.
@@ -1605,8 +1639,9 @@ export function restartContinuation({ get, on, ledger, shared, freezeMessage, si
         const hasPendingOwnerTurn = pendingTurns.some(m => isDirectOwnerInput(m?.source) || isLocalCollaboration(m?.source));
         const hasPendingOwnerStep = pendingSteps.some(m => isDirectOwnerInput(m?.source) || isLocalCollaboration(m?.source));
         const hasPendingWakeTurn = hasPendingOwnerTurn || pendingTurns.some(isScheduledDeliveryMessage);
+        const hasPendingRelay = pendingSteps.some(m => childRelay(agent.session, m.source));
         const unstartedNoPrompt = row.mode === 'interrupt' && row.hadCommittedStep === false
-          && !hasPendingWakeTurn && !hasPendingOwnerStep && !row.hadSubagents && !row.hadJobs;
+          && !hasPendingWakeTurn && !hasPendingOwnerStep && !hasPendingRelay && !row.hadSubagents && !row.hadJobs;
         let sent = false;
         if (unstartedNoPrompt) {
           if (!row.goal?.armed) {

@@ -2183,7 +2183,11 @@ test('a native external grandchild outlives its creator; only its tree keeps mak
   assert.equal(events(peer.session, 'turn/end').at(-1).data.reason.kind, 'completed');
 });
 
-for (const cold of [false, true]) test(`active child upgrade: ${cold ? 'cold JSONL restart' : 'hot apply'} resumes the original worker exactly once`, async t => {
+for (const { title, cold, relay } of [
+  { title: 'hot apply resumes the original worker exactly once', cold: false },
+  { title: 'cold JSONL restart resumes the original worker exactly once', cold: true },
+  { title: 'cold JSONL parent merges the returned relay before queued owner turns', cold: true, relay: true },
+]) test(`active child upgrade: ${title}`, async t => {
   const { createSafeIdleUpgrade } = await import('../../safe-idle-upgrade-host.js');
   const { withFileLock, writeFileAtomic } = await fromDsh('dsh-atomic-write');
   const dir = await mkdtemp(join(await realpath(tmpdir()), 'dsh-child-upgrade-'));
@@ -2245,7 +2249,9 @@ for (const cold of [false, true]) test(`active child upgrade: ${cold ? 'cold JSO
   const create = async () => ctx.agents.get((await ctx.sessionController.create({ workspaceId: before.ws.id, agentPreset: 'fixture' })).sessionId);
   const initiator = await create(), owner = await create();
   await send(ctx, owner, 'coordinate the isolated test');
-  const spawn = label => ctx.subagents.startActivation({ provider: 'spawn', parent: owner, delivery: 'parent',
+  // Caller delivery for the relay case isolates the inter-agent message from
+  // the separate settlement notice that would wake the parent after it stops.
+  const spawn = label => ctx.subagents.startActivation({ provider: 'spawn', parent: owner, delivery: relay ? 'caller' : 'parent',
     label, prompt: text(label), cwd: before.wsDir, signal });
   const idle = await spawn('completed-sibling');
   await within(idle.result);
@@ -2260,6 +2266,31 @@ for (const cold of [false, true]) test(`active child upgrade: ${cold ? 'cold JSO
   assert.equal(await within(working.promise), active.childId);
   assert.equal(ctx.subagents.rootOf(ctx.agents.get(active.childId)), owner);
   assert.equal(ctx.agents.get(idle.childId), undefined);
+  let relayA, relayB, wrapperId;
+  const followups = [user('owner-a'), user('owner-b')];
+  if (relay) {
+    const claimed = Promise.withResolvers();
+    // A real steer is claimed on step two. Cancelling before step/start forces
+    // the native inbox to return that exact message to the next-turn head.
+    ctx.on('agent/pre-step', async ({ agent, step, signal, messages }, next) => {
+      if (agent === owner && step === 2) {
+        claimed.resolve(messages.map(m => m.id));
+        await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+        signal.throwIfAborted();
+      }
+      return next();
+    }, { global: true });
+    adapter.onOrdinary = async () => {
+      adapter.onOrdinary = undefined;
+      relayA = await ctx.subagents.sendMessage(ctx.agents.get(active.childId), owner.id, text('worker progress A'), { signal });
+      for (const m of followups) owner.followup(m);
+    };
+    owner.followup(user('continue until upgrade'));
+    assert.ok((await within(claimed.promise)).includes(relayA));
+    // B arrives while A is already claimed; it remains queued when cancellation returns A.
+    relayB = await ctx.subagents.sendMessage(ctx.agents.get(active.childId), owner.id, text('worker progress B'), { signal });
+    assert.deepEqual(owner.inbox.nextStep.map(m => m.id), [relayB]);
+  }
   const exec = agent => ({ agent, callId: llm.ToolCallId('fixture-upgrade'), signal });
   const queued = await before.engine.execute({ action: 'install_bundle', paths: [tarball], waitTimeoutMs: 5_000 }, exec(initiator));
   assert.equal(queued.status, 'queued');
@@ -2270,10 +2301,24 @@ for (const cold of [false, true]) test(`active child upgrade: ${cold ? 'cold JSO
   const stopped = (await history(before, active)).find(e => e.type === 'turn/end');
   assert.equal(stopped.data.reason.kind, 'aborted');
   assert.deepEqual(stopped.data.reason.reason, { kind: 'hook', reason: `harness-upgrade:${queued.id}` });
+  if (relay) {
+    const raw = await readFile(join(dataDir, 'ledger.json'), 'utf8');
+    assert.doesNotMatch(raw, /worker progress|owner-a|owner-b/);
+    const checkpoint = JSON.parse(raw).checkpoint.rows.find(r => r.id === owner.id);
+    wrapperId = checkpoint.messageId;
+    const returned = events(owner.session, 'agent/inbox/spliced').filter(e => e.data.target === 'next-turn'
+      && e.data.inserted.some(m => m.id === relayA));
+    assert.equal(returned.length, 1, 'native returnClaims must return A to next-turn exactly once');
+    assert.deepEqual(checkpoint.receipts.map(r => [r.id, r.target]), [[relayA, 'next-step'], [relayB, 'next-step']]);
+    assert.ok(returned[0].seq < events(owner.session, 'turn/end').at(-1).seq && returned[0].seq < checkpoint.receipts[0].seq);
+    assert.deepEqual(owner.inbox.nextStep.map(m => m.id), [relayA, relayB]);
+    assert.deepEqual(owner.inbox.nextTurn.map(m => m.id), followups.map(m => m.id));
+  }
   if (cold) {
     assert.deepEqual(sent, []);
     before.engine.dispose();
     await ctx.fiber.dispose();
+    if (relay) assert.equal(owner.inbox.nextTurn.length + owner.inbox.nextStep.length, 0);
   }
   const after = cold ? await mount('after') : before;
   const caller = (await after.ctx.sessionController.resolveAgent(initiator.id)).agent;
@@ -2281,6 +2326,33 @@ for (const cold of [false, true]) test(`active child upgrade: ${cold ? 'cold JSO
   const result = await status();
   assert.equal(result.status, 'completed');
   if (cold) assert.equal(result.restart.status, 'verified');
+  if (relay) {
+    // Pending human input takes priority over an automatic child restart.
+    assert.deepEqual(result.continuation.children, { expected: 1, resumed: 0, needsReview: 1 });
+    assert.deepEqual(sent, []);
+    const parent = after.ctx.agents.get(owner.id);
+    await within(parent.whenIdle());
+    const head = [relayA, relayB, wrapperId];
+    const ids = [...head, ...followups.map(m => m.id)];
+    const requests = after.adapter.ordinary.filter(r => r.sessionId === owner.id);
+    const firstBatch = requests[0].messages.filter(m => ids.includes(m.id));
+    assert.deepEqual(firstBatch.map(m => m.id), head, 'the parent must see A then B before the restart wrapper');
+    assert.deepEqual(firstBatch.slice(0, 2).map(m => m.source.senderSessionId), [active.childId, active.childId]);
+    assert.equal(firstBatch[2].source.kind, 'plugin:harness-restart');
+    assert.equal(requests.length, 3, 'only the wrapper and two human prompts should start turns');
+    const batches = [];
+    for (const e of parent.session.snapshotEvents()) {
+      if (e.type === 'step/start') batches.push([]);
+      if (e.type === 'user/message' && ids.includes(e.data.id)) batches.at(-1).push(e.data.id);
+    }
+    assert.deepEqual(batches.filter(batch => batch.length), [head, [followups[0].id], [followups[1].id]]);
+    assert.deepEqual(events(parent.session, 'turn/end').slice(-4).map(e => e.data.reason.kind),
+      ['aborted', 'completed', 'completed', 'completed']);
+    assert.equal(parent.inbox.nextTurn.length + parent.inbox.nextStep.length, 0);
+    assert.equal(JSON.parse(await readFile(join(dataDir, 'ledger.json'), 'utf8')).checkpoint, undefined);
+    assert.equal(after.adapter.ordinary.some(r => r.sessionId === active.childId || r.sessionId === idle.childId), false);
+    return;
+  }
   assert.deepEqual(result.continuation?.children, { expected: 1, resumed: 1, needsReview: 0 },
     `child recovery: ${JSON.stringify(result.continuation)}, native sends=${sent.length}`);
   assert.equal(sent.length, 1);

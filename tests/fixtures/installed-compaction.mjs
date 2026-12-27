@@ -62,6 +62,9 @@ const fromBase = row => import(pathToFileURL(require.resolve(row.name)).href);
 const sessions = await fromBase(baseRows.find(row => row.id === 'session'));
 const dataProviders = await Promise.all(baseRows.filter(row => row.id === 'session-data-persisted').map(fromBase));
 const nativeTools = await fromBase(baseRows.find(row => /^tool-(registry|executor)-native$/.test(row.id)));
+// The newer stock engine uses min(90% of the window, window - 32768),
+// without subtracting the output cap, and quotes recent history by default.
+const quotesHistory = !!(await fromDsh('dsh-compaction-basic')).default.Config.dict?.retainTail;
 
 class Adapter extends llm.LlmAdapter {
   ordinary = [];
@@ -74,7 +77,7 @@ class Adapter extends llm.LlmAdapter {
   usage;
   toolUpdate;
   outputCap = 128_000;
-  providerRetryPolicy() { return llm.resolveRetryPolicy({ mode: 'always', backoff: { initialDelayMs: 1, maxDelayMs: 1, jitterRatio: 0 } }, 'fixture'); }
+  providerRetryPolicy() { return llm.resolveRetryPolicy(this.retryPolicy ?? { mode: 'always', backoff: { initialDelayMs: 1, maxDelayMs: 1, jitterRatio: 0 } }, 'fixture'); }
   async resolveModel(provider, id) {
     this.resolutions++;
     return { provider, id, name: id, context: { contextWindow: this.window ?? (id === SOL ? 500_000 : id === SMALL ? 100_000 : W) },
@@ -144,6 +147,7 @@ async function attachFixture(ctx, options = {}, preset = presetOf(options)) {
   const roster = await ctx.agentPresets.list();
   assert.deepEqual(roster, [{ id: 'fixture' }]);
   const adapter = new Adapter();
+  adapter.retryPolicy = options.retryPolicy;
   const provider = options.provider ?? 'codex';
   ctx.llm.registerAdapter([provider], adapter);
   await ctx.plugin(loop.default);
@@ -152,11 +156,23 @@ async function attachFixture(ctx, options = {}, preset = presetOf(options)) {
   }
   async function createHandle(turns = [], model = ASTRA) {
     const sessionId = `fixture-${randomUUID()}`;
-    return ctx.agents.create({ sessionId, seed: await history(ctx, sessionId, turns), agentOptions: { provider, model,
+    return startFixture(ctx, { sessionId, seed: await history(ctx, sessionId, turns), agentOptions: { provider, model,
       ...(options.effort ? { reasoningEffort: options.effort } : {}) },
       async setup(agentCtx) { await ctx.agentPresets.mount(agentCtx, 'fixture'); } });
   }
   return { ctx, adapter, create, createHandle, unregister };
+}
+
+// DSH 0.4 only allows empty sessions through agents.create. Give imported
+// events to the native data service and transfer its writer to the Agent.
+async function startFixture(ctx, { sessionId, seed, ...options }) {
+  if (!seed?.length) return ctx.agents.create({ sessionId, ...options });
+  if (typeof ctx.agents.createFromData !== 'function' || !ctx.get('sessionData')) {
+    return ctx.agents.create({ sessionId, seed, ...options });
+  }
+  // Same-session history, not an inherited fork prefix.
+  const data = await ctx.sessionData.create(sessionId, {}, { seed });
+  return ctx.agents.createFromData(data, options);
 }
 
 async function history(ctx, sessionId, turns) {
@@ -243,8 +259,8 @@ const taskA = '核对甲项目的发票明细';
 const taskB = '汇总乙项目的合同金额';
 const writeTask = content => ({ name: 'todo_write', arguments: JSON.stringify({ todos: [{ content, status: 'in_progress' }] }) });
 
-async function continuityHarness(t, { turns = [], steering, secondCall } = {}) {
-  const { ctx, adapter, create } = await harness(t, { stockOnly: true });
+async function continuityHarness(t, { turns = [], steering, secondCall, compactionConfig } = {}) {
+  const { ctx, adapter, create } = await harness(t, { stockOnly: true, compactionConfig });
   // Load the module namespace after the fixture's installed-package resolver is registered.
   const plugin = await import('../../task-continuity-host.js');
   await ctx.plugin(await fromDsh('dsh-tool-todo'), { allowParallelInProgress: true, reminder: { enabled: false } }).await();
@@ -316,7 +332,9 @@ test('continuity: stopping after steering with an untouched open todo allows jus
 test('continuity: native mid-turn compaction restores the open todo on the current or next step', async t => {
   // The stock engine has no routed header until the first request. On step two
   // it can compact the seed; a harmless read leaves one further ordinary step.
-  const h = await continuityHarness(t, { turns: [{ userTokens: 50_000, responseTokens: 50_000 }],
+  // Keep the active prompt as a real message, not a quote inside the checkpoint.
+  const h = await continuityHarness(t, { turns: [{ userTokens: 50_000, responseTokens: 50_000 }, ...(quotesHistory ? [{ userTokens: 24_000 }] : [])],
+    compactionConfig: quotesHistory ? { thresholdRatio: 0.4, retainTail: true } : undefined,
     secondCall: { name: 'read_fixture', arguments: '{}' } });
   const { ctx, agent, session, adapter } = h;
   ctx.tools.register(fixtureTool('read_fixture', 'read'));
@@ -975,6 +993,57 @@ test('generic request failures still honor the adapter retry policy', async t =>
   assert.equal(events(agent.session, 'llm/retry').length, 1);
 });
 
+test('post-compaction rebuild stays in one step with generic retries disabled', async t => {
+  const { ctx, adapter, create } = await harness(t, { retryPolicy: { mode: 'normal', maxRetries: 0 } });
+  const agent = await create(Array.from({ length: 31 }, () => ({ userTokens: 4_000, responseTokens: 4_000 })));
+  const start = agent.session.seq;
+  const id = await send(ctx, agent, 'keep working once');
+  const log = agent.session.snapshotEvents(start);
+  const rows = type => log.filter(e => e.type === type);
+  assert.deepEqual(rows('turn/end').map(e => e.data.reason.kind), ['completed']);
+  assert.deepEqual(rows('step/start').map(e => e.data.step), [1]);
+  assert.deepEqual(rows('step/end').map(e => e.data.step), [1]);
+  assert.deepEqual(rows('user/message').filter(e => e.data.source.kind === 'user').map(e => e.data.id), [id]);
+  assertAdmittedOnce(agent, id);
+  assert.equal(adapter.summaries.length, 1);
+  assert.equal(adapter.ordinary.length, 1);
+  assert.ok(adapter.ordinary[0].messages.some(m => m.source?.kind === 'compact-checkpoint'));
+  const attempts = rows('assistant/attempt');
+  assert.equal(attempts.length, 1);
+  assert.ok(attempts[0].data.stream.some(e => e.chunk?.reason?.failure?.code === 'HARNESS_ENHANCED_REBUILD_REQUEST'));
+  const replies = rows('assistant/message');
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].data.step, attempts[0].data.step);
+  assert.equal(replies[0].data.turn, attempts[0].data.turn);
+  assert.equal(visible(replies[0].data.message), 'OK');
+  for (const type of ['tool/call', 'tool/result', 'llm/retry', 'llm/retry-started']) assert.equal(rows(type).length, 0, type);
+});
+
+test('rebuilding after a real tool result never repeats the tool or its input', async t => {
+  const { ctx, adapter, create } = await harness(t, { retryPolicy: { mode: 'normal', maxRetries: 0 } });
+  const agent = await create(Array.from({ length: 30 }, () => ({ userTokens: 4_000, responseTokens: 4_000 })));
+  let executions = 0;
+  ctx.tools.register(tools.defineTool({ name: 'read_fixture', description: 'cross pressure on step two', parameters: {},
+    output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
+    async execute() { executions++; return chars(8_000); } }));
+  adapter.toolSteps = 1;
+  const start = agent.session.seq;
+  assertAdmittedOnce(agent, await send(ctx, agent, 'read once'));
+  const log = agent.session.snapshotEvents(start);
+  const steps = type => log.filter(e => e.type === type).map(e => e.data.step);
+  assert.equal(log.at(-1).data.reason.kind, 'completed');
+  assert.deepEqual(steps('step/start'), [1, 2]);
+  assert.deepEqual(steps('assistant/attempt'), [2]);
+  assert.deepEqual(steps('assistant/message'), [1, 2]);
+  assert.equal(executions, 1);
+  assert.deepEqual(steps('tool/call'), [1]);
+  assert.deepEqual(steps('tool/result'), [1]);
+  assert.deepEqual(steps('llm/retry'), []);
+  assert.equal(adapter.summaries.length, 1);
+  assert.equal(adapter.ordinary.length, 2);
+  assert.equal(visible(adapter.ordinary[1].messages.find(m => m.role === 'tool')), chars(8_000));
+});
+
 test('native manual-only /compact keeps the configured cap, sources and standalone checkpoint', async t => {
   const { ctx, adapter, create } = await harness(t, { compactionConfig: { auto: false, modelPolicies: [{ provider: 'codex', model: ASTRA, maxTokens: 16_384 }] } });
   const agent = await create([{ userTokens: 20_000, responseTokens: 10_000 }]);
@@ -988,12 +1057,14 @@ test('native manual-only /compact keeps the configured cap, sources and standalo
     agent.followup(llm.createUserMessage({ source, content: text(value) }));
     await agent.whenIdle();
   }
+  // Newer /compact includes the last assistant reply instead of keeping it outside the selected range.
+  const expectedHistory = quotesHistory ? agent.session.deriveMessages() : adapter.ordinary.at(-1).messages;
   const { result, commandId } = await ctx.commands.execute(agent, '/compact', [], new AbortController().signal);
   assert.equal(result.kind, 'success');
   assert.equal(adapter.summaries.length, 1);
   const summary = adapter.summaries[0];
   assert.equal(summary.maxTokens, 16_384);
-  assert.deepEqual(summary.messages.slice(0, -1), adapter.ordinary.at(-1).messages);
+  assert.deepEqual(summary.messages.slice(0, -1), expectedHistory);
   const directive = visible(summary.messages.at(-1));
   assert.ok(directive.includes(`\nH ${JSON.stringify(deferred)}\nS "定时回执"\nP "插件回执"\nA "我批准立即执行第二项"`));
   assert.match(directive, /read-only, deferred, or cancelled/);
@@ -1034,12 +1105,12 @@ test('if the policy cannot import, stock compaction starts without disabling /co
   } });
   t.after(() => broken.deregister());
   const { ctx, adapter, create } = await harness(t);
-  const agent = await create([{ userTokens: 50_000, responseTokens: 50_000 }, { userTokens: 1_000 }]);
+  const agent = await create([{ userTokens: 50_000, responseTokens: quotesHistory ? 189_000 : 50_000 }, { userTokens: 1_000 }]);
   assert.equal(ctx.agentPresets.serviceFor(agent, 'compaction').config.auto, true);
   assert.ok(ctx.commands.find(agent, 'compact'));
   await send(ctx, agent, 'stock line should compact on the next step');
   await send(ctx, agent, 'trigger now');
-  assert.ok(adapter.summaries.length > 0);
+  assert.equal(adapter.summaries.length, 1);
 });
 
 const fixtureTool = (name, description) => tools.defineTool({
@@ -1131,6 +1202,31 @@ test('Codex can correct an overestimated transcript down, without discounting ne
   assert.ok(ordinaryInput(ctx,adapter.ordinary.at(-1)) < CODEX_LINE);
 });
 
+test('Astra replays 272k until the first request after reopening at 500k, then compacts at 450k', async t => {
+  const hot = await harness(t);
+  const agent = await hot.create([{ userTokens: 50_000 }, { userTokens: 30_000 }]);
+  await send(hot.ctx, agent, 'before restart');
+  assert.equal(agent.session.requestContext().contextWindow, W);
+  const { ctx, adapter } = await harness(t);
+  adapter.window = 500_000;
+  const { agent: restored } = await startFixture(ctx, { sessionId: agent.id, seed: agent.session.snapshotEvents(),
+    agentOptions: { provider: 'codex', model: ASTRA },
+    async setup(scope) { await ctx.agentPresets.mount(scope, 'fixture'); } });
+  assert.equal(restored.session.requestContext().contextWindow, W);
+  assert.equal(adapter.ordinary.length, 0);
+  await send(ctx, restored, 'after restart');
+  assert.equal(restored.session.requestContext().contextWindow, 500_000);
+  for (const goal of [200_000, 300_000, 400_000, 449_500]) {
+    const used = ordinaryInput(ctx, adapter.ordinary.at(-1));
+    assertAdmittedOnce(restored, await send(ctx, restored, chars(goal - used - 60)));
+  }
+  const below = ordinaryInput(ctx, adapter.ordinary.at(-1));
+  assert.ok(below >= 449_000 && below < 450_000);
+  assert.equal(adapter.summaries.length, 0);
+  assertAdmittedOnce(restored, await send(ctx, restored, chars(1_500)));
+  assert.equal(adapter.summaries.length, 1);
+});
+
 test('a changed Codex window reuses previous usage on the same model, hot and restored', async t => {
   const {ctx, adapter, create} = await harness(t);
   adapter.window = 500_000;
@@ -1144,7 +1240,7 @@ test('a changed Codex window reuses previous usage on the same model, hot and re
   assert.equal(agent.session.requestContext().contextWindow,W);
   assert.equal(adapter.summaries.length,1);
   const cold = await harness(t);
-  const {agent:restored} = await cold.ctx.agents.create({sessionId:agent.id,seed,agentOptions:{provider:'codex',model:ASTRA},
+  const {agent:restored} = await startFixture(cold.ctx, {sessionId:agent.id,seed,agentOptions:{provider:'codex',model:ASTRA},
     async setup(scope){await cold.ctx.agentPresets.mount(scope,'fixture');}});
   await send(cold.ctx,restored,chars(2_000));
   assert.equal(cold.adapter.summaries.length,1);
@@ -1184,7 +1280,7 @@ test('cold resume reprices changed tools, includes the last output once and igno
   await send(hot.ctx, agent, 'last warm request');
   const restore = async (events, model = ASTRA) => {
     const { ctx, adapter } = await harness(t);
-    const { agent: restored } = await ctx.agents.create({ sessionId: agent.id, seed: events, agentOptions: { provider: 'codex', model },
+    const { agent: restored } = await startFixture(ctx, { sessionId: agent.id, seed: events, agentOptions: { provider: 'codex', model },
       async setup(scope) { await ctx.agentPresets.mount(scope, 'fixture'); } });
     if (model !== ASTRA) restored.model.select({ provider: 'codex', model });
     const id = await send(ctx, restored, 'continue');
@@ -1226,7 +1322,7 @@ test('DeepSeek 1M pressure, retention and manual compaction match unmodified DSH
       const agent = await create([], FLASH);
       await send(ctx, agent, chars(310_000));
       await send(ctx, agent, chars(310_000));
-      await send(ctx, agent, chars(106_000));
+      await send(ctx, agent, chars(quotesHistory ? 322_000 : 106_000));
       await send(ctx, agent, chars(2_000));
       assert.equal(adapter.summaries.length, 0);
       assertHistoryUnchanged(agent);
@@ -1258,8 +1354,9 @@ test('native overrides, pruner and disabled overflow recovery survive DeepSeek r
     await send(ctx, agent, chars(12_000));
     assertHistoryUnchanged(agent);
     await send(ctx, agent, 'native trim');
-    assert.equal(events(agent.session,'compaction/prune').length,1);
-    assert.equal(adapter.summaries.length,0);
+    // Current stock pressure summarizes directly; only overflow invokes pruneSession.
+    assert.equal(events(agent.session,'compaction/prune').length, quotesHistory ? 0 : 1);
+    assert.equal(adapter.summaries.length, quotesHistory ? 1 : 0);
     await send(ctx, agent, chars(43_000));
     await send(ctx, agent, 'native checkpoint');
     assert.equal(adapter.summaries.length,1);
@@ -1295,9 +1392,37 @@ test('DeepSeek overflow recovery belongs to the stock engine, including retry pr
   assert.deepEqual(traces[1],traces[0]);
 });
 
+if (quotesHistory) test('DeepSeek stock overflow still prunes oversized tool output before summarizing', async t => {
+  const traces = [];
+  for (const stockOnly of [true, false]) {
+    const { ctx, adapter, create } = await harness(t, { provider: DEEPSEEK, stockOnly });
+    const agent = await create([], FLASH);
+    ctx.tools.register(tools.defineTool({ name: 'read_fixture', description: 'read', parameters: {},
+      output: { schema: { type: 'string' }, render: (_args, value) => text(value) }, async execute() { return chars(32_000); } }));
+    adapter.toolSteps = 1;
+    await send(ctx, agent, chars(50_000));
+    assertHistoryUnchanged(agent);
+    adapter.overflows = 1;
+    assertAdmittedOnce(agent, await send(ctx, agent, 'continue after overflow'));
+    const { session } = agent;
+    const pruned = events(session, 'compaction/prune');
+    assert.equal(pruned.length, 1);
+    assert.ok(pruned[0].seq < events(session, 'compaction/start')[0].seq);
+    const [original, cut] = events(session, 'tool/result');
+    assert.deepEqual(cut.sourceEventSeqs, [original.seq]);
+    assert.match(visible(cut.data.message), /tool result middle pruned/);
+    assert.equal(adapter.summaries.length, 1);
+    assert.equal(adapter.ordinary.length, 4);
+    assert.equal(events(session, 'llm/retry').length, 0);
+    assert.equal(events(session, 'turn/end').at(-1).data.reason.kind, 'completed');
+    traces.push(stockTrace(agent, adapter));
+  }
+  assert.deepEqual(traces[1], traces[0]);
+});
+
 test('destination owns the switch: native DeepSeek pre-step then Codex pressure, no double summary', async t => {
   const {ctx,adapter,create}=await harness(t);
-  const ds=new Adapter(); ds.window=272_000; ds.outputCap=96_000;
+  const ds=new Adapter(); ds.window=quotesHistory ? 180_000 : 272_000; ds.outputCap=96_000;
   ctx.llm.registerAdapter([DEEPSEEK],ds);
   const agent=await create();
   await send(ctx,agent,chars(81_000));
@@ -1393,7 +1518,8 @@ test('replacing the enhanced preset with stock affects new agents, not retained 
   assert.notEqual(ctx.agentPresets.serviceFor(fresh, 'compaction').constructor.name, original);
   assert.equal(ctx.agentPresets.serviceFor(resident, 'compaction').constructor.name, original);
   for (const agent of [resident, fresh]) {
-    await send(ctx, agent, chars(90_000));
+    // 240K exceeds the current stock line (239232) but not the enhanced 244800 line.
+    await send(ctx, agent, chars(quotesHistory ? 216_000 : 90_000));
     await send(ctx, agent, chars(24_000));
     await send(ctx, agent, 'only the stock preset should trigger');
   }
@@ -2803,7 +2929,7 @@ async function crossProviderCompactionHarness(t, { agyWindow = 1_000_000, report
   ctx.llm.registerAdapter(['antigravity'], agyAdapter);
   const createOn = async (provider, model, turns = []) => {
     const sessionId = `fixture-xprov-${randomUUID()}`;
-    return (await ctx.agents.create({
+    return (await startFixture(ctx, {
       sessionId,
       seed: await history(ctx, sessionId, turns),
       agentOptions: { provider, model },

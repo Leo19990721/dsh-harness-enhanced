@@ -250,6 +250,7 @@ test('registers all 7 tools with strict schemas, untrusted-data notice, and JSON
     'local_interrupt_session',
     'local_get_operation',
   ]);
+  assert.match(registered.find(t => t.name === 'local_create_session').description, /explicitly requested.*not a child agent.*subagent.*send_message/);
   for (const tool of registered) {
     assert.equal(tool.parameters.type, 'object');
     assert.equal(tool.parameters.additionalProperties, false);
@@ -257,6 +258,20 @@ test('registers all 7 tools with strict schemas, untrusted-data notice, and JSON
     const rendered = tool.output.render({}, { ok: true });
     assert.deepEqual(rendered, [{ type: 'text', text: '{"ok":true}' }]);
   }
+});
+
+test('workspace directories follow the registered default environment on newer Hosts', async () => {
+  const h = createHarness();
+  const agent = h.addAgent(makeAgent('owner', { cwd: 'D:\\project' }), { title: 'Owner' });
+  const registry = h.ctx.get('workspaceRegistry');
+  registry.list = () => [{ id: 'w', title: 'Project', defaultEnvironmentId: 'e', sessionIds: [] }];
+  registry.environments = { mainDirectory(id) { assert.equal(id, 'e'); return 'D:\\project'; } };
+  const result = await h.runtime.executeListSessions({}, { agent, signal: new AbortController().signal });
+  assert.equal(result.workspaces[0].path, 'D:\\project');
+  assert.equal(result.workspaces[0].isCurrentWorkspace, true);
+  registry.list = () => ['a','b'].map(id => ({ id, title: id, defaultEnvironmentId: 'e', sessionIds: [] }));
+  const ambiguous = await h.runtime.executeListSessions({}, { agent, signal: new AbortController().signal });
+  assert.equal(ambiguous.workspaces.some(w => w.isCurrentWorkspace), false);
 });
 
 test('local_list_sessions lists workspaces and filters workspace sessions cleanly', async () => {

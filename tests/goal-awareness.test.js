@@ -85,6 +85,7 @@ test('goal context preserves the data and describes allowed controls', () => {
   assert.match(text(), /action: "resume" to rearm automatic continuation/);
   setGoal({ ...goal, phase: 'paused', activation: 'disarmed' });
   assert.match(text(), /the owner can click Resume in the goal bar or use \/goal resume/);
+  assert.match(text(), /Ordinary messages and child reports do not restart automatic rounds/);
   assert.doesNotMatch(text(), /action: "resume"/);
   hideUpdate();
   assert.match(text(), /preset does not provide update_goal/);

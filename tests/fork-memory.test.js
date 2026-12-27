@@ -109,6 +109,7 @@ test('a focused handoff is optional; long history retains both tools', async () 
   assert.equal(await execute({agent,name:'subagent_fork'},()=>42),42);
   agent.session.seq = 5; available = true;
   assert.match(text({ agent }), /proactively delegate/);
+  assert.match(text({ agent }), /named children.*send_message.*Separate root sessions/);
   agent.session.header = header;
   assert.equal(text({ agent }), '');
 });

@@ -498,10 +498,12 @@ export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionA
     }
   });
 
-  ctx.on('agent/request-error', async ({ signal, failure }, next) => {
+  // Older loops report failed attempts separately. Newer ones dispatch a
+  // single finish waterfall for both successful and failed attempts.
+  async function recover({ signal, agent, turn, step }, failure, next) {
     const record = active.get(signal);
-    if (!record || signal.aborted) return next();
-    if (record.localCode === failure.code) {
+    if (!record || signal.aborted || !failure?.code || record.agent !== agent || record.turn !== turn || record.step !== step) return next();
+    if (record.dispatched === false && record.localCode === failure.code) {
       record.localCode = undefined;
       return failure.code === REBUILD ? { kind: 'retry' } : undefined;
     }
@@ -525,5 +527,8 @@ export function installCompaction(ctx, { engine, llmApi, sessionApi, compactionA
     if (outcome && outcome !== 'changed') {
       throw llmApi.LlmError.fromFailure({ ...failure, message: `${failure.message}\n${outcome}` });
     }
-  }, { prepend: true });
+  }
+  ctx.on('agent/request-error', (payload, next) => recover(payload, payload.failure, next), { prepend: true });
+  ctx.on('agent/request-finish', (payload, next) => payload.reason?.kind === 'error'
+    ? recover(payload, payload.reason.failure, next) : next(), { prepend: true });
 }

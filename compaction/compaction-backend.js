@@ -57,9 +57,14 @@ export const inject = ['llm', 'sessions', 'tokenMeter', 'agents'];
 function nativeScope(scope, owns, running) {
   return scope.extend({
     on(event, listener, options) {
-      if (event !== 'agent/pre-step' && event !== 'agent/request-error') return scope.on(event, listener, options);
+      if (!['agent/pre-step', 'agent/request-error', 'agent/request-finish'].includes(event)) return scope.on(event, listener, options);
       return scope.on(event, async function (payload, next) {
         const { agent, modelSelection } = payload;
+        // The stock engine also owns the lowered-output-cap retry. It isn't
+        // an overflow error and must keep its native beforeResend callback.
+        if (event === 'agent/request-finish' && !['error', 'aborted'].includes(payload.reason?.kind)) {
+          return listener.call(this, payload, next);
+        }
         const route = event === 'agent/pre-step' ? modelSelection : agent.session.requestHeader()?.config;
         if (!owns(route)) return next();
         running.add(agent.session);
@@ -124,7 +129,13 @@ export async function apply(ctx, { enhanced = true, ...config } = {}) {
       // model, retention and retry counts. The isolated engine has no hooks.
       manual = ctx.plugin(RoutedCompaction, config);
       await manual;
-      backend = ctx.isolate('compaction').plugin(GovernedCompaction, { auto: false, maxTokens: SUMMARY_CAP });
+      // Our cut already retains the actual tail. Quoting it a second time
+      // can inflate a checkpoint until the next pass summarizes it again.
+      const defaults = manual.ctx.get('compaction').config;
+      const isolated = { auto: false, maxTokens: SUMMARY_CAP };
+      if ('quoteTokens' in defaults) isolated.quoteTokens = 0;
+      if ('maxSummaryOmissions' in defaults) isolated.maxSummaryOmissions = 0;
+      backend = ctx.isolate('compaction').plugin(GovernedCompaction, isolated);
       await backend;
       const engine = backend.ctx.get('compaction');
       const nativeEngine = manual.ctx.get('compaction');

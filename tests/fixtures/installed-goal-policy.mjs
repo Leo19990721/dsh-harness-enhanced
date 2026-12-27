@@ -356,7 +356,7 @@ test('installed goal awareness follows the declared Native or PTC tools at assem
         const assembly = await h.ctx.systemPrompt.assemble(context);
         if (modern && preset === 'ptc') {
           const sdk = assembly.sections.find(section => section.name === 'tools:sdk').text;
-          assert.equal(/^  update_goal:/mu.test(sdk), allowed);
+          assert.equal(/^(?:  update_goal:|tools\.update_goal: \(args: )/mu.test(sdk), allowed);
         }
         // AgentLoop passes the running agent and its signal again, but not
         // the ToolStep during request admission (including retry/compaction).

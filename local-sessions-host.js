@@ -421,6 +421,10 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
     return { agent, rootAgent, callerRootId, isSubagent };
   }
 
+  function mainDirectory(ws) {
+    return ws.path ?? get('workspaceRegistry')?.environments?.mainDirectory(ws.defaultEnvironmentId) ?? '';
+  }
+
   function findCallerWorkspaceId(workspaces, caller) {
     for (const ws of workspaces) {
       if (Array.isArray(ws.sessionIds) && (ws.sessionIds.includes(caller.callerRootId) || ws.sessionIds.includes(caller.agent.id))) {
@@ -430,9 +434,8 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
     const cwd = caller.rootAgent?.session?.header?.cwd ?? caller.agent?.session?.header?.cwd;
     if (typeof cwd === 'string' && cwd.length > 0) {
       const normalizedCwd = normalizePathForCompare(cwd);
-      for (const ws of workspaces) {
-        if (normalizePathForCompare(ws.path) === normalizedCwd) return ws.id;
-      }
+      const matches = workspaces.filter(ws => normalizePathForCompare(mainDirectory(ws)) === normalizedCwd);
+      if (matches.length === 1) return matches[0].id;
     }
     return undefined;
   }
@@ -659,7 +662,7 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
         }
         return {
           workspaceId: ws.id,
-          path: ws.path,
+          path: mainDirectory(ws),
           title: ws.title,
           sessionCount,
           isCurrentWorkspace: ws.id === callerWorkspaceId,
@@ -1218,7 +1221,7 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
     },
     {
       name: 'local_create_session',
-      description: `Create a new root session inside an existing local workspace (root sessions only, requires approval unless danger-full-access, idempotent by operationId). ${UNTRUSTED_DATA_NOTICE}`,
+      description: `Create a separate top-level sidebar conversation only when explicitly requested, not a child agent. For delegation use subagent; resume an existing child with send_message. Existing local workspace, root callers only, requires approval unless danger-full-access, idempotent by operationId. ${UNTRUSTED_DATA_NOTICE}`,
       parameters: {
         type: 'object',
         properties: {

@@ -10,11 +10,14 @@ export const inject = ['sessionProjections', 'tools'];
 // compaction, hot replacement and a cold replay of the same session.
 const initial = (cut = 0) => ({ cut, turn: 0, plan: -1, latest: -1, previous: -1, owners: 0,
   excluded: false, returning: false, written: false, interrupted: false,
-  compacted: false, checked: false, answered: false, waiting: false });
+  compacted: false, checked: false, answered: false, waiting: false,
+  multi: false, carried: false, child: -1, other: -1, reviewStep: -1, step: 0, reviewed: false,
+  isolated: false, carryReceipt: false, firstSender: '', lastChild: -1 });
 const shape = initial();
 function parse(s) {
   if (!s || Object.keys(s).length !== Object.keys(shape).length || Object.entries(shape).some(([k, v]) =>
-    typeof v === 'boolean' ? typeof s[k] !== 'boolean' : !Number.isSafeInteger(s[k]) || s[k] < v)) {
+    typeof v === 'boolean' ? typeof s[k] !== 'boolean' : typeof v === 'string' ? typeof s[k] !== 'string' || s[k].length > 128
+      : !Number.isSafeInteger(s[k]) || s[k] < v)) {
     throw new TypeError('Invalid continuity checkpoint');
   }
   return s;
@@ -27,34 +30,51 @@ const exclude = m => isForeignSource(m.source) || (m.source?.kind === 'user' && 
 const isOpen = item => item?.status === 'in_progress' || item?.status === 'pending';
 const active = s => !s.excluded && (s.owners > 0 || s.returning);
 const CHECK = 'Rechecking interrupted work · turn ';
+const LANES = 'Checking parallel work';
+const childReceipt = source => ['agent-message', 'subagent-settled'].includes(source?.kind)
+  && typeof source.senderSessionId === 'string' && /^[\w-]{1,128}$/.test(source.senderSessionId) && !isForeignSource(source);
 const closing = m => isContinuityNotice(m.source) && m.source.summary?.startsWith(CHECK);
 
 function fold(s, { type, data, seq, surfaceOp }) {
   if (seq < s.cut) return s;
-  if (type === 'turn/start') return { ...initial(s.cut), turn: data.turn, plan: s.plan };
+  if (type === 'turn/start') return { ...initial(s.cut), turn: data.turn, plan: s.plan, multi: s.multi, carried: s.carried,
+    isolated: s.isolated, child: s.child, firstSender: s.firstSender, other: s.other, carryReceipt: s.carryReceipt };
   if (!s.turn) return s;
   if (type === 'turn/end') {
-    // The next direct prompt gets at most one historical cross-check. An
-    // unrelated exchange without a new list must not revive it forever.
-    const expire = (s.owners && !s.written) || data.reason?.reason?.kind === 'user';
-    return { ...initial(s.cut), plan: expire ? -1 : s.plan };
+    // A multi-lane plan tolerates one intervening exchange without a write.
+    const skipped = s.owners > 0 && !s.written;
+    const expire = (skipped && (!s.multi || s.carried)) || data.reason?.reason?.kind === 'user';
+    const isolated = s.excluded || s.isolated || data.reason?.reason?.kind === 'user';
+    const keep = !isolated && s.child >= 0 && !s.carryReceipt && !s.reviewed;
+    return { ...initial(s.cut), plan: expire ? -1 : s.plan, multi: !expire && s.multi,
+      isolated, child: keep ? s.child : -1, other: keep ? s.other : -1, firstSender: keep ? s.firstSender : '',
+      carryReceipt: keep, carried: !expire && (skipped || s.carried) };
   }
+  if (type === 'step/start') return { ...s, step: s.step + 1 };
   if (type === 'user/message' && surfaceOp === 'append') {
     const source = data.source;
     if (exclude(data)) return { ...s, excluded: true };
-    if (isDirectOwnerInput(source)) return { ...s, owners: s.owners + 1, waiting: false,
+    if (isDirectOwnerInput(source)) return { ...s, owners: s.owners + 1, waiting: false, isolated: false,
       interrupted: s.interrupted || (s.owners > 0 && s.written && s.plan >= 0) };
+    if (s.isolated && receipt(source?.kind)) return s;
+    if (childReceipt(source)) return { ...s, returning: true, child: s.child < 0 ? seq : s.child,
+      firstSender: s.firstSender || source.senderSessionId, lastChild: seq,
+      other: s.other < 0 && s.firstSender && s.firstSender !== source.senderSessionId ? seq : s.other,
+      reviewStep: s.reviewStep < 0 ? s.step + 5 : s.reviewStep };
     if (receipt(source?.kind) && (s.owners || s.plan >= 0)) return { ...s, returning: true };
     if (isContinuityNotice(source)) return { ...s, previous: -1, compacted: false,
+      reviewed: s.reviewed || source.summary === LANES,
       checked: s.checked || closing(data) };
   }
   if (!active(s)) return s;
   if (type === 'todo/write' && Array.isArray(data.todos)) {
-    // A legitimate clear wins. Compare only plans written in this very turn.
+    // Compare the first replacement too when it may have collapsed several
+    // live workstreams. An explicit clear still wins over historical labels.
     const open = data.todos.some(isOpen);
     const previous = s.previous >= 0 ? s.previous : s.plan;
-    return { ...s, plan: open ? seq : -1, latest: seq, previous: s.written && data.todos.length ? previous : -1,
-      written: true, interrupted: false };
+    return { ...s, plan: open ? seq : -1, latest: seq, previous: (s.written || s.multi) && data.todos.length ? previous : -1,
+      multi: data.todos.filter(isOpen).length > 1, carried: false,
+      ...(!open ? { child: -1, other: -1, firstSender: '', lastChild: -1, reviewStep: -1 } : {}), written: true, interrupted: false };
   }
   if (type === 'compaction/summary') return { ...s, compacted: true };
   if (type === 'assistant/message') {
@@ -71,7 +91,7 @@ function fold(s, { type, data, seq, surfaceOp }) {
 }
 
 export const projection = {
-  key: 'harnessTaskContinuity', stateVersion: 1, stateSchema: makeSchema(parse),
+  key: 'harnessTaskContinuity', stateVersion: 2, stateSchema: makeSchema(parse),
   init: (_, cut) => initial(cut), apply: fold,
 };
 
@@ -114,22 +134,32 @@ function reminder(create, tools, agent, s, messages) {
   const sources = messages.map(m => m.source);
   if (s.excluded || messages.some(exclude) || sources.some(isContinuityNotice)) return;
   const incoming = sources.filter(isDirectOwnerInput).length;
+  if (s.isolated && !incoming) return;
   const steering = incoming && (s.owners + incoming > 1 || s.returning);
   const returning = sources.some(x => receipt(x?.kind));
+  const latest = s.lastChild >= 0 ? agent.session.eventAt(s.lastChild)?.data?.source?.senderSessionId : undefined;
+  const child = sources.some(childReceipt);
+  const distinct = s.other >= 0;
+  // Reconcile at an already scheduled step. Never wake a paused goal, create
+  // another turn, or assume a child's successful execution proves delivery.
+  const due = !s.reviewed && s.reviewStep >= 0 && s.step >= s.reviewStep && (s.multi || distinct);
   if (!(active(s) || incoming || returning)) return;
   const history = !s.written && s.plan >= 0;
-  if (!steering && !(history && incoming) && !returning && !s.compacted && s.previous < 0) return;
+  if (child && !incoming && !due && !s.compacted && s.previous < 0 && s.reviewStep >= 0
+    && sources.filter(childReceipt).every(source => source.senderSessionId === latest)) return;
+  if (!steering && !(history && incoming) && !returning && !due && !s.compacted && s.previous < 0) return;
   const current = rows(agent.session, s.plan);
   const prior = rows(agent.session, s.previous);
   const replacement = s.plan < 0 && prior.length ? rows(agent.session, s.latest) : current;
   const known = new Set(replacement.map(x => x.content));
   const diff = prior.filter(x => isOpen(x) && !known.has(x.content));
-  if (!steering && !diff.length && !(current.length && (incoming || returning || s.compacted))) return;
+  if (!steering && !diff.length && !due && !child && !(current.length && (incoming || returning || s.compacted))) return;
   const show = !sources.some(x => x?.kind === 'todo-reminder');
-  return note(create, diff.length ? 'Reviewing changed tasks' : 'Checking task continuity', [
+  return note(create, due ? LANES : diff.length ? 'Reviewing changed tasks' : 'Checking task continuity', [
     steering && 'Consider all requests together. Add independent work; answer side questions briefly then return to ongoing work. Reprioritize rather than replace unless directed.',
-    steering && tools.get('subagent', agent) && 'When allowed and worthwhile, delegate independent work now, avoid concurrent writes to the same target and keep working locally.',
-    returning && 'Check the actual outcome against earlier commitments; a handoff or notification is not completion. Do not duplicate requests.',
+    steering && tools.get('subagent', agent) && 'When allowed and worthwhile, delegate independent work only after required plan confirmation; avoid concurrent writes to the same target and keep working locally.',
+    returning && 'A handoff or notification is not completion. Verify and report each result promptly; include the overall delivery stage, remaining work and next step. Do not duplicate requests.',
+    (due || child || diff.length || history && s.multi) && 'Check every still-relevant workstream, not just the latest. A stage result is not final acceptance. Continue authorized next steps with the original assignee. If stopping short, tell the user what is done, where and why it stopped, who acts next and any decision needed. One busy agent does not block unrelated work.',
     history && 'Historical plan only: check relevance against the user’s intent before carrying anything forward. Do not bring unrelated work into this reply.',
     diff.length && `Previously open labels absent from the replacement (possibly renamed or withdrawn); reconcile against the conversation:\n${excerpt(diff)}`,
     current.length && show && `Recorded open items at event ${s.plan}:\n${excerpt(current)}`,

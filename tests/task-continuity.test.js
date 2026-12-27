@@ -56,12 +56,72 @@ test('detect dropped open items, not ordinary completion, reordering or explicit
   h.end();h.start(2);assert.equal(await h.prepare(input()),'');
 });
 
+test('first write across turns checks dropped work even after one intervening question, not indefinitely', async () => {
+  const h=fixture();h.start();h.message(input());h.write(open('A'),open('B'),open('C','pending'));h.end();
+  h.start(2);assert.match(await h.prepare(input()),/every still-relevant/);h.end();
+  h.start(3);assert.match(await h.prepare(input()),/Historical plan/);h.write(open('A'));
+  assert.match(await h.prepare(),/absent[\s\S]*"B"[\s\S]*"C"/);assert.equal(await h.prepare(),'');
+  h.write(open('new A'),open('new B'));h.end();
+  for(const turn of [4,5]) {h.start(turn);await h.prepare(input());h.end();}
+  h.start(6);assert.equal(await h.prepare(input()),'');
+});
+
+test('child results reconcile even without a plan and allow one passive review while another child runs', async () => {
+  const h=fixture({services:{subagents:{capacityOf:()=>({running:1})}}});
+  h.start();h.emit('step/start');h.message(input());
+  for(const id of ['first','second']) {
+    const text=await h.prepare(input({kind:'subagent-settled',senderSessionId:id},'sensitive receipt body'));
+    assert.match(text,/each result promptly/);assert.doesNotMatch(text,/sensitive receipt body/);
+  }
+  h.emit('tool/call',{name:'send_message'});
+  for(let i=0;i<4;i++){h.emit('step/start');assert.equal(await h.prepare(),'');}
+  h.emit('step/start');assert.match(await h.prepare(),/who acts next/);
+  const restored=fixture({log:h.events});restored.emit('step/start');assert.equal(await restored.prepare(),'');
+  h.answer();h.stop();assert.equal(h.agent.inbox.nextStep.length,0);
+});
+
+test('distinct child receipts survive a repeated sender and one natural turn boundary without a plan', async()=>{
+  for (const split of [0,1,2]) {
+    const h=fixture();h.start();h.message(input());
+    for(const [i,id] of [...'ABCAA'].entries()) {
+      if(split && i===split){h.end();h.start(2);}
+      const notice=await h.prepare(input({kind:'agent-message',senderSessionId:id}));
+      if(i===4)assert.equal(notice,'');else assert.match(notice,/overall delivery stage/);
+    }
+    for(let i=0;i<5;i++)h.emit('step/start');assert.match(await h.prepare(),/who acts next/);
+    assert.equal(await h.prepare(),'');h.stop();assert.equal(h.agent.inbox.nextStep.length,0);
+  }
+});
+
+test('cleared work, a foreign sender or a manual stop do not revive stale lanes',async()=>{
+  const h=fixture();h.start();h.message(input());h.write(open('A'),open('B'));
+  h.message(input({kind:'agent-message',senderSessionId:'a'}));h.write();
+  for(let i=0;i<7;i++) h.emit('step/start');assert.equal(await h.prepare(),'');
+  h.write(open('A'),open('B'));h.end({kind:'aborted',reason:{kind:'user'}});h.start(2);
+  assert.equal(await h.prepare(input()),'');
+  assert.equal(await h.prepare(input({kind:'subagent-settled',senderSessionId:'x',principal:{kind:'guest'}})),'');
+});
+
+test('a timer, guest, or stop cannot lend an unrelated late child the prior owner plan',async()=>{
+  for(const mode of ['schedule','guest','stop']) {
+    const h=fixture();h.start();h.message(input());h.write(open('A'),open('B'));
+    if(mode!=='stop')h.message(input(mode==='guest'?{...owner,principal:{kind:'guest'}}:{kind:'schedule'}));
+    h.end(mode==='stop'?{kind:'aborted',reason:{kind:'user'}}:undefined);h.start(2);
+    assert.equal(await h.prepare(input({kind:'subagent-settled',senderSessionId:'late'})),'');
+    h.write(open('stray'));assert.equal(await h.prepare(),'');h.end();h.start(3);
+    const notice=await h.prepare(input());assert.doesNotMatch(notice,/stray/);
+    if(mode==='stop') assert.equal(notice,'');else assert.match(notice,/"A"/);
+  }
+});
+
 test('replay restores owner plan once across a timer, a child return and restart but not into an inherited prefix',async()=>{
   const a=fixture();a.start();a.message(input());a.write(open('original'));a.end();
   a.start(2);assert.equal(await a.prepare(input({kind:'schedule'})),'');a.write(open('timer'));a.end();
   for(const kind of ['plugin:harness-restart','subagent-settled','tool-jobs']) {
     const h=fixture({log:a.events});h.start(3);
-    assert.match(await h.prepare(input({kind})),/original/);h.answer();h.stop();assert.equal(h.agent.inbox.nextStep.length,0);
+    assert.equal(await h.prepare(input({kind})),'');h.answer();h.stop();assert.equal(h.agent.inbox.nextStep.length,0);
+    const ordinary=fixture({log:a.events.slice(0,4)});ordinary.start(2);
+    assert.match(await ordinary.prepare(input({kind})),/original/);
   }
   const b=fixture({log:a.events});b.start(3);assert.match(await b.prepare(input()),/original/);
   b.end();b.start(4);assert.equal(await b.prepare(input()),'');

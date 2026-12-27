@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-harness-compaction",
-  "version": "0.1.46",
+  "version": "0.1.49",
   "private": true,
   "type": "module",
   "description": "Context budgets and scoped compaction for DeepSeek Harness presets.",

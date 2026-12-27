@@ -51,8 +51,8 @@ function goalGuidance(phase, activation) {
     return 'This goal is blocked and no longer continues automatically. ' + manage + resume;
   }
   if (phase === 'paused') {
-    return 'This goal is paused. ' + manage
-      + 'To resume a paused goal, the owner can click Resume in the goal bar or use /goal resume.';
+    return 'This goal is paused. Ordinary messages and child reports do not restart automatic rounds. Never try to resume a paused goal with update_goal. Only work on what the owner currently requests. '
+      + 'If the owner wants automatic continuation, explain once: the owner can click Resume in the goal bar or use /goal resume.';
   }
   if (phase === 'active' && activation === 'disarmed') {
     return 'This goal is active but disarmed (for example, after a restart or interruption). '
@@ -119,7 +119,9 @@ export function apply(ctx) {
       ? view.sections.find(section => section.name === 'tools:sdk' && !section.retire)?.text : undefined;
     const args = sdk?.match(/^interface ToolArgsMap \{\n([\s\S]*?)^\}/mu)?.[1];
     const outputs = sdk?.match(/^interface ToolOutputMap \{\n([\s\S]*?)^\}/mu)?.[1];
-    const ptc = Boolean(args && outputs && /^  update_goal:/mu.test(args) && /^  update_goal:/mu.test(outputs));
+    const signature = /^Available `run_code` tool `update_goal`:\n(?:\n[^\n]+\n|\n?)```ts\ntools\.update_goal: \(args: /mu;
+    const ptc = Boolean(args && outputs && /^  update_goal:/mu.test(args) && /^  update_goal:/mu.test(outputs))
+      || signature.test(sdk ?? '');
     admitted.set(context.agent, { step, signal: context.signal, ptc });
     return { ...view, contexts: view.contexts.map(row => row.name === name ? { ...row, text: text(context) } : row) };
   });

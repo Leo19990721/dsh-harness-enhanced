@@ -397,23 +397,33 @@ function teamNotice(h, after, request) {
   return visible(note.data);
 }
 
-test('continuity: Team root rechecks both authorized lanes across three progress questions without assigning work', async t => {
+test('continuity: plain questions and quotations alone add no notice or action', async t => {
+  const {ctx,adapter,create}=await harness(t,{stockOnly:true});
+  await ctx.plugin(await import('../../task-continuity-host.js')).await();
+  const agent=await create([]);
+  const start=agent.session.seq;
+  for(const message of ['进度怎么样？','> 请你统筹\n这是什么意思？','“quoted”','截图只是示意']) {
+    assertAdmittedOnce(agent,await send(ctx,agent,message));
+  }
+  assert.equal(adapter.ordinary.length,4);
+  const tail=agent.session.snapshotEvents(start);
+  assert.ok(!tail.some(e=>e.type==='tool/call'||e.type==='user/message' && e.data.source.kind===continuitySource));
+});
+
+test('continuity: an unchanged plan is presented once and remains available across ordinary turns', async t => {
   const h = await teamContinuity(t);
   const { ctx, agent, session, requests } = h;
-  const lead = requests()[0].messages.find(m => m.source?.kind === continuitySource);
-  assert.ok(lead, 'the explicit 请你统筹 instruction should reach the very first model request');
-  assert.match(visible(lead), /Coordination request:.*approach.*assignee.*verify/i);
+  assert.ok(!requests()[0].messages.some(m => m.source?.kind === continuitySource));
   const before = events(session, 'tool/call').length;
-  for (const question of ['进度怎么样？', '为什么这么慢，合同评审和问答这么难搞吗', '还要多久？']) {
+  for (const [index,question] of ['进度怎么样？', '> quoted text', 'Unrelated question'].entries()) {
     const start = session.seq, count = requests().length;
     const id = await send(ctx, agent, question);
     assertAdmittedOnce(agent, id);
     assert.equal(requests().length, count + 1);
-    const note = teamNotice(h, start, requests()[count]);
-    assert.match(note, /Progress question:.*check existing assignments/i);
-    assert.match(note, /does not authorize new tasks/i);
-    assert.match(note, /Continue previously authorized work/i);
-    for (const task of [taskA, taskB]) assert.ok(note.includes(task), `${question}: missing ${task}`);
+    if (!index) {
+      const note = teamNotice(h, start, requests()[count]);
+      for (const task of [taskA,taskB]) assert.ok(note.includes(task));
+    } else assert.ok(!events(session,'user/message').some(e=>e.seq>=start && e.data.source.kind===continuitySource));
     assert.equal(events(session, 'turn/end').at(-1).data.reason.kind, 'completed');
     assert.equal(agent.inbox.nextTurn.length + agent.inbox.nextStep.length, 0);
   }
@@ -450,31 +460,7 @@ test('continuity: Team readiness does not wake the root; a real child receipt re
   assert.equal(events(session, 'subagent/catalog').length, 1);
 });
 
-test('continuity: Team coordinator gets a delegation check during sustained local work without a blocked tool', async t => {
-  const { ctx, agent, adapter, session, requests } = await teamContinuity(t);
-  const start = session.seq, count = requests().length;
-  let reads = 0;
-  ctx.tools.register(tools.defineTool({ name: 'read', description: 'isolated in-memory read', parameters: {},
-    output: { schema: { type: 'string' }, render: (_args, value) => text(value) },
-    async execute() { return `safe read ${++reads}`; } }));
-  adapter.toolSteps = count + 5;
-  adapter.toolCall = { name: 'read', arguments: '{}' };
-  assertAdmittedOnce(agent, await send(ctx, agent, '你来统筹本次任务，安排分工并验收'));
-  assert.equal(reads, 5);
-  assert.equal(requests().length, count + 6);
-  const log = session.snapshotEvents(start);
-  const checks = log.filter(e => e.type === 'user/message' && e.data.source.kind === continuitySource && /Coordinator check/i.test(visible(e.data)));
-  assert.equal(checks.length, 1);
-  const results = log.filter(e => e.type === 'tool/result');
-  assert.equal(results.length, 5);
-  assert.ok(checks[0].seq > results.at(-1).seq);
-  assert.ok(requests().at(-1).messages.some(m => m.id === checks[0].data.id));
-  assert.match(visible(checks[0].data), /delegat|assign|hand off/i);
-  assert.equal(log.at(-1).data.reason.kind, 'completed');
-  assert.equal(events(session, 'subagent/catalog').length, 0);
-});
-
-test('continuity: Team availability and a discussion of coordination do not put the owner in lead mode', async t => {
+test('continuity: Team availability, quoted input and local tool count do not prompt delegation', async t => {
   const { ctx, agent, session, requests, adapter } = await teamContinuity(t, '请直接核对这两项数据。');
   let reads = 0;
   ctx.tools.register(tools.defineTool({ name: 'read', description: 'fixture read', parameters: {},
@@ -483,11 +469,12 @@ test('continuity: Team availability and a discussion of coordination do not put 
   const count = requests().length;
   adapter.toolSteps = count + 5;
   adapter.toolCall = {name:'read',arguments:'{}'};
-  assertAdmittedOnce(agent, await send(ctx, agent, '我没让你统筹，我说的是如果我说统筹了ai应该怎么做'));
+  assertAdmittedOnce(agent, await send(ctx, agent, '> 你来统筹\n这是什么意思？'));
   assert.equal(reads, 5);
-  for (const e of events(session, 'user/message').filter(e => e.data.source.kind === continuitySource)) {
-    assert.doesNotMatch(visible(e.data), /Coordination request:|Coordinator check:|delegate independent|Team board:/i);
-  }
+  const notes = events(session, 'user/message').filter(e => e.data.source.kind === continuitySource);
+  assert.equal(notes.length,1);
+  assert.match(visible(notes[0].data),/Historical plan/);
+  assert.doesNotMatch(visible(notes[0].data),/Reference context|Coordinator check|Coordination request|Team board/);
   assert.equal(events(session,'subagent/catalog').length,0);
   assert.deepEqual(ctx.agentTeams.listTasks(agent),[]);
 });

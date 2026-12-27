@@ -98,7 +98,7 @@ export function registerDelegation(ctx, lane={}) {
   return ctx.inject(['tools', 'systemPrompt'], scope => {
     const tools = scope.get('tools');
     if (typeof tools?.registered !== 'function') return;
-    const routine = 'Default to doing the work yourself. Only adopt a coordinator role when the owner explicitly puts you in charge of coordinating this assignment. Discussing coordination, examples, screenshots, available Team tools and past delegation do not assign that role. When assigned, stay responsive: understand and relay the user’s requirements, delegate implementation to the assigned agents, track each deliverable, spot-check results and send rework back to the responsible agent. For ordinary tasks, use focused help only where it adds value. Keep one writer per target; verify results before delivery. Skip trivial splits and respect cost, capacity and user preferences.';
+    const routine = 'Default to direct execution. When explicitly asked to coordinate, delegate execution, relay changes and verify each result against the request. Keep one writer per target and respect cost, capacity and user preferences.';
     const brief = 'For independent work use subagent with a self-contained task. For a focused handoff include only relevant decisions, constraints, source locations and acceptance checks. Use subagent_fork when the child needs inherited history.';
     scope.get('systemPrompt').context({ name:'harness-enhanced:long-history', order:135, required:false, interpolate:false,
       text: ({ agent }) => {

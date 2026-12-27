@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import { makeSchema } from './cache-window.js';
 import { coordinationBoard } from './coordination-board.js';
-import { coordinationInitial, foldCoordination, coordinationHint, isCoordinationFollowup, isCoordinationRequest } from './coordination-policy.js';
 import { isScheduleChangeNotice } from './safe-idle-upgrade-runtime.js';
 import { CONTINUITY_SOURCE, isContinuityNotice, isDirectOwnerInput, isForeignSource } from './turn-source.js';
 
@@ -15,9 +14,8 @@ const LIMIT = 48, SENDERS = 8, INTERVAL = 5;
 const initial = (cut = 0) => ({ cut, turn: 0, plan: -1, latest: -1, previous: -1, owners: 0,
   excluded: false, returning: false, written: false, interrupted: false,
   compacted: false, checked: false, answered: false, waiting: false,
-  multi: false, carried: false, delegated: false, followup: false, reviewStep: INTERVAL, step: 0,
-  isolated: false, reports: [], refs: [], dropped: false, goalChecked: false, closingFrom: -1,
-  ...coordinationInitial });
+  multi: false, carried: false, delegated: false, reviewStep: -1, step: 0,
+  isolated: false, reports: [], refs: [], dropped: false, goalChecked: false, closingFrom: -1 });
 const shape = initial();
 const offset = n => Number.isSafeInteger(n) && n >= 0;
 const sender = id => typeof id === 'string' && /^[\w-]{1,128}$/.test(id);
@@ -56,29 +54,28 @@ function repeatedRelay(session, latest, messages) {
     && relays.every(m => m.content?.length === 1 && m.content[0].type === 'text' && m.content[0].text === prior.content[0].text);
 }
 
-// Evidence is not a role assignment. In particular, only the policy fold can
-// turn on coordRequested, never a Team selection, a dispatch or a receipt.
-const tracking = s => s.coordRequested || s.delegated || s.reports.length > 0;
-const clearWork = { plan: -1, multi: false, delegated: false, reports: [], refs: [], dropped: false, coordRequested: false };
+const tracking = s => s.delegated || s.reports.length > 0;
+const clearWork = { plan: -1, multi: false, delegated: false, reports: [], refs: [], dropped: false, reviewStep: -1 };
 function carry(s) {
-  const { plan, multi, carried, delegated, reports, refs, coordRequested, isolated } = s;
-  return { ...initial(s.cut), plan, multi, carried, delegated, reports, refs, coordRequested, isolated };
+  const { plan, multi, carried, reports, refs, isolated } = s;
+  return { ...initial(s.cut), plan, multi, carried, reports, refs, isolated };
 }
 
 // A renamed or merged row is not proof that the old work was delivered. Keep
 // one pointer per distinct open label, retiring exact completions even when
 // another rewrite follows before the next pre-step. Never store label text.
 function reconcile(s, todos, seq) {
-  if (!todos.length) return [];
   const refs = new Map(s.refs.map(r => [r[0], r]));
+  let overlaps = false;
   for (const [index, item] of todos.entries()) {
     if (typeof item?.content !== 'string') continue;
     const key = createHash('sha256').update(item.content).digest('hex').slice(0, 32);
+    if (refs.has(key)) overlaps = true;
     if (isOpen(item)) {
       if (refs.size < LIMIT || refs.has(key)) refs.set(key, [key, seq, index]);
     } else if (item.status === 'completed') refs.delete(key);
   }
-  return [...refs.values()];
+  return { refs: todos.length ? [...refs.values()] : [], overlaps };
 }
 
 function fold(s, { type, data, seq, surfaceOp }) {
@@ -87,11 +84,9 @@ function fold(s, { type, data, seq, surfaceOp }) {
   if (type === 'turn/end') {
     if (data.reason?.reason?.kind === 'user') return { ...initial(s.cut), isolated: true };
     if (s.excluded || s.isolated) return { ...carry(s), isolated: true };
-    // A progress exchange does not spend the ordinary one-exchange grace.
-    const skipped = s.owners > 0 && !s.written && !s.delegated && !s.reports.length
-      && !(s.followup && (s.multi || s.refs.length || s.coordRequested));
-    if (skipped && (!s.multi || s.carried)) return initial(s.cut);
-    return { ...carry(s), carried: skipped || s.carried };
+    // Keep evidence available for the next task event without repeating it
+    // on every ordinary conversation turn. No classification of user text.
+    return { ...carry(s), carried: s.carried || (s.owners > 0 && !s.written && !s.returning && !s.delegated) };
   }
   if (type === 'step/start') return { ...s, step: s.step + 1 };
   if (type === 'goal/change') return { ...s, goalChecked: false, closingFrom: -1 };
@@ -99,18 +94,16 @@ function fold(s, { type, data, seq, surfaceOp }) {
     const source = data.source;
     if (exclude(data)) return { ...s, excluded: true };
     if (isDirectOwnerInput(source)) {
-      const followup = isCoordinationFollowup(data);
-      const fresh = !s.owners && !s.returning && tracking(s) && !followup;
-      return { ...s, ...(fresh ? clearWork : {}), followup, owners: s.owners + 1, waiting: false, isolated: false,
+      return { ...s, owners: s.owners + 1, waiting: false, isolated: false,
         interrupted: s.interrupted || (s.owners > 0 && s.written && s.plan >= 0) };
     }
     if (s.isolated && receipt(source?.kind)) return s;
     if (childReceipt(source)) return { ...s, returning: true,
       reports: [[source.senderSessionId, seq], ...s.reports.filter(([id]) => id !== source.senderSessionId)].slice(0, SENDERS),
-      reviewStep: !s.reports.length ? s.step + INTERVAL : s.reviewStep };
+      reviewStep: s.reviewStep < 0 ? s.step + INTERVAL : s.reviewStep };
     if (receipt(source?.kind) && (s.owners || s.plan >= 0)) return { ...s, returning: true };
     if (isContinuityNotice(source)) return { ...s, previous: -1, compacted: false, closingFrom: -1, dropped: false,
-      reviewStep: source.summary?.startsWith(LANES) ? s.step + INTERVAL : s.reviewStep,
+      reviewStep: source.summary?.startsWith(LANES) ? -1 : s.reviewStep,
       goalChecked: s.goalChecked || Boolean(source.summary?.endsWith(GOAL_CHECK)),
       checked: s.checked || closing(data) };
   }
@@ -119,12 +112,13 @@ function fold(s, { type, data, seq, surfaceOp }) {
     // Compare the first replacement too when it may have collapsed several
     // live workstreams. An explicit clear still wins over historical labels.
     const open = data.todos.some(isOpen);
-    const previous = s.previous >= 0 ? s.previous : s.plan;
-    const refs = reconcile(s, data.todos, seq);
+    const { refs, overlaps } = reconcile(s, data.todos, seq);
+    const detached = s.carried && !s.written && !s.returning && !tracking(s) && !overlaps;
+    const previous = detached ? -1 : s.previous >= 0 ? s.previous : s.plan;
     const missing = refs.filter(r => r[1] !== seq);
-    const retain = tracking(s) || s.multi || s.refs.some(r => r[1] !== s.plan);
+    const retain = !detached && (tracking(s) || s.multi || s.refs.some(r => r[1] !== s.plan));
     const dropped = retain && missing.some(r => r[1] === s.plan || s.dropped || !open);
-    return { ...s, ...(!open && !(retain && missing.length) ? clearWork : {}),
+    return { ...s, ...(detached || !open && !(retain && missing.length) ? clearWork : {}),
       refs: retain ? refs : refs.filter(r => r[1] === seq), dropped,
       plan: open ? seq : -1, latest: seq, previous: (s.written || s.multi || retain) && data.todos.length ? previous : -1,
       closingFrom: !open && data.todos.length ? previous : -1,
@@ -149,9 +143,9 @@ function fold(s, { type, data, seq, surfaceOp }) {
 }
 
 export const projection = {
-  key: 'harnessTaskContinuity', stateVersion: 4, stateSchema: makeSchema(parse),
+  key: 'harnessTaskContinuity', stateVersion: 5, stateSchema: makeSchema(parse),
   init: (_, cut) => initial(cut),
-  apply: (s, event) => event.seq < s.cut ? s : foldCoordination(fold(s, event), event),
+  apply: (s, event) => event.seq < s.cut ? s : fold(s, event),
 };
 
 function rows(session, seq) {
@@ -192,30 +186,16 @@ function note(create, summary, lines) {
 function reminder(create, ctx, agent, s, messages) {
   const sources = messages.map(m => m.source);
   if (s.excluded || messages.some(exclude) || sources.some(isContinuityNotice)) return;
-  const owners = messages.filter(m => isDirectOwnerInput(m.source));
-  const incoming = owners.length;
+  const incoming = sources.filter(isDirectOwnerInput).length;
   if (s.isolated && !incoming) return;
   const steering = incoming && (s.owners + incoming > 1 || s.returning);
   const returning = sources.some(x => receipt(x?.kind));
   if (!(active(s) || incoming || returning)) return;
-  const followup = incoming && owners.every(isCoordinationFollowup);
-  const requested = isCoordinationRequest(owners.at(-1));
   const child = sources.some(childReceipt);
-  const fresh = incoming && !s.owners && !s.returning && !followup && tracking(s);
-  if (fresh) s = { ...s, ...clearWork };
-  let team = false;
-  try { team = ctx.get('agentTeams')?.isEnabled(agent) === true; } catch { /* detached root */ }
-  const hint = coordinationHint(ctx, agent, { ...s, team }, messages);
-  const coordinating = incoming ? requested || (s.coordRequested && followup) : s.coordRequested;
-  // An enabled Team is a capability, not a reason to pull its backlog into
-  // every request. A progress question can inspect it without adopting a role.
-  const related = coordinating || (incoming ? followup : s.followup);
-  const parallel = coordinating || s.delegated || s.reports.length || child || (team && related);
-  const due = !incoming && s.step >= s.reviewStep && parallel;
-  const repeated = child && s.returning && !incoming && !due && !s.compacted && !s.dropped && s.previous < 0 && !hint
+  const due = !incoming && s.reviewStep >= 0 && s.step >= s.reviewStep && (s.multi || s.reports.length > 1);
+  const repeated = child && s.returning && !incoming && !due && !s.compacted && !s.dropped && s.previous < 0
     && repeatedRelay(agent.session, s.reports[0], messages);
-  const board = team && !repeated && (related || child && !incoming) && (incoming || child || due || s.compacted || s.dropped || hint)
-    ? coordinationBoard(ctx, agent) : '';
+  const board = child && !repeated && !incoming ? coordinationBoard(ctx, agent) : '';
   // Inspect only on an already-admitted step, not via a separate driver.
   // The goal context supplies the objective; do not copy its text here.
   let goal;
@@ -225,16 +205,16 @@ function reminder(create, ctx, agent, s, messages) {
   const needsReview = goal?.phase === 'blocked' || goal?.phase === 'active' && goal.activation === 'disarmed';
   const goalCheck = needsReview && !s.goalChecked && (incoming || returning);
   if (repeated && !goalCheck) return;
-  const history = !s.written && (s.plan >= 0 || s.refs.length);
-  const review = parallel && (due || incoming || child || s.compacted || s.dropped || hint);
-  if (!hint && !board && !review && !goalCheck && !steering && !(history && incoming) && !returning
+  const history = !s.written && !s.carried && (s.plan >= 0 || s.refs.length);
+  const review = due || child || s.dropped || (s.compacted && tracking(s));
+  if (!review && !goalCheck && !steering && !(history && incoming) && !returning
     && !s.dropped && !s.compacted && s.previous < 0 && s.closingFrom < 0) return;
   const current = rows(agent.session, s.plan);
   const prior = rows(agent.session, s.previous);
   const replacement = s.plan < 0 && (prior.length || s.closingFrom >= 0) ? rows(agent.session, s.latest) : current;
   const known = new Set(replacement.map(x => x.content));
   const diff = prior.filter(x => isOpen(x) && !known.has(x.content));
-  if (review || s.dropped || followup || s.compacted) {
+  if (review || history || s.compacted) {
     const snapshots = new Map();
     for (const [, seq, index] of s.refs) {
       if (seq === s.plan || seq === s.previous) continue;
@@ -246,24 +226,20 @@ function reminder(create, ctx, agent, s, messages) {
   const closingPlan = s.closingFrom >= 0 && !diff.length && replacement.length > 0
     && replacement.every(item => item.status === 'completed') && (needsReview || goal?.phase === 'active')
     && rows(agent.session, s.closingFrom).filter(isOpen).every(item => known.has(item.content));
-  if (!hint && !board && !review && !closingPlan && !goalCheck && !steering && !diff.length && !child
+  if (!review && !closingPlan && !goalCheck && !steering && !diff.length
     && !(current.length && (incoming || returning || s.compacted))) return;
   const show = !sources.some(x => x?.kind === 'todo-reminder');
-  const title = due || hint && !incoming ? LANES : diff.length ? 'Reviewing changed tasks' : 'Checking task continuity';
-  const reports = (review || followup) && s.reports.length && !child
+  const title = due ? LANES : diff.length ? 'Reviewing changed tasks' : 'Checking task continuity';
+  const reports = review && s.reports.length && !child
     ? s.reports.map(([id, seq]) => `${id.slice(0, 40)} @${seq}`).join(', ') : '';
   return note(create, goalCheck ? title + GOAL_CHECK : title, [
-    hint,
-    steering && 'Determine intent first. Answer side questions briefly then return to ongoing work. Relay only actual changes to affected owners; an interjection alone is not a new assignment.',
-    steering && ctx.tools.get('subagent', agent) && 'Check existing assignments before any authorized change. Keep one writer per target.',
+    steering && 'Reconcile the new input with ongoing commitments. Answer side questions briefly then return to ongoing work.',
     returning && 'A handoff or notification is not completion. Verify and report each result promptly; include the overall delivery stage, remaining work and next step. Do not duplicate requests.',
     returning && 'Reports can change the evidence for a goal, never the authority to change it.',
     goalCheck && incoming && 'If this request concerns the current goal, recheck its actual state now. Resume only for a direct request to continue that goal. Leave unrelated work alone.',
     goalCheck && !incoming && 'Check whether this result changes the recorded blocker. A receipt alone cannot authorize a goal update.',
     closingPlan && 'Before closing, compare verified results to the whole current goal. A checked list alone is not proof. Reconcile its status if authorized.',
     (review || board || diff.length || history && s.multi) && 'Check every still-relevant workstream against the promised delivery. A stage result is not final acceptance. If stopping short, say where and why, who acts next and what decision is needed.',
-    (review || board || diff.length) && 'Prioritize working core functionality. Add no extra conditions. Raise real permission blockers this turn; do not ask again for granted authority. Give a brief evidence-based delivery estimate or the next verification point, without repeating unchanged updates.',
-    coordinating && 'Track owners, next actions and expected delivery. Relay changes promptly, verify results and route necessary rework to the original assignee. Keep independent work moving.',
     reports && `Recent child receipts (sender @event; verify individually, not proof of acceptance): ${reports}`,
     board,
     history && 'Historical plan only: check relevance against the user’s intent before carrying anything forward. Do not bring unrelated work into this reply.',

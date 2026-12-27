@@ -45,8 +45,7 @@ test('steering and batched prompts reconcile even before a plan; messages are ne
   assert.match(await h.prepare(input()),/side questions.*return/);
   assert.equal(await h.prepare(),'');
   h.end();h.start(2);const combined=await h.prepare(input(),input());
-  assert.match(combined,/intent first.*Relay only actual changes/);assert.match(combined,/one writer per target/);
-  assert.doesNotMatch(combined,/delegate independent|Coordination request|Coordinator check/);
+  assert.match(combined,/ongoing commitments/);
   const r=fixture({tools:[]});r.start();assert.doesNotMatch(await r.prepare(input(),input()),/delegate|whole-list|one writer/);
 });
 
@@ -61,14 +60,14 @@ test('detect dropped open items, not ordinary completion, reordering or explicit
 test('first write across turns checks dropped work even after one intervening question, not indefinitely', async () => {
   const h=fixture();h.start();h.message(input());h.write(open('A'),open('B'),open('C','pending'));h.end();
   h.start(2);assert.match(await h.prepare(input()),/every still-relevant/);h.end();
-  h.start(3);assert.match(await h.prepare(input()),/Historical plan/);h.write(open('A'));
+  h.start(3);assert.equal(await h.prepare(input()),'');h.write(open('A'));
   assert.match(await h.prepare(),/absent[\s\S]*"B"[\s\S]*"C"/);assert.equal(await h.prepare(),'');
   h.write(open('new A'),open('new B'));h.end();
   for(const turn of [4,5]) {h.start(turn);await h.prepare(input());h.end();}
   h.start(6);assert.equal(await h.prepare(input()),'');
 });
 
-test('child results reconcile without a plan and trigger spaced passive reviews while another child runs', async () => {
+test('child results trigger one passive review, not periodic reminders', async () => {
   const h=fixture({services:{subagents:{capacityOf:()=>({running:1})}}});
   h.start();h.emit('step/start');h.message(input());
   for(const id of ['first','second']) {
@@ -79,33 +78,24 @@ test('child results reconcile without a plan and trigger spaced passive reviews 
   for(let i=0;i<4;i++){h.emit('step/start');assert.equal(await h.prepare(),'');}
   h.emit('step/start');assert.match(await h.prepare(),/who acts next/);
   const restored=fixture({log:h.events});restored.emit('step/start');assert.equal(await restored.prepare(),'');
-  for(let i=0;i<4;i++)restored.emit('step/start');assert.match(await restored.prepare(),/who acts next/);
+  for(let i=0;i<14;i++){restored.emit('step/start');assert.equal(await restored.prepare(),'');}
   assert.equal(await restored.prepare(),'');assert.deepEqual(restored.agent.inbox.nextStep,[]);
   h.answer();h.stop();assert.equal(h.agent.inbox.nextStep.length,0);
 });
 
 const ask = text => input(owner,text);
-const assigned = () => ask('你来统筹本次任务，安排分工并验收');
+const assigned = () => input();
 const step = (h, name='read') => {h.emit('step/start');h.emit('tool/call',{name});h.emit('step/end');};
 const team = {agentTeams:{isEnabled:()=>true,listTasks:()=>[]}};
 
-test('only explicit owner assignment enables handoff; progress preserves it, unrelated requests retire it',async()=>{
-  for (const requested of [false,true]) {
-    const h=fixture({services:team});h.start();
-    const first=await h.prepare(requested ? assigned() : ask('如果我说统筹了AI应该怎么做？'));
-    assert.equal(first.includes('Coordination request'),requested);
-    h.write(open('lane-a'),open('lane-b'));h.emit('tool/call',{name:'send_message'});h.end();
-    for (const [i,text] of ['进度怎么样？','为什么这么慢，合同评审和问答这么难搞吗','还有哪些没完成？','还要多久？'].entries()) {
-      h.start(i+2);const note=await h.prepare(ask(text));
-      assert.match(note,/Progress question/);assert.match(note,/"lane-a"[\s\S]*"lane-b"/);
-      assert.match(note,/permission blockers this turn.*do not ask again.*next verification point/);
-      assert.equal(note.includes('Track owners'),requested);
-      for(let j=1;j<=5;j++) {step(h);const check=await h.prepare();
-        if(j<5)assert.equal(check,'');else assert.equal(check.includes('Coordinator check'),requested);}
-      h.answer();h.stop();assert.deepEqual(h.agent.inbox.nextStep,[]);h.end();
-    }
-    h.start(7);assert.doesNotMatch(await h.prepare(ask('介绍一下天气')),/lane-|Track owners|Coordinator check/);
-    for(let i=0;i<5;i++)step(h);assert.doesNotMatch(await h.prepare(),/lane-|Coordinator check/);
+test('owner message content is opaque to the continuity projection and pre-step',async()=>{
+  for (const services of [{},team]) {
+    const h=fixture({services});h.start();
+    const message={role:'user',source:owner,get content(){throw Error('owner content must not be inspected');}};
+    assert.equal(await h.prepare(message),'');
+    for(let i=0;i<12;i++){step(h);assert.equal(await h.prepare(),'');}
+    h.end();h.start(2);assert.equal(await h.prepare(message),'');
+    assert.deepEqual(h.agent.inbox.nextStep,[]);
   }
 });
 
@@ -118,11 +108,21 @@ test('repeated merges, checked replacements, compaction and cold replay keep onl
   const r=fixture({log:h.events});
   for(let turn=2;turn<7;turn++) {
     r.start(turn);const note=await r.prepare(ask('进度怎么样？'));
-    assert.match(note,/"alpha"/);assert.match(note,/"beta"/);assert.doesNotMatch(note,/"gamma"|"combined"/);
+    if(turn===2)assert.match(note,/"alpha"[\s\S]*"beta"/);else assert.equal(note,'');
+    assert.doesNotMatch(note,/"gamma"|"combined"/);
     r.emit('compaction/summary');assert.match(await r.prepare(),/"beta"/);assert.equal(await r.prepare(),'');r.end();
   }
   r.start(7);await r.prepare(ask('继续'));r.write(open('alpha','completed'),open('beta','completed'));r.end();
   r.start(8);assert.doesNotMatch(await r.prepare(ask('进度怎么样？')),/"beta"|"alpha"|Track owners/);
+});
+
+test('renaming the whole list after an intervening exchange preserves outstanding team evidence',async()=>{
+  const h=fixture();h.start();h.message(input());h.write(open('A'),open('B'));
+  await h.prepare(input({kind:'agent-message',senderSessionId:'worker'}));h.end();
+  h.start(2);await h.prepare(input());h.end();
+  h.start(3);assert.equal(await h.prepare(input()),'');h.write(open('merged'));
+  const note=await h.prepare();assert.match(note,/worker @\d+/);assert.match(note,/"A"[\s\S]*"B"/);
+  h.write();h.end();h.start(4);assert.equal(await h.prepare(input()),'');
 });
 
 test('distinct child receipt pointers survive questions without a plan, including a same-sender terminal result',async()=>{
@@ -140,9 +140,9 @@ test('distinct child receipt pointers survive questions without a plan, includin
   h.emit('compaction/summary');assert.match(await h.prepare(),/A @\d+/);h.end();
   const r=fixture({log:h.events});r.agent.session.eventAt=()=>assert.fail('no history needed');
   for(let i=2;i<7;i++) {
-    r.start(i);const note=await r.prepare(ask('进度呢？'));r.end();
+    r.start(i);assert.equal(await r.prepare(input()),'');r.emit('compaction/summary');const note=await r.prepare();r.end();
     for(const id of ['A','B','C'])assert.match(note,new RegExp(id+' @\\d+'));
-    assert.doesNotMatch(note,/private-|Coordinator check|Track owners/);
+    assert.doesNotMatch(note,/private-/);
   }
   assert.doesNotMatch(JSON.stringify(r.events.reduce(projection.apply,projection.init({},0))),/private-/);
 });
@@ -155,10 +155,10 @@ test('Team board works without a plan or role and remains silent on rejected sou
     const h=fixture({services});h.start();assert.equal(await h.prepare(input(source),assigned()),'');
     assert.equal(await h.prepare(),'');assert.equal(reads,0);
   }
-  const h=fixture({services});h.start();const board=await h.prepare(ask('进展如何？'));
-  assert.match(board,/Team board[\s\S]*unclaimed/);assert.doesNotMatch(board,/Track owners|Coordination request/);
-  for(let i=0;i<4;i++){step(h);assert.equal(await h.prepare(),'');}assert.equal(reads,1);
-  step(h);assert.match(await h.prepare(),/Team board/);assert.equal(reads,2);
+  const h=fixture({services});h.start();assert.equal(await h.prepare(ask('进展如何？')),'');
+  const board=await h.prepare(input({kind:'subagent-settled',senderSessionId:'worker'}));
+  assert.match(board,/Team board[\s\S]*unclaimed/);
+  for(let i=0;i<10;i++){step(h);assert.equal(await h.prepare(),'');}assert.equal(reads,1);
 });
 
 test('an enabled Team does not expose its backlog for ordinary work or a discussion of coordination',async()=>{
@@ -166,7 +166,7 @@ test('an enabled Team does not expose its backlog for ordinary work or a discuss
   const h=fixture({services:{agentTeams:{isEnabled:()=>true,listTasks:()=>{reads++;return [{id:'old',status:'pending',subject:'past assignment'}];}}}});
   h.start();assert.equal(await h.prepare(input()),'');
   for(let i=0;i<14;i++){step(h);assert.equal(await h.prepare(),'');}
-  h.end();h.start(2);assert.equal(await h.prepare(ask('我没让你统筹，我说的是如果我说统筹了ai应该怎么做')),'');
+  h.end();h.start(2);assert.equal(await h.prepare(ask('> quoted text')),'');
   assert.equal(reads,0);assert.deepEqual(h.agent.inbox.nextStep,[]);
 });
 

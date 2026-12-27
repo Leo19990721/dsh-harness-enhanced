@@ -109,11 +109,8 @@ test('a focused handoff is optional; long history retains both tools', async () 
   assert.equal(await execute({agent,name:'subagent_fork'},()=>42),42);
   agent.session.seq = 5; available = true;
   const routine = text({ agent });
-  assert.match(routine, /Default to doing the work yourself.*owner explicitly puts you in charge/);
-  assert.doesNotMatch(routine, /while progressing locally/);
-  assert.match(routine, /When assigned, stay responsive: understand and relay .*requirements, delegate implementation to the assigned agents, track each deliverable, spot-check results and send rework back/);
-  assert.match(routine, /Discussing coordination.*do not assign that role/);
-  assert.match(routine, /one writer per target; verify results before delivery.*Skip trivial splits.*cost, capacity and user preferences/);
+  assert.match(routine, /direct execution.*explicitly asked to coordinate.*verify each result/);
+  assert.match(routine, /one writer per target.*cost, capacity and user preferences/);
   assert.match(routine, /named children.*send_message.*Separate root sessions/);
   agent.session.header = header;
   assert.equal(text({ agent }), '');

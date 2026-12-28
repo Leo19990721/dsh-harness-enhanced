@@ -11,6 +11,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 
 const DAY = 86400000;
 const ID = /^(?:session-)?[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+const expiryId = id => typeof id === 'string' && ID.test(id.replace(/^codex-(?:desktop|handoff)-(?=[0-9a-f]{8}-)/, ''));
 const compress = promisify(zstdCompress);
 const decompress = promisify(zstdDecompress);
 const readOnlyTools = new Set(['read', 'grep', 'ops_read_files', 'ops_inspect_local_file', 'ops_grep']);
@@ -440,7 +441,7 @@ async function oldOriginals(dir) {
 }
 
 export async function purgeOriginals(folders, id, createdAt, cutoff, signal) {
-  if (!ID.test(id)) throw Error('original identity');
+  if (!expiryId(id)) throw Error('original identity');
   for (const folder of folders) {
     const path = join(folder, id + '.jsonl.zstd');
     const file = await lstat(path, { bigint: true }).catch(e => { if (e.code !== 'ENOENT') throw e; });
@@ -503,7 +504,7 @@ export async function expire({ get, dir, signal, now = Date.now(), preview = fal
   if (!preview) for (const [id, item] of Object.entries(pending)) {
     signal.throwIfAborted();
     const { createdAt, cutoff } = typeof item === 'number' ? { createdAt: item, cutoff: now - 60 * DAY } : item;
-    if (!ID.test(id) || !Number.isSafeInteger(createdAt) || !Number.isSafeInteger(cutoff)
+    if (!expiryId(id) || !Number.isSafeInteger(createdAt) || !Number.isSafeInteger(cutoff)
       || cutoff > now - 15 * DAY || createdAt >= cutoff) throw Error('journal identity');
     try {
       if (!await store.stat(id) && !get('sessions').get(id)) await cleanup(id, createdAt, cutoff);
@@ -520,7 +521,7 @@ export async function expire({ get, dir, signal, now = Date.now(), preview = fal
     signal.throwIfAborted();
     const { id, createdAt } = row.header;
     const child = isChild(row.header), cutoff = now - (child ? limits.childDays : limits.rootDays) * DAY;
-    if (!ID.test(id) || !Number.isSafeInteger(createdAt) || createdAt >= cutoff || counts.get(id) !== 1) continue;
+    if (!expiryId(id) || !Number.isSafeInteger(createdAt) || createdAt >= cutoff || counts.get(id) !== 1) continue;
     const busy = () => get('sessions').get(id) != null || get('agents').get(id) != null
       || get('jobs').list(id).some(j => ['running', 'stopping'].includes(j.status));
     try {

@@ -2277,8 +2277,8 @@ test('expiry: native locks, mixed-age trees, archive, projection and SQLite sear
   await ctx.plugin((await fromDsh('dsh-session-search-sqlite')).default, { indexPath: join(dir, 'expiry.sqlite'), warmup: false });
   const signal = new AbortController().signal, now = Date.now(), boundary = now - 30 * 86400000;
   const childBoundary = now - 15 * 86400000;
-  const create = async (end, parentSession, extra = [], origin = 'subagent') => {
-    const id = 'session-' + randomUUID(), createdAt = boundary - 1000;
+  const create = async (end, parentSession, extra = [], origin = 'subagent', prefix = 'session-') => {
+    const id = prefix + randomUUID(), createdAt = boundary - 1000;
     const handle = await store.create({ id, version: 4, createdAt, cwd: wsDir, isSeeded: false,
       ...(parentSession ? { parentSession, ...(origin && { origin }), delegationDepth: origin === 'subagent' ? 1 : 0 } : {}) });
     await handle.append([{ type: 'turn/start', time: createdAt, seq: 0, data: { turn: 1 } }]);
@@ -2293,6 +2293,9 @@ test('expiry: native locks, mixed-age trees, archive, projection and SQLite sear
   const side = await create(childBoundary - 1, keep, [], 'side');
   const rewind = await create(childBoundary - 1, keep, [], 'rewind');
   const fork = await create(childBoundary - 1, keep, [], null);
+  const imported = await create(boundary - 1, undefined, [], null, 'codex-desktop-');
+  const handoff = await create(boundary - 1, undefined, [], null, 'codex-handoff-');
+  const recentImport = await create(boundary, undefined, [], null, 'codex-desktop-');
   const batch = await Promise.all(Array.from({ length: 10 }, () => create(childBoundary - 10, keep)));
   const busy = await create(boundary - 3), scheduled = await create(boundary - 2);
   const queued = await create(boundary - 3, undefined, [{ type: 'agent/inbox/spliced', seq: 2, time: boundary - 2,
@@ -2317,20 +2320,20 @@ test('expiry: native locks, mixed-age trees, archive, projection and SQLite sear
   await assert.rejects(expire(opts), /expiry policy/);
   await writeFile(join(dir, 'expiry.json'), '{"enabled":true,"rootDays":30,"childDays":15}');
   const preview = await expire({ ...opts, preview: true });
-  assert.equal(preview.eligible, 13, JSON.stringify(preview));
+  assert.equal(preview.eligible, 15, JSON.stringify(preview));
   assert.equal(preview.errors, 0, JSON.stringify(preview));
   assert.ok(await store.stat(old));
   const result = await expire(opts);
-  assert.equal(result.deleted, 13, JSON.stringify(result));
-  assert.deepEqual([result.roots, result.children], [1, 12]);
+  assert.equal(result.deleted, 15, JSON.stringify(result));
+  assert.deepEqual([result.roots, result.children], [3, 12]);
   assert.equal(result.errors, preview.errors, JSON.stringify(result));
   assert.equal(reg.archivedSessionIds.includes(old), false);
-  for (const id of [old, child, side, ...batch]) {
+  for (const id of [old, imported, handoff, child, side, ...batch]) {
     assert.equal(await store.stat(id), undefined);
     assert.equal(ctx.sessionProjectionCache.table.get(id), undefined);
     await assert.rejects(ctx.sessionSearch.searchSession({ sessionId: id, query: 'expiry' }), { code: 'SESSION_SEARCH_SESSION_NOT_FOUND' });
   }
-  for (const id of [young, keep, atCut, recentRoot, rewind, fork, busy, scheduled, queued]) assert.ok(await store.stat(id));
+  for (const id of [young, keep, recentImport, atCut, recentRoot, rewind, fork, busy, scheduled, queued]) assert.ok(await store.stat(id));
   for (const id of [young, keep]) {
     const handle = await store.open(id, 'read');
     try { assert.equal((await handle.read()).events.at(-1).type, 'turn/end'); }

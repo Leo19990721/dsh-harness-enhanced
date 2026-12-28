@@ -2262,6 +2262,78 @@ async function collabFixture(t, previous) {
   };
 }
 
+test('expiry: native locks, mixed-age trees, archive, projection and SQLite search', async t => {
+  const { expire } = await import('../../subagent-retention.js');
+  const temp = await mkdtemp(join(await realpath(tmpdir()), 'dsh-expiry-test-'));
+  t.after(async () => {
+    await ctx.get('sessionSearch')?.close();
+    await ctx.fiber.dispose();
+    await rm(temp, { recursive: true, force: true });
+  });
+  const { ctx, wsDir } = await collabFixture(t, temp);
+  const dir = ctx.profileContext.dir, store = ctx.sessionPersistence, reg = ctx.workspaceRegistry;
+  assert.equal(store.root, join(dir, 'sessions'));
+  await ctx.plugin((await fromDsh('dsh-session-projection-cache')).default, { writeEveryEvents: 30, writeIntervalMs: 1000 });
+  await ctx.plugin((await fromDsh('dsh-session-search-sqlite')).default, { indexPath: join(dir, 'expiry.sqlite'), warmup: false });
+  const signal = new AbortController().signal, now = Date.now(), boundary = now - 60 * 86400000;
+  const create = async (end, parentSession, extra = []) => {
+    const id = 'session-' + randomUUID(), createdAt = boundary - 1000;
+    const handle = await store.create({ id, version: 4, createdAt, cwd: wsDir, isSeeded: false,
+      ...(parentSession ? { parentSession, origin: 'subagent', delegationDepth: 1 } : {}) });
+    await handle.append([{ type: 'turn/start', time: createdAt, seq: 0, data: { turn: 1 } }]);
+    await handle.flush();
+    await handle.append([{ type: 'turn/end', time: end, seq: 1, data: { turn: 1, reason: { kind: 'completed' } } }, ...extra]);
+    await handle.close();
+    return id;
+  };
+  const old = await create(boundary - 1), young = await create(now, old);
+  const keep = await create(boundary), child = await create(boundary - 2, keep);
+  const busy = await create(boundary - 3), scheduled = await create(boundary - 2);
+  const queued = await create(boundary - 3, undefined, [{ type: 'agent/inbox/spliced', seq: 2, time: boundary - 2,
+    data: { target: 'next-step', start: 0, inserted: [{ id: 'pending' }] } }]);
+  const owned = await store.open(busy, 'write');
+  t.after(() => owned.close());
+  await reg.archiveSession(old);
+  const saved = { identity: { createdAt: boundary - 1000 }, rows: {} };
+  await ctx.sessionProjectionCache.put(old, saved.identity, saved.rows);
+  await mkdir(join(dir, 'storages'));
+  const legacy = join(dir, 'storages', 'session_projcache.json');
+  await writeFile(legacy, JSON.stringify({ unit: { name: 'session_projcache', version: 3 }, tables: { sessions: { [old]: saved, [young]: saved } } }));
+  await ctx.sessionSearch.searchSession({ sessionId: old, query: 'expiry' });
+  const opts = { dir, now, signal, get: k => ({ schedule: { catalog: async () => [
+    { status: 'active', target: { kind: 'session', sessionId: scheduled }, involvedSessionIds: [old] },
+    { status: 'ended', target: { kind: 'session', sessionId: old } }] },
+    jobs: { list: () => [] } })[k] ?? ctx.get(k) };
+  await assert.rejects(expire(opts), /unavailable/);
+  await writeFile(join(dir, 'expiry.json'), '{"enabled":true,"days":60}');
+  const preview = await expire({ ...opts, preview: true });
+  assert.equal(preview.eligible, 2, JSON.stringify(preview));
+  assert.equal(preview.errors, 0, JSON.stringify(preview));
+  assert.ok(await store.stat(old));
+  const result = await expire(opts);
+  assert.equal(result.deleted, 2, JSON.stringify(result));
+  assert.equal(result.errors, preview.errors, JSON.stringify(result));
+  assert.equal(reg.archivedSessionIds.includes(old), false);
+  for (const id of [old, child]) {
+    assert.equal(await store.stat(id), undefined);
+    assert.equal(ctx.sessionProjectionCache.table.get(id), undefined);
+    await assert.rejects(ctx.sessionSearch.searchSession({ sessionId: id, query: 'expiry' }), { code: 'SESSION_SEARCH_SESSION_NOT_FOUND' });
+  }
+  for (const id of [young, keep, busy, scheduled, queued]) assert.ok(await store.stat(id));
+  for (const id of [young, keep]) {
+    const handle = await store.open(id, 'read');
+    try { assert.equal((await handle.read()).events.at(-1).type, 'turn/end'); }
+    finally { await handle.close(); }
+  }
+  assert.deepEqual(JSON.parse(await readFile(legacy, 'utf8')).tables.sessions, { [young]: saved });
+  await ctx.sessionProjectionCache.put(old, saved.identity, saved.rows);
+  await writeFile(join(dir, 'expiry-pending.json'), JSON.stringify({ [old]: saved.identity.createdAt, [keep]: saved.identity.createdAt }));
+  assert.equal((await expire(opts)).deleted, 0);
+  assert.equal(ctx.sessionProjectionCache.table.get(old), undefined);
+  assert.ok(await store.stat(keep));
+  await assert.rejects(stat(join(dir, 'expiry-pending.json')), { code: 'ENOENT' });
+});
+
 test('a native external grandchild outlives its creator; only its tree keeps making progress', async t => {
   const { upgradeActivity } = await import('../../safe-idle-upgrade-runtime.js');
   const { ctx, ws, wsDir, adapter } = await collabFixture(t);

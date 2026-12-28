@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, writeFile, utimes, rm, readdir } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, writeFile, utimes, rm, readdir, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { constants, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
-import { collect, inspectChild } from '../subagent-retention.js';
+import { collect, inspectChild, expiryProof, purgeOriginals } from '../subagent-retention.js';
 
 // Earlier Node 24 builds decode just the first Zstd frame. Read each emitted
 // frame explicitly in the standalone test double.
@@ -35,6 +35,33 @@ const events = () => [
 ];
 const lines = es => es.map((e,seq)=>JSON.stringify({...e,seq}));
 const meta = { isSeeded:false };
+test('expiration checks every event, native goal changes and exact cutoff', async t => {
+  const base = await mkdtemp(join(tmpdir(), 'dsh-expiry-proof-'));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const path = join(base, 'session.v4.jsonl.zstd');
+  const header = { type: 'session', version: 4, id: randomUUID(), createdAt: time - 1 };
+  async function check(extra, suffix = '\n') {
+    const body = [JSON.stringify(header), ...lines([...events(), ...extra])].join('\n') + suffix;
+    await writeFile(path, zstdCompressSync(body));
+    return (await expiryProof(path, header, time + 1, new AbortController().signal)).expired;
+  }
+  const active = event('goal/change', { operation: 'create', goal: { phase: 'active' } });
+  assert.equal(await check([active]), false);
+  assert.equal(await check([event('user/message', { source: { kind: 'goal', change: active.data } })]), false);
+  assert.equal(await check([active, event('goal/change', { operation: 'complete', goal: { phase: 'complete' } })]), true);
+  assert.equal(await check([active, event('goal/change', { operation: 'clear' })]), true);
+  assert.equal(await check([{ ...event('session/title', {}), time: time + 1 }, event('session/title', {})]), false);
+  await assert.rejects(check([], ''), /incomplete/);
+  header.isSeeded = true;
+  await assert.rejects(check([]), /incomplete/);
+  assert.equal(await check([active, event('session/end-seed', { inherited: true }), ...events()]), true);
+  const folder = await realpath(base), copy = join(folder, header.id + '.jsonl.zstd');
+  await writeFile(copy, await readFile(path));
+  const purge = stamp => purgeOriginals([folder], header.id, stamp, time + 1, new AbortController().signal);
+  await assert.rejects(purge(time - 2), /identity/);
+  await purge(header.createdAt);
+  assert.deepEqual(await readdir(folder), ['session.v4.jsonl.zstd']);
+});
 test('only a delivered completed leaf with no pending work can be processed', () => {
   const check = es=>inspectChild(lines(es),meta,time,now,true);
   assert.equal(check(events()).changed,1);

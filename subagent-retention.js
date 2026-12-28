@@ -1,5 +1,6 @@
 import { createReadStream } from 'node:fs';
-import { mkdir, open, lstat, readFile, realpath, rename, utimes, unlink } from 'node:fs/promises';
+import { mkdir, open, lstat, readFile, readdir, realpath, rename, utimes, unlink } from 'node:fs/promises';
+import { pipeline } from 'node:stream/promises';
 import { randomUUID } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
 import { promisify, isDeepStrictEqual } from 'node:util';
@@ -294,6 +295,254 @@ export async function collect({ get, dir, signal, now = Date.now(), preview = fa
   return { ...result, archived: Object.keys(archived).length };
 }
 
+// Opt in per local profile only. Never call deleteSession here: its cascade
+// includes children whose own activity may be much newer than their parent's.
+async function policy(dir) {
+  const path = join(dir, 'expiry.json');
+  const stat = await lstat(path).catch(e => { if (e.code !== 'ENOENT') throw e; });
+  if (!stat) return false;
+  if (!stat.isFile() || stat.nlink !== 1 || await realpath(path) !== path) throw Error('expiry path');
+  const value = JSON.parse(await readFile(path, 'utf8'));
+  if (value?.enabled === false) return false;
+  if (value?.enabled !== true || value.days !== 60) throw Error('expiry policy');
+  return true;
+}
+
+// Read all physical frames, including legacy chunk batches. Refuse incomplete
+// input, sequence gaps, active turns/jobs or mail that has not been consumed.
+export async function expiryProof(path, header, cutoff, signal, version = basename(path) === fileName ? 4 : 0) {
+  const decoder = createZstdDecompress();
+  let seq = 0, first = true, turn, last = header.createdAt, carry = '', ended = false;
+  const jobs = new Set(), inbox = new Map([['next-turn', 0], ['next-step', 0]]);
+  let holds = false, media = false, seed = 0, needsCut = false;
+  const stamp = n => {
+    if (!Number.isSafeInteger(n) || n <= 0) throw Error('time');
+    last = Math.max(last, n);
+  };
+  function accept(line) {
+    const e = JSON.parse(line), d = e.data;
+    if (first) {
+      if (e.type !== 'session' || e.id !== header.id || e.createdAt !== header.createdAt
+        || e.version !== version) throw Error('identity');
+      seed = e.version === 0 ? e.seedLength ?? 0 : 0;
+      needsCut = e.version === 4 && e.isSeeded === true;
+      if (!Number.isSafeInteger(seed) || seed < 0) throw Error('seed');
+      first = false;
+      stamp(e.createdAt);
+      return;
+    }
+    if ((e.seq ?? e.seq0) !== seq || !d || !e.type) throw Error('sequence');
+    if (/"(?:attachmentId|imageId|fileAttachmentId)"\s*:/.test(line)) media = true;
+    if (e.seq === undefined) {
+      if (!['text-chunks','reasoning-chunks','tool-call-chunks'].includes(e.type) || !Array.isArray(d.dt)) throw Error('batch');
+      let time = e.time0;
+      stamp(time);
+      for (const delta of d.dt) {
+        if (!Number.isSafeInteger(delta)) throw Error('delta');
+        stamp(time += delta);
+      }
+      seq += 1 + d.dt.length;
+      return;
+    }
+    stamp(e.time);
+    if (seq++ < seed) return;
+    if (e.type === 'session/end-seed' && d.inherited === true) {
+      // A fork may still need a matching turn/end immediately after the cut.
+      needsCut = false;
+      holds = false; jobs.clear();
+      inbox.set('next-turn', 0); inbox.set('next-step', 0);
+      ended = false;
+    } else if (e.type === 'turn/start') {
+      if (turn !== undefined || !Number.isSafeInteger(d.turn)) throw Error('turn');
+      turn = d.turn; ended = false;
+    } else if (e.type === 'turn/end') {
+      if (turn === undefined || turn !== d.turn || !d.reason?.kind) throw Error('end');
+      turn = undefined; ended = true;
+    } else if (e.type === 'agent/inbox/spliced') {
+      const count = inbox.get(d.target), remove = d.removedCount ?? 0;
+      if (count === undefined || !Number.isSafeInteger(d.start) || d.start < 0 || !Number.isSafeInteger(remove)
+        || remove < 0 || d.start + remove > count || !Array.isArray(d.inserted)) throw Error('inbox');
+      inbox.set(d.target, count - remove + d.inserted.length);
+    } else if (e.type === 'job/registered') jobs.add(d.jobId);
+    else if (e.type === 'job/settled') jobs.delete(d.jobId);
+    const change = e.type === 'goal/change' ? d : e.type === 'user/message' && d.source?.kind === 'goal' ? d.source.change : undefined;
+    if (change) holds = !(change.operation === 'clear' || (change.operation === 'complete' && change.goal?.phase === 'complete'));
+  }
+  await pipeline(createReadStream(path), decoder, async stream => {
+    stream.setEncoding('utf8');
+    for await (const text of stream) {
+      const lines = (carry + text).split('\n');
+      carry = lines.pop();
+      for (const line of lines) accept(line);
+    }
+  }, { signal });
+  if (first || carry || decoder.bytesWritten !== (await lstat(path)).size || seed > seq || needsCut) throw Error('incomplete');
+  return { stale: last < cutoff, expired: last < cutoff && (ended || seq === 0) && !holds && !jobs.size && ![...inbox.values()].some(Boolean), media };
+}
+
+async function snapshotFiles(root, row) {
+  const path = row.location?.path;
+  if (row.location?.kind !== 'jsonl' || !path || basename(dirname(path)) !== row.header.id
+    || dirname(dirname(dirname(path))) !== root || await realpath(path) !== path) throw Error('location');
+  const folder = dirname(path), files = [];
+  for (const name of (await readdir(folder)).sort()) {
+    if (![fileName, 'session.jsonl.zstd'].includes(name)) throw Error('unexpected file');
+    const file = join(folder, name), s = await lstat(file, { bigint: true });
+    if (!s.isFile() || s.nlink !== 1n || await realpath(file) !== file) throw Error('link');
+    files.push({ file, size: Number(s.size), identity: `${s.dev}:${s.ino}:${s.mtimeNs}:${s.ctimeNs}` });
+  }
+  if (!files.some(f => f.file === path && f.size === row.sizeBytes)) throw Error('changed');
+  return files;
+}
+
+async function removeEntry(path, id, createdAt) {
+  const s = await lstat(path).catch(e => { if (e.code !== 'ENOENT') throw e; });
+  if (!s) return;
+  if (!s.isFile() || s.nlink !== 1 || await realpath(path) !== path) throw Error('cache path');
+  const raw = await readFile(path, 'utf8'), value = JSON.parse(raw);
+  const table = createdAt === undefined ? value : value.tables?.sessions;
+  if (createdAt !== undefined && (value.unit?.name !== 'session_projcache' || value.unit.version !== 3 || !table)) throw Error('legacy cache');
+  if (!Object.hasOwn(table, id)) return;
+  if (createdAt !== undefined && table[id].identity?.createdAt !== createdAt) throw Error('cache identity');
+  delete table[id];
+  if (await readFile(path, 'utf8') !== raw) throw Error('cache race');
+  await atomicJson(path, value);
+}
+
+// Older opt-out runs put batches of compressed originals in the Recycle Bin.
+// Inspect the shell's original location, then verify the file's own lifecycle.
+// Never empty a batch: a sibling can belong to a still-retained session.
+async function oldOriginals(dir) {
+  const script = [
+    "$ErrorActionPreference='Stop'",
+    "foreach($item in (New-Object -ComObject Shell.Application).Namespace(10).Items()) {",
+    "if($item.IsFolder -and $item.Name -match '^originals-[0-9a-f-]{36}$' -and $item.ExtendedProperty('System.Recycle.DeletedFrom') -eq $env:DSH_RETENTION_DIR){$item.Path}}",
+  ].join('\n');
+  const { stdout } = await promisify(execFile)(join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
+    ['-NoProfile', '-NonInteractive', '-Command', script],
+    { windowsHide: true, timeout: 60000, env: { ...process.env, DSH_RETENTION_DIR: dir } });
+  const folders = stdout.split(/\r?\n/).filter(p => /^[A-Z]:\\\$RECYCLE\.BIN\\S-1-[0-9-]+\\\$R[0-9A-Z]+$/i.test(p));
+  for (const f of await readdir(dir)) if (f.startsWith('originals-') && ID.test(f.slice(10))) folders.push(join(dir, f));
+  return folders;
+}
+
+export async function purgeOriginals(folders, id, createdAt, cutoff, signal) {
+  if (!ID.test(id)) throw Error('original identity');
+  for (const folder of folders) {
+    const path = join(folder, id + '.jsonl.zstd');
+    const file = await lstat(path, { bigint: true }).catch(e => { if (e.code !== 'ENOENT') throw e; });
+    if (!file) continue;
+    if (!file.isFile() || file.nlink !== 1n || (await realpath(path)).toLowerCase() !== path.toLowerCase()) throw Error('original path');
+    const proof = await expiryProof(path, { id, createdAt }, cutoff, signal, 4);
+    const current = await lstat(path, { bigint: true });
+    if (!proof.stale || current.ino !== file.ino || current.ctimeNs !== file.ctimeNs) throw Error('original changed');
+    signal.throwIfAborted();
+    await unlink(path);
+  }
+}
+
+async function forget(get, dir, root, id, createdAt) {
+  const reg = get('workspaceRegistry'), store = get('sessionPersistence');
+  const table = get('sessionProjectionCache').table;
+  const record = table.get(id);
+  if (record && record.identity?.createdAt !== createdAt) throw Error('projection identity');
+  const { gone } = await reg.enqueueOperation(() => reg.forgetDeletedSessions([id]));
+  if (!gone.includes(id)) throw Error('still present');
+  reg.announceDeletion(gone);
+  store.drainFlushed();
+  if (await store.stat(id) || get('sessions').get(id)) throw Error('recreated');
+  await table.delete(id);
+  await removeEntry(join(dirname(root), 'storages', 'session_projcache.json'), id, createdAt);
+  await removeEntry(join(dir, 'archive.json'), id);
+  const search = get('sessionSearch');
+  if (search) {
+    try { await search.searchSession({ sessionId: id, query: 'expiry', limit: 1 }); throw Error('search entry retained'); }
+    catch (e) { if (e.code !== 'SESSION_SEARCH_SESSION_NOT_FOUND') throw e; }
+  }
+}
+
+export async function expire({ get, dir, signal, now = Date.now(), preview = false }) {
+  const store = get('sessionPersistence'), reg = get('workspaceRegistry'), cutoff = now - 60 * DAY;
+  if (!await policy(dir) || !store.reserveDeletion || !reg.enqueueOperation || !reg.forgetDeletedSessions
+    || !reg.announceDeletion || !get('sessionProjectionCache')?.table?.delete) throw Error('expiry unavailable');
+  const root = await realpath(store.root), rows = await store.list({ signal });
+  const report = { days: 60, scanned: rows.length, eligible: 0, deleted: 0, held: 0, errors: 0, media: 0 };
+  let folders;
+  const cleanup = async (id, createdAt) => {
+    await forget(get, dir, root, id, createdAt);
+    if (process.platform === 'win32' && basename(dir) === 'subagent-retention') {
+      folders ??= await oldOriginals(dir);
+      await purgeOriginals(folders, id, createdAt, cutoff, signal);
+    }
+  };
+  // Keep only the lifecycle key across a crash. Never use a journal entry to
+  // remove a log: a surviving or recreated log always needs a fresh proof.
+  const journal = join(dir, 'expiry-pending.json');
+  const pending = await readFile(journal, 'utf8').then(JSON.parse, e => {
+    if (e.code !== 'ENOENT') throw e;
+    return {};
+  });
+  const finish = async id => {
+    delete pending[id];
+    if (Object.keys(pending).length) await atomicJson(journal, pending);
+    else await unlink(journal);
+  };
+  if (!preview) for (const [id, createdAt] of Object.entries(pending)) {
+    signal.throwIfAborted();
+    if (!ID.test(id) || !Number.isSafeInteger(createdAt) || createdAt >= cutoff) throw Error('journal identity');
+    try {
+      if (!await store.stat(id) && !get('sessions').get(id)) await cleanup(id, createdAt);
+      await finish(id);
+    } catch (err) {
+      signal.throwIfAborted();
+      report.errors++;
+      report.code = err.code ?? err.name;
+    }
+  }
+  const counts = new Map();
+  for (const { header: h } of rows) counts.set(h.id, 1 + (counts.get(h.id) ?? 0));
+  for (const row of rows) {
+    signal.throwIfAborted();
+    const { id, createdAt } = row.header;
+    if (!ID.test(id) || !Number.isSafeInteger(createdAt) || createdAt >= cutoff || counts.get(id) !== 1) continue;
+    const busy = () => get('sessions').get(id) != null || get('agents').get(id) != null
+      || get('jobs').list(id).some(j => ['running', 'stopping'].includes(j.status));
+    try {
+      if (busy() || store.tracker?.writers?.has(id)) { report.held++; continue; }
+      const files = await snapshotFiles(root, row);
+      const proofs = [];
+      for (const { file } of files) proofs.push(await expiryProof(file, row.header, cutoff, signal));
+      if (!proofs.every((p, i) => files[i].file === row.location.path ? p.expired : p.stale)) continue;
+      const reservation = await store.reserveDeletion(id, { signal });
+      try {
+        const current = await store.stat(id, { signal }), tasks = await get('schedule').catalog();
+        if (current?.header.createdAt !== createdAt || !Array.isArray(tasks)
+          || tasks.some(t => !t.target || (t.target.sessionId === id && (t.status !== 'ended' || t.executionActive)))
+          || !isDeepStrictEqual(files, await snapshotFiles(root, current)) || !await policy(dir) || busy()) {
+          report.held++; continue;
+        }
+        signal.throwIfAborted();
+        report.eligible++;
+        if (proofs.some(p => p.media)) report.media++;
+        if (preview) continue;
+        pending[id] = createdAt;
+        await atomicJson(journal, pending);
+        signal.throwIfAborted();
+        if (busy() || !isDeepStrictEqual(files, await snapshotFiles(root, current))) { report.held++; await finish(id); continue; }
+        await reservation.delete();
+        report.deleted++;
+        await cleanup(id, createdAt);
+        await finish(id);
+      } finally { await reservation.release(); }
+    } catch (err) {
+      signal.throwIfAborted();
+      report.errors++;
+      report.code = err.code ?? err.name;
+    }
+  }
+  return report;
+}
+
 export function registerRetention(ctx) {
   ctx.inject(['profileContext', 'sessionPersistence', 'sessions', 'agents', 'workspaceRegistry', 'schedule', 'jobs'], scope => {
     const get = name => scope.get(name);
@@ -313,7 +562,8 @@ export function registerRetention(ctx) {
           const write = data => atomicJson(join(dir, 'status.json'), { ...report, ...data });
           await write({ state: 'running' });
           try {
-            const summary = await collect({ get, dir, signal: controller.signal });
+            const maintain = await policy(dir) ? expire : collect;
+            const summary = await maintain({ get, dir, signal: controller.signal });
             await write({ state: 'complete', completed: Date.now(), ...summary });
           } catch (err) {
             await write({ state: controller.signal.aborted ? 'stopped' : 'failed', code: err.code ?? err.name });

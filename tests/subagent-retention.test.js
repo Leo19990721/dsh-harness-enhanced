@@ -55,6 +55,15 @@ test('expiration checks every event, native goal changes and exact cutoff', asyn
   header.isSeeded = true;
   await assert.rejects(check([]), /incomplete/);
   assert.equal(await check([active, event('session/end-seed', { inherited: true }), ...events()]), true);
+  const insert = event('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [{ id: 'u', source: { kind: 'user' } }] });
+  const claim = event('agent/inbox/spliced', { target: 'next-turn', start: 0, removedCount: 1, inserted: [] });
+  const cut = event('session/end-seed', { inherited: true });
+  for (const extra of [[insert, cut], [cut, insert, claim], [cut, insert, event('turn/start', { turn: 2 }), claim,
+    event('turn/end', { turn: 2, reason: { kind: 'interrupted' } })]]) {
+    assert.equal(await check(extra), false);
+    assert.equal((await expiryProof(path, header, time + 1, new AbortController().signal)).historical, false);
+  }
+  assert.equal(await check([cut, insert, claim, event('step/start', {})]), true);
   const folder = await realpath(base), copy = join(folder, header.id + '.jsonl.zstd');
   await writeFile(copy, await readFile(path));
   const purge = stamp => purgeOriginals([folder], header.id, stamp, time + 1, new AbortController().signal);

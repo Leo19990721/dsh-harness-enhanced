@@ -2300,6 +2300,12 @@ test('expiry: native locks, mixed-age trees, archive, projection and SQLite sear
   const busy = await create(boundary - 3), scheduled = await create(boundary - 2);
   const queued = await create(boundary - 3, undefined, [{ type: 'agent/inbox/spliced', seq: 2, time: boundary - 2,
     data: { target: 'next-step', start: 0, inserted: [{ id: 'pending' }] } }]);
+  const extra = (type, data) => create(boundary - 3, undefined, [{ type, seq: 2, time: boundary - 2, data }]);
+  const mail = kind => extra('agent/inbox/spliced', { target: 'next-step', start: 0, inserted: [{ source: { kind } }] });
+  const human = await mail('user'), activeGoal = await extra('goal/change', { operation: 'create', goal: { phase: 'active' } });
+  const interrupted = [await mail('agent-message'), await mail('tool-jobs'), await extra('turn/start', { turn: 2 }),
+    await extra('job/registered', { jobId: 'old' }), await extra('goal/change', { operation: 'pause', goal: { phase: 'paused' } })];
+  const stillRunning = await extra('job/registered', { jobId: 'running' });
   const owned = await store.open(busy, 'write');
   t.after(() => owned.close());
   await reg.archiveSession(old);
@@ -2312,7 +2318,7 @@ test('expiry: native locks, mixed-age trees, archive, projection and SQLite sear
   const opts = { dir, now, signal, get: k => ({ schedule: { catalog: async () => [
     { status: 'active', target: { kind: 'session', sessionId: scheduled }, involvedSessionIds: [old] },
     { status: 'ended', target: { kind: 'session', sessionId: old } }] },
-    jobs: { list: () => [] } })[k] ?? ctx.get(k) };
+    jobs: { list: id => id === stillRunning ? [{ status: 'running' }] : [] } })[k] ?? ctx.get(k) };
   await assert.rejects(expire(opts), /unavailable/);
   await writeFile(join(dir, 'expiry.json'), '{"enabled":true,"days":60}');
   assert.equal((await expire({ ...opts, preview: true })).eligible, 0);
@@ -2320,20 +2326,20 @@ test('expiry: native locks, mixed-age trees, archive, projection and SQLite sear
   await assert.rejects(expire(opts), /expiry policy/);
   await writeFile(join(dir, 'expiry.json'), '{"enabled":true,"rootDays":30,"childDays":15}');
   const preview = await expire({ ...opts, preview: true });
-  assert.equal(preview.eligible, 15, JSON.stringify(preview));
+  assert.equal(preview.eligible, 20, JSON.stringify(preview));
   assert.equal(preview.errors, 0, JSON.stringify(preview));
   assert.ok(await store.stat(old));
   const result = await expire(opts);
-  assert.equal(result.deleted, 15, JSON.stringify(result));
-  assert.deepEqual([result.roots, result.children], [3, 12]);
+  assert.equal(result.deleted, 20, JSON.stringify(result));
+  assert.deepEqual([result.roots, result.children, result.historical], [8, 12, 5]);
   assert.equal(result.errors, preview.errors, JSON.stringify(result));
   assert.equal(reg.archivedSessionIds.includes(old), false);
-  for (const id of [old, imported, handoff, child, side, ...batch]) {
+  for (const id of [old, imported, handoff, child, side, ...batch, ...interrupted]) {
     assert.equal(await store.stat(id), undefined);
     assert.equal(ctx.sessionProjectionCache.table.get(id), undefined);
     await assert.rejects(ctx.sessionSearch.searchSession({ sessionId: id, query: 'expiry' }), { code: 'SESSION_SEARCH_SESSION_NOT_FOUND' });
   }
-  for (const id of [young, keep, recentImport, atCut, recentRoot, rewind, fork, busy, scheduled, queued]) assert.ok(await store.stat(id));
+  for (const id of [young, keep, recentImport, atCut, recentRoot, rewind, fork, busy, scheduled, queued, human, activeGoal, stillRunning]) assert.ok(await store.stat(id));
   for (const id of [young, keep]) {
     const handle = await store.open(id, 'read');
     try { assert.equal((await handle.read()).events.at(-1).type, 'turn/end'); }

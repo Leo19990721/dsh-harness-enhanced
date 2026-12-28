@@ -323,8 +323,9 @@ function isChild(header) {
 export async function expiryProof(path, header, cutoff, signal, version = basename(path) === fileName ? 4 : 0) {
   const decoder = createZstdDecompress();
   let seq = 0, first = true, turn, last = header.createdAt, carry = '', idle = true;
-  const jobs = new Set(), inbox = new Map([['next-turn', 0], ['next-step', 0]]);
-  let holds = false, media = false, seed = 0, needsCut = false;
+  const jobs = new Set(), inbox = new Map([['next-turn', []], ['next-step', []]]);
+  let pending = [], interrupted = [];
+  let holds = false, media = false, seed = 0, needsCut = false, paused = false;
   const stamp = n => {
     if (!Number.isSafeInteger(n) || n <= 0) throw Error('time');
     last = Math.max(last, n);
@@ -355,12 +356,33 @@ export async function expiryProof(path, header, cutoff, signal, version = basena
       return;
     }
     stamp(e.time);
+    // Match the native inbox projection: removal claims messages; the first
+    // step admits them. Fork cuts clear claims but retain queued input.
+    if (e.type === 'agent/inbox/spliced') {
+      const queue = inbox.get(d.target), remove = d.removedCount ?? 0;
+      if (!queue || !Number.isSafeInteger(d.start) || d.start < 0 || !Number.isSafeInteger(remove)
+        || remove < 0 || d.start + remove > queue.length || !Array.isArray(d.inserted)) throw Error('inbox');
+      const removed = queue.splice(d.start, remove, ...d.inserted.map(m => ({ id: m.id, kind: m.source?.kind })));
+      if (d.outcome !== 'canceled') pending.push(...removed);
+      else {
+        const discarded = new Set(removed.map(m => m.id).filter(Boolean));
+        for (const m of d.inserted) discarded.delete(m.id);
+        pending = pending.filter(m => !discarded.has(m.id));
+        interrupted = interrupted.filter(m => !discarded.has(m.id));
+      }
+    } else if (e.type === 'step/start') pending = [];
+    else if (e.type === 'turn/end') {
+      interrupted = d.reason?.kind === 'interrupted' ? pending : [];
+      pending = [];
+    }
+    if ((e.type === 'session/end-seed' && d.inherited === true) || seq + 1 === seed) {
+      pending = []; interrupted = [];
+    }
     if (seq++ < seed) return;
     if (e.type === 'session/end-seed' && d.inherited === true) {
       // A fork may still need a matching turn/end immediately after the cut.
       needsCut = false;
-      holds = false; jobs.clear();
-      inbox.set('next-turn', 0); inbox.set('next-step', 0);
+      holds = paused = false; jobs.clear();
       idle = turn === undefined;
     } else if (e.type === 'turn/start') {
       if (turn !== undefined || !Number.isSafeInteger(d.turn)) throw Error('turn');
@@ -372,15 +394,13 @@ export async function expiryProof(path, header, cutoff, signal, version = basena
       idle = false;
     } else if (e.type === 'command/done' && turn === undefined) {
       idle = true;
-    } else if (e.type === 'agent/inbox/spliced') {
-      const count = inbox.get(d.target), remove = d.removedCount ?? 0;
-      if (count === undefined || !Number.isSafeInteger(d.start) || d.start < 0 || !Number.isSafeInteger(remove)
-        || remove < 0 || d.start + remove > count || !Array.isArray(d.inserted)) throw Error('inbox');
-      inbox.set(d.target, count - remove + d.inserted.length);
     } else if (e.type === 'job/registered') jobs.add(d.jobId);
     else if (e.type === 'job/settled') jobs.delete(d.jobId);
     const change = e.type === 'goal/change' ? d : e.type === 'user/message' && d.source?.kind === 'goal' ? d.source.change : undefined;
-    if (change) holds = !(change.operation === 'clear' || (change.operation === 'complete' && change.goal?.phase === 'complete'));
+    if (change) {
+      paused = ['pause', 'edit'].includes(change.operation) && change.goal?.phase === 'paused';
+      holds = !(change.operation === 'clear' || (change.operation === 'complete' && change.goal?.phase === 'complete'));
+    }
   }
   await pipeline(createReadStream(path), decoder, async stream => {
     stream.setEncoding('utf8');
@@ -391,7 +411,14 @@ export async function expiryProof(path, header, cutoff, signal, version = basena
     }
   }, { signal });
   if (first || carry || decoder.bytesWritten !== (await lstat(path)).size || seed > seq || needsCut) throw Error('incomplete');
-  return { stale: last < cutoff, expired: last < cutoff && idle && !holds && !jobs.size && ![...inbox.values()].some(Boolean), media };
+  const messages = [...inbox.values(), pending, interrupted].flat();
+  // A previous process cannot still own a turn. Only release historical
+  // interruptions after a restart and a second live check under the native
+  // lock. Never discard queued human input, unknown sources or active goals.
+  const expired = last < cutoff && idle && !holds && !jobs.size && !messages.length;
+  const historical = last < cutoff && last < Date.now() - process.uptime() * 1000
+    && (!holds || paused) && messages.every(({ kind }) => kind === 'agent-message' || kind === 'tool-jobs');
+  return { stale: last < cutoff, expired, historical, media };
 }
 
 async function snapshotFiles(root, row) {
@@ -480,7 +507,7 @@ export async function expire({ get, dir, signal, now = Date.now(), preview = fal
   if (!limits || !store.reserveDeletion || !reg.enqueueOperation || !reg.forgetDeletedSessions
     || !reg.announceDeletion || !get('sessionProjectionCache')?.table?.delete) throw Error('expiry unavailable');
   const root = await realpath(store.root), rows = await store.list({ signal });
-  const report = { ...limits, scanned: rows.length, eligible: 0, deleted: 0, roots: 0, children: 0, held: 0, errors: 0, media: 0 };
+  const report = { ...limits, scanned: rows.length, eligible: 0, deleted: 0, roots: 0, children: 0, historical: 0, held: 0, errors: 0, media: 0 };
   let folders;
   const cleanup = async (id, createdAt, cutoff) => {
     await forget(get, dir, root, id, createdAt);
@@ -530,7 +557,8 @@ export async function expire({ get, dir, signal, now = Date.now(), preview = fal
       const proofs = [];
       for (const { file } of files) proofs.push(await expiryProof(file, row.header, cutoff, signal));
       if (!proofs.every(p => p.stale)) continue;
-      if (!proofs[files.findIndex(f => f.file === row.location.path)].expired) { report.held++; continue; }
+      const proof = proofs[files.findIndex(f => f.file === row.location.path)];
+      if (!proof.expired && !(limits.rootDays === 30 && proof.historical)) { report.held++; continue; }
       const reservation = await store.reserveDeletion(id, { signal });
       try {
         const current = await store.stat(id, { signal }), tasks = await get('schedule').catalog();
@@ -549,6 +577,7 @@ export async function expire({ get, dir, signal, now = Date.now(), preview = fal
         if (busy() || !isDeepStrictEqual(files, await snapshotFiles(root, current))) { report.held++; await finish(id); continue; }
         await reservation.delete();
         report.deleted++;
+        if (!proof.expired) report.historical++;
         report[child ? 'children' : 'roots']++;
         await cleanup(id, createdAt, cutoff);
         await finish(id);

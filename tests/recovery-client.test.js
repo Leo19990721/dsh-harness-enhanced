@@ -85,6 +85,7 @@ test('the generated module registers only the known turn-tail extension and keep
   loaded.factory(name => { assert.equal(name, 'react'); return react; }).apply({
     slots, effect,
     inject(keys, mount) {
+      if (keys.join(',') === 'sessions') { mount({ sessions: { list: { getSnapshot: () => ({ phase: 'pending' }) } } }); return; }
       if (keys.includes('contextMenus') || keys.includes('uiWorkspace') || keys.includes('uiSession') || keys.includes('uiConversation')
         || keys.join(',') === 'slots,locale,sessions' || keys.join(',') === 'slots,locale,sessions,connection') return;
       assert.deepEqual([...keys], ['slots', 'locale', 'layout', 'sessions', 'conversation', 'connection']);

@@ -2315,7 +2315,9 @@ test('expiry: native locks, mixed-age trees, archive, projection and SQLite sear
   const legacy = join(dir, 'storages', 'session_projcache.json');
   await writeFile(legacy, JSON.stringify({ unit: { name: 'session_projcache', version: 3 }, tables: { sessions: { [old]: saved, [young]: saved } } }));
   await ctx.sessionSearch.searchSession({ sessionId: old, query: 'expiry' });
-  const opts = { dir, now, signal, get: k => ({ schedule: { catalog: async () => [
+  const removed = [], order = [];
+  ctx.on('api-session/removed', id => { removed.push(id); if (id === old) order.push(reg.archivedSessionIds.includes(id)); });
+  const opts = { dir, now, signal, onRemoved: id => ctx.emit('api-session/removed', id), get: k => ({ schedule: { catalog: async () => [
     { status: 'active', target: { kind: 'session', sessionId: scheduled }, involvedSessionIds: [old] },
     { status: 'ended', target: { kind: 'session', sessionId: old } }] },
     jobs: { list: id => id === stillRunning ? [{ status: 'running' }] : [] } })[k] ?? ctx.get(k) };
@@ -2328,11 +2330,15 @@ test('expiry: native locks, mixed-age trees, archive, projection and SQLite sear
   const preview = await expire({ ...opts, preview: true });
   assert.equal(preview.eligible, 20, JSON.stringify(preview));
   assert.equal(preview.errors, 0, JSON.stringify(preview));
+  assert.deepEqual(removed, []);
   assert.ok(await store.stat(old));
   const result = await expire(opts);
   assert.equal(result.deleted, 20, JSON.stringify(result));
   assert.deepEqual([result.roots, result.children, result.historical], [8, 12, 5]);
   assert.equal(result.errors, preview.errors, JSON.stringify(result));
+  assert.deepEqual(order, [true], 'remove notification precedes dropping archive membership');
+  assert.equal(removed.length, result.deleted);
+  assert.deepEqual(new Set(removed), new Set([old, imported, handoff, child, side, ...batch, ...interrupted]));
   assert.equal(reg.archivedSessionIds.includes(old), false);
   for (const id of [old, imported, handoff, child, side, ...batch, ...interrupted]) {
     assert.equal(await store.stat(id), undefined);
@@ -2349,9 +2355,21 @@ test('expiry: native locks, mixed-age trees, archive, projection and SQLite sear
   await ctx.sessionProjectionCache.put(old, saved.identity, saved.rows);
   await writeFile(join(dir, 'expiry-pending.json'), JSON.stringify({ [old]: { ...saved.identity, cutoff: boundary }, [keep]: { ...saved.identity, cutoff: boundary } }));
   assert.equal((await expire(opts)).deleted, 0);
+  assert.deepEqual(removed.slice(result.deleted), [old], 'replay cannot remove a surviving session');
   assert.equal(ctx.sessionProjectionCache.table.get(old), undefined);
   assert.ok(await store.stat(keep));
   await assert.rejects(stat(join(dir, 'expiry-pending.json')), { code: 'ENOENT' });
+  const failed = await create(boundary - 5);
+  await reg.archiveSession(failed);
+  const failingStore = Object.create(store, { reserveDeletion: { value: async id => {
+    if (id !== failed) return store.reserveDeletion(id);
+    return { delete: async () => { throw Error('simulated removal failure'); }, release: async () => {} };
+  } } });
+  const rejected = await expire({ ...opts, get: key => key === 'sessionPersistence' ? failingStore : opts.get(key) });
+  assert.deepEqual([rejected.eligible, rejected.deleted, rejected.errors], [1, 0, 1]);
+  assert.ok(await store.stat(failed));
+  assert.equal(reg.archivedSessionIds.includes(failed), true);
+  assert.equal(removed.includes(failed), false);
 });
 
 test('a native external grandchild outlives its creator; only its tree keeps making progress', async t => {

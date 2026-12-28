@@ -482,11 +482,16 @@ export async function purgeOriginals(folders, id, createdAt, cutoff, signal) {
   }
 }
 
-async function forget(get, dir, root, id, createdAt) {
+async function forget(get, dir, root, id, createdAt, onRemoved) {
   const reg = get('workspaceRegistry'), store = get('sessionPersistence');
   const table = get('sessionProjectionCache').table;
   const record = table.get(id);
   if (record && record.identity?.createdAt !== createdAt) throw Error('projection identity');
+  // Cold logs never emit session/disposed. Retire the list row before
+  // detaching workspace membership or clearing the archive flag; otherwise
+  // the existing sidebar renders that cached summary as a new loose session.
+  if (await store.stat(id) || get('sessions').get(id)) throw Error('recreated');
+  onRemoved(id);
   const { gone } = await reg.enqueueOperation(() => reg.forgetDeletedSessions([id]));
   if (!gone.includes(id)) throw Error('still present');
   reg.announceDeletion(gone);
@@ -502,7 +507,7 @@ async function forget(get, dir, root, id, createdAt) {
   }
 }
 
-export async function expire({ get, dir, signal, now = Date.now(), preview = false }) {
+export async function expire({ get, dir, signal, now = Date.now(), preview = false, onRemoved = () => {} }) {
   const store = get('sessionPersistence'), reg = get('workspaceRegistry'), limits = await policy(dir);
   if (!limits || !store.reserveDeletion || !reg.enqueueOperation || !reg.forgetDeletedSessions
     || !reg.announceDeletion || !get('sessionProjectionCache')?.table?.delete) throw Error('expiry unavailable');
@@ -510,7 +515,7 @@ export async function expire({ get, dir, signal, now = Date.now(), preview = fal
   const report = { ...limits, scanned: rows.length, eligible: 0, deleted: 0, roots: 0, children: 0, historical: 0, held: 0, errors: 0, media: 0 };
   let folders;
   const cleanup = async (id, createdAt, cutoff) => {
-    await forget(get, dir, root, id, createdAt);
+    await forget(get, dir, root, id, createdAt, onRemoved);
     if (process.platform === 'win32' && basename(dir) === 'subagent-retention') {
       folders ??= await oldOriginals(dir);
       await purgeOriginals(folders, id, createdAt, cutoff, signal);
@@ -611,7 +616,8 @@ export function registerRetention(ctx) {
           await write({ state: 'running' });
           try {
             const maintain = await policy(dir) ? expire : collect;
-            const summary = await maintain({ get, dir, signal: controller.signal });
+            const summary = await maintain({ get, dir, signal: controller.signal,
+              onRemoved: id => scope.emit('api-session/removed', id) });
             await write({ state: 'complete', completed: Date.now(), ...summary });
           } catch (err) {
             await write({ state: controller.signal.aborted ? 'stopped' : 'failed', code: err.code ?? err.name });

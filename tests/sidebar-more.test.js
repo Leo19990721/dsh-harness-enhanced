@@ -7,6 +7,23 @@ const compiled = await readFile(new URL('../client.js', import.meta.url), 'utf8'
 const left = 'sidebar.panellist.actions';
 const otherMenus = ['conversation.session.header.views.actions', 'sidebar.right.tab.guide.actions'];
 
+test('hot activation reconciles an existing list once, without filtering loose or remote sessions', async () => {
+  let mod, refreshes = 0;
+  runInNewContext(compiled, { window: { __ModuleLoader__: { load(value) { mod = value; } } } });
+  const mount = sessions => mod.factory().apply({ slots: { inject() {} }, effect() {},
+    inject(keys, fn) { if (keys.join(',') === 'sessions') fn({ sessions }); } });
+  const sessions = { list: { getSnapshot: () => ({ phase: 'pending' }) }, async refresh() { refreshes++; } };
+  mount(sessions);
+  assert.equal(refreshes, 0);
+  sessions.list.getSnapshot = () => ({ phase: 'ready' });
+  mount(sessions);
+  assert.equal(refreshes, 1);
+  mount({ list: sessions.list });
+  mount({ list: sessions.list, async refresh() { throw Error('disconnected'); } });
+  await Promise.resolve();
+  assert.equal(refreshes, 1);
+});
+
 // Exercise the packaged adapter against the exact Slot and observable contract.
 // These tests do not render a sidebar or impersonate an authenticated client.
 function setup({ declared = true, mutable = true, hasMenu = true, rejectRefresh = false } = {}) {

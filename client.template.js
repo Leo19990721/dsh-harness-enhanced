@@ -157,6 +157,14 @@ window.__ModuleLoader__.load({
         ctx.effect(() => attach(window), 'harness-enhanced: expand remaining sessions');
         ctx.effect(() => attachCopyTooltip(window), 'harness-enhanced: dismiss stale code copy tooltips');
         hideSidebarMore(ctx.slots);
+        // Repair pre-upgrade windows once, using the native, host-scoped list.
+        // A cold connection already requests its own initial baseline.
+        ctx.inject(['sessions'], scope => {
+          const { sessions } = scope;
+          if (sessions.list?.getSnapshot?.().phase === 'ready' && typeof sessions.refresh === 'function') {
+            void sessions.refresh().catch(() => scope.logger?.warn('Session list refresh unavailable'));
+          }
+        });
         ctx.inject(['slots', 'uiConversation'], scope => {
           registerCollaborationLabel(scope, require('react'));
           registerQueuePreview(scope, require('react'));

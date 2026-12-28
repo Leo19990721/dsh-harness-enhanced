@@ -304,15 +304,24 @@ async function policy(dir) {
   if (!stat.isFile() || stat.nlink !== 1 || await realpath(path) !== path) throw Error('expiry path');
   const value = JSON.parse(await readFile(path, 'utf8'));
   if (value?.enabled === false) return false;
-  if (value?.enabled !== true || value.days !== 60) throw Error('expiry policy');
-  return true;
+  if (value?.enabled === true && value.days === 60 && !('rootDays' in value) && !('childDays' in value)) {
+    return { rootDays: 60, childDays: 60 };
+  }
+  if (value?.enabled === true && !('days' in value) && value.rootDays === 30 && value.childDays === 15) {
+    return { rootDays: 30, childDays: 15 };
+  }
+  throw Error('expiry policy');
+}
+
+function isChild(header) {
+  return (header.origin === 'subagent' || header.origin === 'side') && !!header.parentSession;
 }
 
 // Read all physical frames, including legacy chunk batches. Refuse incomplete
 // input, sequence gaps, active turns/jobs or mail that has not been consumed.
 export async function expiryProof(path, header, cutoff, signal, version = basename(path) === fileName ? 4 : 0) {
   const decoder = createZstdDecompress();
-  let seq = 0, first = true, turn, last = header.createdAt, carry = '', ended = false;
+  let seq = 0, first = true, turn, last = header.createdAt, carry = '', idle = true;
   const jobs = new Set(), inbox = new Map([['next-turn', 0], ['next-step', 0]]);
   let holds = false, media = false, seed = 0, needsCut = false;
   const stamp = n => {
@@ -351,13 +360,17 @@ export async function expiryProof(path, header, cutoff, signal, version = basena
       needsCut = false;
       holds = false; jobs.clear();
       inbox.set('next-turn', 0); inbox.set('next-step', 0);
-      ended = false;
+      idle = turn === undefined;
     } else if (e.type === 'turn/start') {
       if (turn !== undefined || !Number.isSafeInteger(d.turn)) throw Error('turn');
-      turn = d.turn; ended = false;
+      turn = d.turn; idle = false;
     } else if (e.type === 'turn/end') {
       if (turn === undefined || turn !== d.turn || !d.reason?.kind) throw Error('end');
-      turn = undefined; ended = true;
+      turn = undefined; idle = true;
+    } else if (e.type === 'user/message' || e.type === 'command/run') {
+      idle = false;
+    } else if (e.type === 'command/done' && turn === undefined) {
+      idle = true;
     } else if (e.type === 'agent/inbox/spliced') {
       const count = inbox.get(d.target), remove = d.removedCount ?? 0;
       if (count === undefined || !Number.isSafeInteger(d.start) || d.start < 0 || !Number.isSafeInteger(remove)
@@ -377,7 +390,7 @@ export async function expiryProof(path, header, cutoff, signal, version = basena
     }
   }, { signal });
   if (first || carry || decoder.bytesWritten !== (await lstat(path)).size || seed > seq || needsCut) throw Error('incomplete');
-  return { stale: last < cutoff, expired: last < cutoff && (ended || seq === 0) && !holds && !jobs.size && ![...inbox.values()].some(Boolean), media };
+  return { stale: last < cutoff, expired: last < cutoff && idle && !holds && !jobs.size && ![...inbox.values()].some(Boolean), media };
 }
 
 async function snapshotFiles(root, row) {
@@ -462,13 +475,13 @@ async function forget(get, dir, root, id, createdAt) {
 }
 
 export async function expire({ get, dir, signal, now = Date.now(), preview = false }) {
-  const store = get('sessionPersistence'), reg = get('workspaceRegistry'), cutoff = now - 60 * DAY;
-  if (!await policy(dir) || !store.reserveDeletion || !reg.enqueueOperation || !reg.forgetDeletedSessions
+  const store = get('sessionPersistence'), reg = get('workspaceRegistry'), limits = await policy(dir);
+  if (!limits || !store.reserveDeletion || !reg.enqueueOperation || !reg.forgetDeletedSessions
     || !reg.announceDeletion || !get('sessionProjectionCache')?.table?.delete) throw Error('expiry unavailable');
   const root = await realpath(store.root), rows = await store.list({ signal });
-  const report = { days: 60, scanned: rows.length, eligible: 0, deleted: 0, held: 0, errors: 0, media: 0 };
+  const report = { ...limits, scanned: rows.length, eligible: 0, deleted: 0, roots: 0, children: 0, held: 0, errors: 0, media: 0 };
   let folders;
-  const cleanup = async (id, createdAt) => {
+  const cleanup = async (id, createdAt, cutoff) => {
     await forget(get, dir, root, id, createdAt);
     if (process.platform === 'win32' && basename(dir) === 'subagent-retention') {
       folders ??= await oldOriginals(dir);
@@ -487,11 +500,13 @@ export async function expire({ get, dir, signal, now = Date.now(), preview = fal
     if (Object.keys(pending).length) await atomicJson(journal, pending);
     else await unlink(journal);
   };
-  if (!preview) for (const [id, createdAt] of Object.entries(pending)) {
+  if (!preview) for (const [id, item] of Object.entries(pending)) {
     signal.throwIfAborted();
-    if (!ID.test(id) || !Number.isSafeInteger(createdAt) || createdAt >= cutoff) throw Error('journal identity');
+    const { createdAt, cutoff } = typeof item === 'number' ? { createdAt: item, cutoff: now - 60 * DAY } : item;
+    if (!ID.test(id) || !Number.isSafeInteger(createdAt) || !Number.isSafeInteger(cutoff)
+      || cutoff > now - 15 * DAY || createdAt >= cutoff) throw Error('journal identity');
     try {
-      if (!await store.stat(id) && !get('sessions').get(id)) await cleanup(id, createdAt);
+      if (!await store.stat(id) && !get('sessions').get(id)) await cleanup(id, createdAt, cutoff);
       await finish(id);
     } catch (err) {
       signal.throwIfAborted();
@@ -504,6 +519,7 @@ export async function expire({ get, dir, signal, now = Date.now(), preview = fal
   for (const row of rows) {
     signal.throwIfAborted();
     const { id, createdAt } = row.header;
+    const child = isChild(row.header), cutoff = now - (child ? limits.childDays : limits.rootDays) * DAY;
     if (!ID.test(id) || !Number.isSafeInteger(createdAt) || createdAt >= cutoff || counts.get(id) !== 1) continue;
     const busy = () => get('sessions').get(id) != null || get('agents').get(id) != null
       || get('jobs').list(id).some(j => ['running', 'stopping'].includes(j.status));
@@ -512,26 +528,28 @@ export async function expire({ get, dir, signal, now = Date.now(), preview = fal
       const files = await snapshotFiles(root, row);
       const proofs = [];
       for (const { file } of files) proofs.push(await expiryProof(file, row.header, cutoff, signal));
-      if (!proofs.every((p, i) => files[i].file === row.location.path ? p.expired : p.stale)) continue;
+      if (!proofs.every(p => p.stale)) continue;
+      if (!proofs[files.findIndex(f => f.file === row.location.path)].expired) { report.held++; continue; }
       const reservation = await store.reserveDeletion(id, { signal });
       try {
         const current = await store.stat(id, { signal }), tasks = await get('schedule').catalog();
-        if (current?.header.createdAt !== createdAt || !Array.isArray(tasks)
+        if (current?.header.createdAt !== createdAt || isChild(current.header) !== child || !Array.isArray(tasks)
           || tasks.some(t => !t.target || (t.target.sessionId === id && (t.status !== 'ended' || t.executionActive)))
-          || !isDeepStrictEqual(files, await snapshotFiles(root, current)) || !await policy(dir) || busy()) {
+          || !isDeepStrictEqual(files, await snapshotFiles(root, current)) || !isDeepStrictEqual(limits, await policy(dir)) || busy()) {
           report.held++; continue;
         }
         signal.throwIfAborted();
         report.eligible++;
         if (proofs.some(p => p.media)) report.media++;
         if (preview) continue;
-        pending[id] = createdAt;
+        pending[id] = { createdAt, cutoff };
         await atomicJson(journal, pending);
         signal.throwIfAborted();
         if (busy() || !isDeepStrictEqual(files, await snapshotFiles(root, current))) { report.held++; await finish(id); continue; }
         await reservation.delete();
         report.deleted++;
-        await cleanup(id, createdAt);
+        report[child ? 'children' : 'roots']++;
+        await cleanup(id, createdAt, cutoff);
         await finish(id);
       } finally { await reservation.release(); }
     } catch (err) {

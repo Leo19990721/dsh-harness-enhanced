@@ -1,9 +1,9 @@
 {
   "name": "@local/dsh-harness-enhanced",
-  "version": "0.1.59",
+  "version": "0.1.60",
   "private": true,
   "type": "module",
-  "description": "Expand sessions, simplify the sidebar, recover unsent text, upgrade plugins safely, surface unfinished goals, and improve subagent list and model visibility.",
+  "description": "Coordinate agent teams, track delivery, read teammate progress, simplify the sidebar, recover drafts and safely upgrade plugins.",
   "exports": {
     ".": "./index.js",
     "./subagent-models": "./subagent-models-host.js",
@@ -27,7 +27,7 @@
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
-  "files": ["index.js", "fork-memory-host.js", "history-memory-host.js", "search-memory.js", "memory-trends.js", "subagent-retention.js", "cache-window.js", "cache-window-host.js", "tps-window-host.js", "failed-message.js", "failure-proof.js", "directory-link-host.js", "local-link-path.js", "subagent-models-host.js", "goal-awareness-host.js", "task-continuity-host.js", "coordination-board.js", "goal-tool-policy-host.js", "turn-source.js", "local-sessions-host.js", "subagent-diagnostics-host.js", "model-visibility-host.js", "subagent-ui.js", "subagent-ui-client.js", "client.js", "safe-idle-upgrade-host.js", "safe-idle-upgrade-runtime.js", "safe-idle-upgrade-storage.js", "desktop-restart.js", "desktop-restart-relay.cjs", "desktop-restart.ps1", "restart-continuation.js", "cordis.patch.yml", "locale/**/*.json", "icon.svg", "README.md"],
+  "files": ["index.js", "fork-memory-host.js", "history-memory-host.js", "search-memory.js", "memory-trends.js", "subagent-retention.js", "cache-window.js", "cache-window-host.js", "tps-window-host.js", "failed-message.js", "failure-proof.js", "directory-link-host.js", "local-link-path.js", "subagent-models-host.js", "goal-awareness-host.js", "task-continuity-host.js", "coordination-board.js", "team-host.js", "team-hub.js", "team-native.js", "team-workflow.js", "team-read.js", "team-dispatch.js", "team-followup.js", "goal-tool-policy-host.js", "turn-source.js", "local-sessions-host.js", "subagent-diagnostics-host.js", "model-visibility-host.js", "subagent-ui.js", "subagent-ui-client.js", "client.js", "safe-idle-upgrade-host.js", "safe-idle-upgrade-runtime.js", "safe-idle-upgrade-storage.js", "desktop-restart.js", "desktop-restart-relay.cjs", "desktop-restart.ps1", "restart-continuation.js", "cordis.patch.yml", "locale/**/*.json", "icon.svg", "README.md"],
   "scripts": { "build": "node build.mjs", "test": "node build.mjs --check && node --test" },
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },
@@ -39,10 +39,14 @@
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-host-authentication-desktop": "*",
+    "@deepseek-ai/dsh-storage-domain": "*",
+    "@deepseek-ai/dsh-tools": "*",
     "@deepseek-ai/dsh-scope": "*"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-host-authentication-desktop": { "optional": true },
+    "@deepseek-ai/dsh-storage-domain": { "optional": true },
+    "@deepseek-ai/dsh-tools": { "optional": true },
     "@deepseek-ai/dsh-scope": { "optional": true }
   },
   "dependencies": {

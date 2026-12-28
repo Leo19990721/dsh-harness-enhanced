@@ -133,7 +133,7 @@ function fold(s, { type, data, seq, surfaceOp }) {
     return answered === s.answered && s.previous < 0 && s.closingFrom < 0 ? s : { ...s, answered, previous: -1, closingFrom: -1 };
   }
   if (type === 'subagent/catalog' || (type === 'tool/call' || type === 'tool/ptc-dispatch-start') &&
-      ['subagent', 'subagent_fork', 'send_message', 'remote_send_message', 'local_send_message'].includes(data.name)) {
+      ['subagent', 'subagent_fork', 'send_message', 'team_assign', 'remote_send_message', 'local_send_message'].includes(data.name)) {
     return { ...s, delegated: true, waiting: true };
   }
   if (type === 'tool/call' && ['ask_user_question', 'safe_idle_plugin_upgrade', 'wait_agent'].includes(data.name)) {
@@ -253,6 +253,8 @@ function reminder(create, ctx, agent, s, messages) {
 export async function apply(ctx) {
   const { createUserMessage } = await import('@deepseek-ai/dsh-llm');
   install(ctx, await ctx.sessionProjections.register(projection), createUserMessage);
+  const team = await import('./team-host.js');
+  ctx.inject(team.inject, scope => team.apply(scope));
 }
 
 export function install(ctx, handle, create) {

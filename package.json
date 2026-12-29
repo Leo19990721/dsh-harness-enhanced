@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-harness-enhanced",
-  "version": "0.1.61",
+  "version": "0.1.62",
   "private": true,
   "type": "module",
   "description": "Coordinate agent teams, track delivery, read teammate progress, simplify the sidebar, recover drafts and safely upgrade plugins.",

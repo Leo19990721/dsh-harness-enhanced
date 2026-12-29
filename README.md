@@ -227,6 +227,22 @@ GPT 以最近一次实测输入（含缓存）和输出加上之后的新内容�
 
 同时维护按 Provider 维度的全局路由健康遥测，提供只读工具 `list_model_route_health` 巡检全部已注册 Provider 的实时模型清单及健康态（`healthy` / `no_models` / `failing` / `degraded` / `unknown`）。`subagent-models` 只将目录仍然提供的模型列为候选。自动模式优先排除近期认证或额度硬失败的服务商，父会话当前服务商不因健康分数而被排除。注销或主动清空目录后，迟到的旧查询不会复活原清单。
 
+## 新建子智能体的模型
+
+可在个人 profile 的 `cordis.patch.yml` 为 `subagent-all-models` 配置 `childPolicy`。默认不配置，保留原生默认模型行为。下例中的服务商和模型均为占位符，按需填入本机实际 ID。`fallback` 可省略。
+
+```yaml
+- id: subagent-all-models
+  name: '@local/dsh-harness-enhanced/subagent-models'
+  config:
+    childPolicy:
+      excludeProviders: [provider-to-skip]
+      effort: high
+      fallback: { provider: backup-provider, model: backup-model }
+```
+
+在提供实时选模授权的宿主上，启用后仅影响新派单：普通新建、继承对话的分支、团队补岗跟随主会话此刻的模型，优先使用 High，模型不支持时使用自己的默认档。排除服务商作用于子代理发现、显式选择和自动新建，主会话模型列表不变。原生手选名单开启后仍限制范围。只有主模型被排除或在手选范围外才尝试指定备用；没有获准且可用的路线时提示检查设置，不擅自换到其他订阅。显式选模仍按宿主规则处理，续办原成员保留其原模型。`tests/run-installed-routes.ps1` 可用实装宿主和隔离适配器验证，不访问订阅。
+
 ## 模型列表可见性过滤
 
 内置独立开关模块 `harness-enhanced-model-visibility`（`@local/dsh-harness-enhanced/model-visibility`，默认 `hiddenModels: {}`）。按服务商黑名单过滤 `ctx.llm.listModels(provider)` 的返回清单，覆盖原生 `deepseek-account`、`antigravity`、`codex` 等所有已注册服务商，隐藏不常用的旧模型并同步从子智能体自动发现中排除；模型目录变更按服务商合并刷新，注销前启动的慢查询不会把已清除的结果写回来。新发布模型在服务商自动模式下随目录出现；订阅设置的手动白名单、账号池限制、隐藏清单各自保留。在 `0.2.2-rc.5` 上，首次创建子智能体策略时读取可用模型，不改历史授权或已继承的范围。在 `0.3.0-rc.1` 上沿用原生实时授权，目录变化会影响后续发现和显式委派。打开原生手选时，名单就是授权上限；停用增强模块后恢复原生处理。

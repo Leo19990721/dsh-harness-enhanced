@@ -1,9 +1,11 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { DEFAULT_HEALTH_COOLDOWN_MS, isProviderHardFailing } from './subagent-diagnostics-host.js';
 import { isModelHidden } from './model-visibility-host.js';
 
 const DEFAULT_TIMEOUT_MS = 12_000;
 const POLICY_EVENT_TYPE = 'subagent/model-selection-policy';
 const LIVE_LAYER = Symbol.for('dsh-harness-enhanced.subagent-grant-layer');
+const INTENT = Symbol.for('dsh-harness-enhanced.child-tool-intent');
 const FILTERED_EMPTY = Symbol.for('dsh-harness-enhanced.model-visibility-filtered-empty');
 const ACCESS_REVOKED = new Set(['ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_TOKEN_INVALID', 'AGY_LOGIN_REQUIRED', 'NO_ADAPTER']);
 
@@ -98,7 +100,7 @@ function availableRoutes(ctx, llm, cache, agent, options, manual) {
   const registered = providersOf(llm);
   const candidates = new Map();
   function add(provider, model) {
-    if (!registered.has(provider) || !isNonEmptyString(model) || isModelHidden(llm, provider, model)) return;
+    if (options.excluded?.has(provider) || !registered.has(provider) || !isNonEmptyString(model) || isModelHidden(llm, provider, model)) return;
     const key = `${provider}\0${model}`;
     candidates.set(key, { provider, model });
   }
@@ -146,30 +148,91 @@ export async function discoverAllowedModelRoutes(ctx, agent, cache = new Map(), 
 // The modern Host asks synchronously at discovery AND explicit delegation.
 // Decorate only this injected service instance. The native method remains the
 // authority for an enabled manual list, validation errors and later edits.
-function installLiveRoutes(ctx, service, llm, cache, signal) {
-  const own = Object.getOwnPropertyDescriptor(service, 'allowedRoutes');
-  const original = service.allowedRoutes;
-  function allowedRoutes() {
-    const manual = original.call(this);
-    if (signal.aborted) return manual;
-    // [] means none; undefined would silently authorize the caller's parent.
-    return availableRoutes(ctx, llm, cache, undefined, {}, manual);
-  }
+function decorate(ctx, service, key, wrap) {
+  const own = Object.getOwnPropertyDescriptor(service, key);
+  const original = own?.value?.[LIVE_LAYER]?.original ?? service[key];
+  const method = wrap(original);
   // A replacement can mount before the old plugin's cleanup runs. Skip any
   // retired layers on restoration without displacing other decorators.
-  allowedRoutes[LIVE_LAYER] = { own, signal };
+  const layer = method[LIVE_LAYER] = { own, original, retired:false };
   ctx.effect(() => {
-    Object.defineProperty(service, 'allowedRoutes', {
-      configurable: true, writable: true, enumerable: own?.enumerable ?? false, value: allowedRoutes,
+    Object.defineProperty(service, key, {
+      configurable: true, writable: true, enumerable: own?.enumerable ?? false, value: method,
     });
     return () => {
-      if (Object.getOwnPropertyDescriptor(service, 'allowedRoutes')?.value !== allowedRoutes) return;
+      layer.retired = true;
+      if (Object.getOwnPropertyDescriptor(service, key)?.value !== method) return;
       let previous = own;
-      while (previous?.value?.[LIVE_LAYER]?.signal.aborted) previous = previous.value[LIVE_LAYER].own;
-      if (previous) Object.defineProperty(service, 'allowedRoutes', previous);
-      else delete service.allowedRoutes;
+      while (previous?.value?.[LIVE_LAYER]?.retired) previous = previous.value[LIVE_LAYER].own;
+      if (previous) Object.defineProperty(service, key, previous);
+      else delete service[key];
     };
-  }, 'harness-enhanced-subagent-models: live authorization');
+  }, `harness-enhanced-subagent-models: ${key}`);
+  return original.bind(service);
+}
+
+const sameRoute = (a, b) => !!a && !!b && a.provider === b.provider && a.model === b.model;
+
+// A configured default and an explicit choice have identical activation specs.
+// Carry only the distinction through the native tool; never rewrite tool args,
+// skip guards, change the parent or race by swapping a global default.
+function installChildPolicy(ctx, selection, llm, policy, nativeRoutes, latest, generation) {
+  const service = ctx.get('subagents');
+  // Keep the call token (not the Agent) across a hot replacement, so a call
+  // delayed in another middleware cannot fall through to a stale Host default.
+  if (!service[INTENT]) Object.defineProperty(service, INTENT, { value:{ intent:new AsyncLocalStorage(), layers:new Set() }, configurable:true });
+  const { intent, layers } = service[INTENT];
+  const lifetime = new AbortController(), signal = lifetime.signal;
+  const active = () => [...layers].at(-1) === signal;
+  ctx.effect(() => {
+    layers.add(signal);
+    return () => { layers.delete(signal); lifetime.abort(); };
+  }, 'harness-enhanced-subagent-models: end policy');
+  const changed = () => Object.assign(new Error('Child model settings changed. Check the current selection before retrying.'), { code:'PROVIDER_CHANGED' });
+  const excluded = new Set(policy.excludeProviders ?? []);
+  ctx.on('tools/execute', (exec, next) => {
+    if (!exec.agent || !['subagent', 'subagent_fork'].includes(exec.name)) return next();
+    if (!active()) return next();
+    const args = exec.arguments;
+    const explicit = !!(args.provider || args.model || args.reasoning_effort);
+    return intent.run({ id:exec.agent.id, signal, explicit }, next);
+  }, { global:true });
+
+  function choose(parent) {
+    const current = parent.model.current();
+    const manual = nativeRoutes();
+    const eligible = route => route && !excluded.has(route.provider) && (!manual || manual.some(r => sameRoute(r, route)));
+    // Only a policy exclusion can change subscription. During a catalog refresh
+    // a live parent may still use its exact adapter, never the stale default.
+    const route = eligible(current) ? current : policy.fallback;
+    if (eligible(route) && !isModelHidden(llm, route.provider, route.model)
+      && (selection.allowedRoutes()?.some(r => sameRoute(r, route))
+        || (route === current && latest.get(route.provider)?.pending && providersOf(llm).has(route.provider)))) return route;
+    throw Object.assign(new Error('No permitted parent or fallback model. Check list_subagent_models or the child settings.'), { code:'MODEL_ROUTE_NOT_ALLOWED' });
+  }
+
+  decorate(ctx, service, 'startActivation', original => function startActivation(spec) {
+    const call = intent.getStore();
+    if (!active() || !call || call.id !== spec.parent?.id || !['spawn','fork'].includes(spec.provider)) {
+      return original.call(this, spec);
+    }
+    return intent.exit(async () => {
+      if (call.signal !== signal || signal.aborted) throw changed();
+      if (call.explicit) return original.call(this, spec);
+      const { provider, model } = choose(spec.parent);
+      const epoch = generation(provider), backend = service.getProvider(spec.provider);
+      const stop = AbortSignal.any([signal, spec.signal]);
+      stop.throwIfAborted();
+      const info = await llm.resolveModelInfo(provider, model, stop);
+      stop.throwIfAborted();
+      if (!active() || generation(provider) !== epoch || service.getProvider(spec.provider) !== backend
+        || !sameRoute({ provider, model }, choose(spec.parent))) throw changed();
+      const effort = policy.effort ?? 'high';
+      // An own undefined clears inherited effort; omission would copy Max/Low.
+      const reasoningEffort = info.reasoning?.efforts?.find(level => level.id === effort)?.id;
+      return original.call(this, { ...spec, agentOptions:{ ...spec.agentOptions, provider, model, reasoningEffort } });
+    });
+  });
 }
 
 export function apply(ctx, config = {}) {
@@ -182,6 +245,9 @@ export function apply(ctx, config = {}) {
   const cache = new Map();
   const latest = lookupState(cache);
   const lifetime = new AbortController();
+  const generations = new Map();
+  const generation = id => Math.max(generations.get(id) ?? 0, generations.get(null) ?? 0);
+  let epoch = 0;
   const signal = lifetime.signal;
   ctx.effect(() => () => lifetime.abort(), 'harness-enhanced-subagent-models: abort');
 
@@ -190,6 +256,8 @@ export function apply(ctx, config = {}) {
   let pending, all = false;
   const warmCache = provider => {
     if (signal.aborted) return;
+    if (!isNonEmptyString(provider)) generations.clear();
+    generations.set(isNonEmptyString(provider) ? provider : null, ++epoch);
     if (isNonEmptyString(provider)) invalidate(cache, provider);
     else {
       all = true;
@@ -211,7 +279,17 @@ export function apply(ctx, config = {}) {
   ctx.on('llm/models-updated', warmCache);
   warmCache();
 
-  if (modern) installLiveRoutes(ctx, selection, llm, cache, signal);
+  if (modern) {
+    const policy = config.childPolicy;
+    const excluded = new Set(policy?.excludeProviders ?? []);
+    const nativeRoutes = decorate(ctx, selection, 'allowedRoutes', original => function allowedRoutes() {
+      const manual = original.call(this);
+      if (signal.aborted) return manual;
+      // [] means none; undefined would silently authorize the caller's parent.
+      return availableRoutes(ctx, llm, cache, undefined, { excluded }, manual);
+    });
+    if (policy) ctx.inject(['tools','subagents'], scope => installChildPolicy(scope, selection, llm, policy, nativeRoutes, latest, generation));
+  }
 
   ctx.on('agent/created', async ({ agent, signal: creating }) => {
     const target = agent?.session;

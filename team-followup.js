@@ -1,5 +1,7 @@
 import { CONTINUITY_SOURCE, isContinuityNotice, isDirectOwnerInput, isForeignSource } from './turn-source.js';
 import { ownerRequest } from './team-hub.js';
+import { nativeAllowed, permitsNative } from './team-native.js';
+import { visibleCards } from './coordination-board.js';
 
 const CHECK = 'Team follow-up · turn ';
 const closing = m => isContinuityNotice(m.source) && m.source.summary?.startsWith(CHECK);
@@ -38,6 +40,7 @@ function observe(windows, session, { type, data, seq, surfaceOp }) {
     if (closing(data)) prior.checked = true;
     if (data.id && prior.notice?.id === data.id) {
       for (const item of prior.notice.items) prior.seen.set(item.id, item.key);
+      if (prior.notice.signature) prior.signature = prior.notice.signature;
       prior.summarized = true;
       prior.notice = undefined;
     }
@@ -58,10 +61,10 @@ function observe(windows, session, { type, data, seq, surfaceOp }) {
   }
 }
 
-function eligible(ctx, agent, window, turn, signal) {
+function eligible(ctx, agent, window, turn, signal, admitted = false) {
   if (!window || window.turn !== turn || window.waiting || signal.aborted
     || agent.status !== 'running' || agent.id !== agent.session.header.id || agent.options?.subagentDepth > 0
-    || foreignModel(agent) || pending(agent)) return false;
+    || foreignModel(agent) || !admitted && pending(agent)) return false;
   const agents = ctx.get('agents');
   if (agents && agents.get(agent.id) !== agent) return false;
   const goal = ctx.get('goals')?.get(agent);
@@ -107,7 +110,32 @@ function gap(ctx, snapshot, task, meta, reports, blocked) {
   if (reason === 'completed' || owner) return 'owner inactive; check unfinished handoff';
 }
 
-function gaps(ctx, snapshot, w, reports, passive) {
+function coverage(scope) {
+  const total = scope?.total;
+  if (!Number.isSafeInteger(total) || total <= 0) return '';
+  return ['done','verified','confirmed'].filter(k => Number.isSafeInteger(scope[k]) && scope[k] >= 0 && scope[k] < total)
+    .map(k => `${k} ${scope[k]}/${total}`).join(' ');
+}
+
+// Only enum values and numeric facts go into a scheduling snapshot. A free
+// text due date belongs in team_overview, not in prompts or a ranking rule.
+function fact(task, meta, reports, blocked) {
+  const scope = coverage(meta.scope);
+  if (!/^task-[1-9]\d{0,15}$/.test(task.id) || meta.revision !== task.revision || !Number.isSafeInteger(task.revision) || task.revision < 1
+    || !['review','accepted','working','delivered'].includes(meta.phase) || task.status === 'deleted'
+    || reports.get(task.ownerId) === 'aborted' || blocked.has(task.ownerId) || meta.phase === 'delivered' && !scope) return;
+  const phase = meta.phase !== 'working' ? meta.phase : task.status === 'completed' ? 'completed'
+    : task.status === 'pending' ? task.ready ? 'ready' : 'blocked' : 'working';
+  const priority = ['low','normal','high'].includes(meta.priority) ? ` ${meta.priority}` : '';
+  const wait = meta.phase === 'review' && Number.isSafeInteger(meta.reviewAtMs) && meta.reviewAtMs > 0
+    ? Math.floor((Date.now() - meta.reviewAtMs) / 60000) : -1;
+  const stop = reports.get(task.ownerId);
+  const outcome = ['error','refusal','max-tokens','completed'].includes(stop) ? stop : undefined;
+  return { id:task.id, owner: task.ownerId, outcome, line: `${task.id}@${task.revision} ${phase}${priority}${scope ? ' '+scope : ''}`,
+    age: wait >= 0 ? ` waiting ${wait}m` : '', handoff: phase === 'review' || phase === 'accepted' };
+}
+
+function gaps(ctx, snapshot, w, reports, passive, facts) {
   const { root, tasks, state } = snapshot;
   const blocked = awaitingDecision(ctx);
   if (blocked.has(root.id)) return [];
@@ -120,17 +148,24 @@ function gaps(ctx, snapshot, w, reports, passive) {
     if (!origins.has(seq)) origins.set(seq, ownerRequest(root.session, seq) ? seq : -1);
     return origins.get(seq);
   }
-  const added = w.owner && w.created && tasks.some(t => w.created.has(t.id)
-    && verified(state.tasks[t.id]?.sourceSeq) >= w.start);
+  // Dispatch and lead actions are offsets, not user-message identities. They
+  // establish activity on this card only, never what the user authorized.
+  const position = seq => Number.isSafeInteger(seq) && seq >= w.floor && seq <= root.session.seq ? seq : -1;
+  const added = w.owner && w.created && tasks.some(t => {
+    const meta = state.tasks[t.id];
+    return w.created.has(t.id) && verified(meta?.sourceSeq) >= 0
+      && Math.max(meta.sourceSeq, position(meta.dispatchedAt)) >= w.start;
+  });
   let related = false;
   for (const task of tasks) {
     const meta = state.tasks[task.id];
     if (!meta) continue;
-    // Keep the original request for verification. Only a new owner-backed
-    // dispatch or lead action, not the submission itself, renews an old card.
+    // Historical latestSeq/leadActionSeq may refer to unrelated interjections.
+    // Only a trusted brief or actual activity can renew the original request.
     const original = verified(meta.sourceSeq);
     if (meta.sourceSeq !== undefined && original < 0) continue;
-    const request = Math.max(original, original >= 0 ? verified(meta.latestSeq) : -1, verified(meta.leadActionSeq));
+    const request = Math.max(original, original >= 0 ? verified(meta.briefSeq) : -1,
+      original >= 0 ? position(meta.dispatchedAt) : -1, position(meta.leadActionAt));
     if (request < 0) continue;
     const historical = request < w.floor;
     if (historical && !(passive && w.inspect && ['review','accepted'].includes(meta.phase))) continue;
@@ -145,11 +180,14 @@ function gaps(ctx, snapshot, w, reports, passive) {
     // board alone is not evidence to reopen the previous work.
     if (task.ownerId && reports.has(task.ownerId) && reports.get(task.ownerId) !== 'aborted'
       || w.owner && (w.changed || request >= w.start || meta.acceptedAt >= w.start || meta.submittedAt >= w.start)) related = true;
+    const row = facts && fact(task, meta, reports, blocked);
+    if (row) facts.push(row);
     const reason = gap(ctx, snapshot, task, meta, reports, blocked);
     if (!reason) continue;
     const key = `${request}:${task.revision}:${reason}`;
     const rank = meta.priority === 'high' ? 0 : meta.priority === 'low' ? 2 : 1;
     const item = { id: task.id, key, reason, rank };
+    if (row) row.item = item;
     if (w.seen.get(task.id) !== key) candidates.push(item);
     else if (added && !w.summarized && request < w.start && (meta.phase === 'review' || meta.phase === 'accepted')) carried.push(item);
   }
@@ -160,11 +198,39 @@ function gaps(ctx, snapshot, w, reports, passive) {
   return candidates.length ? candidates.sort((a, b) => a.rank - b.rank).concat(carried) : [];
 }
 
+function page(facts, incoming) {
+  const senders = new Set(incoming.filter(m => child(m.source)).map(m => m.source.senderSessionId));
+  // Order the excerpt by what arrived, not what must be done first.
+  const rows = facts.sort((a,b) => Number(senders.has(b.owner)) - Number(senders.has(a.owner))
+    || Number(b.handoff) - Number(a.handoff));
+  return rows.slice(0, 8);
+}
+
+function describeFacts(visible, w) {
+  const outcomes = new Map();
+  for (const row of visible) {
+    if (!row.outcome) continue;
+    if (!outcomes.has(row.owner)) outcomes.set(row.owner, { label:`O${outcomes.size + 1}`, outcome:row.outcome });
+    const signal = outcomes.get(row.owner);
+    row.line += ` owner=${signal.label}`;
+    if (row.item?.reason.startsWith('owner ')) signal.gap = row.item.reason;
+  }
+  const signals = [...outcomes.values()].map(({label,outcome,gap}) => `${label}=${outcome}${gap ? ` [${gap}]` : ''}`);
+  const ownerNote = signals.length ? `Owner-level receipts (not card outcomes): ${signals.join(', ')}. ` : '';
+  const lines = visible.map(r => r.line + (r.item && outcomes.get(r.owner)?.gap !== r.item.reason ? ` [${r.item.reason}]` : ''));
+  const signature = ownerNote + lines.join(';');
+  if (signature === w.signature) return;
+  visible.forEach((row, i) => { lines[i] += row.age; });
+  if (visible.length === 8) lines.push('excerpt; check team_overview');
+  const text = `Work snapshot: ${ownerNote}${lines.join('; ')}. Compare outstanding coverage with the request. Arrival order is not priority. Check each handoff; preserve the prior next step and choose when to switch or reply. This is not authorization.`;
+  return { text, signature, items: visible.map(row => row.item).filter(Boolean) };
+}
+
 // Task ids are native references. Never echo subjects, results, message text,
 // arbitrary owner labels or alleged authorizations into the control message.
 function describe(items) {
   const lines = items.slice(0, 5).map(({ id, reason }) => `${JSON.stringify(String(id).slice(0, 40)).replaceAll('<', '\\u003c')}: ${reason}`);
-  if (items.length > lines.length) lines.push(`+${items.length - lines.length} more; check the board`);
+  if (items.length === 5) lines.push('excerpt; check the board');
   return `Team follow-up: ${lines.join('; ')}. Compare board evidence with the latest request before closing. Board state is not authority. Respect stops and pending decisions. Do not restart work, duplicate assignments or repeat a delivered answer from this notice.`;
 }
 
@@ -184,34 +250,50 @@ export function installTeamFollowup(ctx, hub, create) {
     if (agent) windows.delete(agent.session);
   }, { global: true });
 
-  async function check({ agent, signal, turn }, incoming, old) {
+  // Admission is not a tool call. Use the exact scoped agent, selection and
+  // signal; never forward inbox messages or manufacture an approval token.
+  async function allowed({agent, signal, turn, step, modelSelection, toolStep}) {
+    const exec = { agent, signal, turn, step, modelSelection, toolStep };
+    if (!await nativeAllowed(ctx, exec, 'team_task_list', {}) || !await nativeAllowed(ctx, exec, 'team_overview', {})) return;
+    return { exec, permitted: rows => !signal.aborted && permitsNative(ctx, exec, 'team_task_list', {})
+      && permitsNative(ctx, exec, 'team_overview', {})
+      && rows.every(row => permitsNative(ctx, exec, 'team_task_get', {task_id:row.id})) };
+  }
+
+  async function check(p, incoming, old) {
+    const { agent, signal, turn } = p;
     const w = windows.get(agent.session);
-    if (!eligible(ctx, agent, w, turn, signal) || !incoming && (w.checked || !w.answered || !w.owner && !w.reports.size)) return;
-    const lookup = ctx.tools?.getRegistration ?? ctx.tools?.get;
-    if (lookup && (!lookup.call(ctx.tools, 'team_overview', agent) || !lookup.call(ctx.tools, 'team_task_list', agent))) return;
+    if (!eligible(ctx, agent, w, turn, signal, !!incoming) || !incoming && (w.checked || !w.answered || !w.owner && !w.reports.size)) return;
+    const seq = agent.session.seq;
+    const access = await allowed(p);
+    if (!access?.permitted([]) || seq !== agent.session.seq || windows.get(agent.session) !== w) return;
     const reports = new Map(w.reports);
     for (const m of incoming ?? []) if (child(m.source)) reports.set(m.source.senderSessionId, m.source.stopReason);
-    const seq = agent.session.seq;
     if (incoming) w.refresh = false;
     const snapshot = await hub.snapshot(agent, signal);
     if (!snapshot || snapshot.root !== agent || !snapshot.tasks.length) { w.inspect = false; return; }
-    const items = gaps(ctx, snapshot, w, reports, incoming && !incoming.some(m => child(m.source)));
+    const facts = incoming?.some(m => isDirectOwnerInput(m.source)) ? [] : undefined;
+    const gapsNow = gaps(ctx, snapshot, w, reports, incoming && !incoming.some(m => child(m.source)), facts);
     w.inspect = false;
-    if (!items.length) return;
-    const text = describe(items);
+    const visible = await visibleCards(ctx, access.exec, facts ? page(facts,incoming) : gapsNow.slice(0,5));
+    if (!visible.length) return;
+    const summary = facts && describeFacts(visible, w);
+    if (facts && !summary) return;
+    const items = summary?.items ?? visible;
+    const text = summary?.text ?? describe(items);
     const block = { type: 'text', text: `<system-reminder>\n${text}\n</system-reminder>` };
     const message = old ? { ...old, content: [...old.content, block] }
       : (create ?? (await import('@deepseek-ai/dsh-llm')).createUserMessage)({
         source: { kind: CONTINUITY_SOURCE, form: 'notice', summary: incoming ? 'Checking Team handoffs' : CHECK + turn }, content: [block] });
     // Arrival, cancellation, mode changes and disposal can race snapshot I/O.
-    if (windows.get(agent.session) !== w || seq !== agent.session.seq || !eligible(ctx, agent, w, turn, signal)
-      || snapshot.tree.rootOf(agent) !== agent || !snapshot.teams.isEnabled(agent)) return;
-    w.notice = { id: message.id, items };
+    if (windows.get(agent.session) !== w || seq !== agent.session.seq || !eligible(ctx, agent, w, turn, signal, !!incoming)
+      || snapshot.tree.rootOf(agent) !== agent || !snapshot.teams.isEnabled(agent) || !access.permitted(visible)) return;
+    w.notice = { id: message.id, items, signature: summary?.signature };
     return message;
   }
 
   ctx.on('agent/pre-step', async (p, next) => {
-    const d = await next();
+    let d = await next();
     if (d.kind !== 'enter' || p.signal.aborted) return d;
     const w = windows.get(p.agent.session);
     const external = foreignModel(p.agent, p.modelSelection);
@@ -222,18 +304,22 @@ export function installTeamFollowup(ctx, hub, create) {
       try {
         if (!external && w?.notice && eligible(ctx, p.agent, w, p.turn, p.signal)
           && !d.messages.some(x => isDirectOwnerInput(x.source) || excluded(x.source))) {
-          const view = await hub.snapshot(p.agent, p.signal);
-          if (view?.root === p.agent && windows.get(p.agent.session) === w && eligible(ctx,p.agent,w,p.turn,p.signal)) {
+          const access = await allowed(p);
+          const visible = access && await visibleCards(ctx, access.exec, w.notice.items);
+          const view = visible?.length === w.notice.items.length && await hub.snapshot(p.agent, p.signal);
+          if (view?.root === p.agent && windows.get(p.agent.session) === w && eligible(ctx,p.agent,w,p.turn,p.signal) && access.permitted(visible)) {
             const keys = new Map(gaps(ctx,view,w,w.reports,false).map(item => [item.id,item.key]));
             valid = w.notice.items.every(item => keys.get(item.id) === item.key);
           }
         }
       } catch { /* No stale check can stand in for owner input. */ }
-      return stripStale(d, p.messages ?? [], m => valid && w.notice.id === m.id && m.source.summary === CHECK + p.turn);
+      d = stripStale(d, p.messages ?? [], m => valid && w.notice.id === m.id && m.source.summary === CHECK + p.turn);
+      if (valid || !d.messages.length) return d;
     }
     const passive = w?.owner && (w.inspect || w.refresh && w.seen.size) && !w.summarized;
-    if (external || !passive && !d.messages.some(m => child(m.source))
-      || d.messages.some(m => excluded(m.source) || isDirectOwnerInput(m.source))) return d;
+    const receipt = d.messages.some(m => child(m.source));
+    const steer = d.messages.some(m => isDirectOwnerInput(m.source)) && (w?.owner || w?.reports.size || receipt);
+    if (external || !passive && !receipt && !steer || d.messages.some(m => excluded(m.source))) return d;
     try {
       const old = d.messages.find(m => isContinuityNotice(m.source));
       const note = await check(p, d.messages, old);

@@ -19,7 +19,7 @@ function fixture({provider='fixture',origin,cut=0}={}) {
   const tasks=[], state={tasks:{},reminders:{},operations:{}}, requests=[];
   const services={agents,goals:{get:()=>h.goal},agentTeams:{isEnabled:()=>h.enabled,listTasks:()=>tasks},
     subagents:{rootOf:a=>a.root??agent},typertGateway:{getPendingRemoteEvents:()=>requests}};
-  const ctx={...services,get:k=>services[k],on:(k,handler)=>{handlers[k]=handler;}};
+  const ctx={...services,get:k=>services[k],on:(k,handler)=>{handlers[k]=handler;},tools:{get:name=>({name})}};
   const realHub=createTeamHub(ctx,{get:()=>state});
   const hub={async snapshot(...args) { h.reads++; await h.race?.();return realHub.snapshot(...args); }};
   installTeamFollowup(ctx,hub,create);
@@ -41,7 +41,7 @@ function fixture({provider='fixture',origin,cut=0}={}) {
     tasks.push(task);state.tasks[id]={priority:'normal',sourceSeq,phase:'working',revision:task.revision,result:'private result',...meta};
     emit('team/task',{version:2,teamId:agent.id,task});return task;
   }
-  const h={handler:handlers,session,agent,inbox,requests,control,agents,services,enabled:true,reads:0,events,state,tasks,emit,
+  const h={handler:handlers,session,agent,inbox,requests,control,agents,services,ctx,enabled:true,reads:0,events,state,tasks,emit,
     start,end,answer,stop,prepare,card,commit,message,reset:()=>installTeamFollowup(ctx,hub,create)};
   return h;
 }
@@ -49,6 +49,136 @@ function fixture({provider='fixture',origin,cut=0}={}) {
 const assigned={status:'in_progress',ready:false,ownerId:'worker',ownerName:'person'};
 const complete={...assigned,status:'completed'};
 const worker=(status='running')=>({id:'worker',status,inbox:{nextStep:[],nextTurn:[]}});
+
+test('read guards, missing declarations and rejected admission never expose Team facts or consume the notice',async()=>{
+  for(const mode of ['team_overview','team_task_list','throw','toolStep','changed']) {
+    const h=fixture();h.start();h.card('task-1',{phase:'review'},complete);
+    let denied=mode!=='changed';const checks=[];
+    h.ctx.tools.getRegistration=()=>({});
+    h.ctx.tools.checkGuards=req=>{
+      checks.push(req);if(mode==='throw')throw Error('policy failed');
+      return denied && (mode===req.name || mode==='changed')?'denied':undefined;
+    };
+    if(mode==='changed')h.race=()=>{denied=true;};
+    const messages=[h.message(owner),h.message(receipt())],selection={provider:'fixture'};
+    const extra={step:3,modelSelection:selection,...(mode==='toolStep'?{toolStep:{declares:()=>false}}:{})};
+    const d=await h.prepare(messages,extra);assert.equal(d.messages,messages,mode);
+    if(mode!=='changed')assert.equal(h.reads,0);
+    if(mode!=='toolStep') {
+      assert.ok(checks.length);assert.ok(checks.every(c=>c.agent===h.agent && c.step===3 && c.turn===1 && c.signal===h.control.signal));
+      h.answer();assert.equal(await h.stop(),undefined);
+    }
+    h.ctx.tools.checkGuards=()=>undefined;h.race=undefined;
+    const open=await h.prepare(messages);assert.match(text(open.messages[2]),/Work snapshot/);
+  }
+  const h=fixture();h.start();h.card('task-1',{phase:'review'},complete);h.answer();assert.ok(await h.stop());
+  h.ctx.tools.checkGuards=({name})=>name==='team_task_list'?'denied':undefined;
+  assert.deepEqual((await h.prepare(h.inbox.nextStep.splice(0))).messages,[]);
+});
+
+test('idle worker handoff is explicitly visible before deduplication; hidden gaps still reach closing review',async()=>{
+  const h=fixture();h.start();h.agents.set('worker',worker('idle'));
+  for(let i=1;i<=9;i++)h.card(`task-${i}`,{},assigned);
+  const d=await h.prepare([h.message(owner)]);assert.match(text(d.messages[1]),/task-1@1 working normal.*owner inactive/);
+  d.messages.forEach(h.commit);h.answer();const extra=text(await h.stop());
+  assert.match(extra,/"task-9": owner inactive/);assert.doesNotMatch(extra,/"task-1":/);
+});
+
+test('one worker failure is reported once at owner level, never as separate card outcomes',async()=>{
+  const h=fixture();h.start();h.card('task-1',{},assigned);h.card('task-2',{},assigned);
+  const d=await h.prepare([h.message(owner),h.message(receipt('worker','error'))]);const body=text(d.messages[2]);
+  assert.equal(body.match(/error/g)?.length,1);assert.match(body,/owner.*error.*task-1.*task-2/i);
+  assert.equal(body.match(/owner stopped unexpectedly/g)?.length,1);
+  assert.doesNotMatch(body,/receipt=error|private|worker/);d.messages.forEach(h.commit);h.answer();assert.equal(await h.stop(),undefined);
+});
+
+test('per-card policy removes hidden rows, counts and pending notices with bounded preflight',async()=>{
+  const h=fixture();h.start();const checked=new Set();let denied=new Set(['task-1']);
+  h.ctx.tools.checkGuards=({name,arguments:args})=>{
+    if(name==='team_task_get') {checked.add(args.task_id);return denied.has(args.task_id)?'denied':undefined;}
+  };
+  h.card('task-1',{phase:'review',scope:{total:42,done:2}},complete);
+  h.card('task-2',{phase:'accepted'},complete);
+  const d=await h.prepare([h.message(owner),h.message(receipt())]);
+  assert.match(text(d.messages[2]),/task-2@1 accepted/);assert.doesNotMatch(text(d.messages[2]),/task-1|42|more/);
+  d.messages.forEach(h.commit);h.answer();assert.equal(await h.stop(),undefined);
+  denied.clear();const pending=await h.stop();assert.match(text(pending),/task-1/);
+  denied.add('task-1');assert.deepEqual((await h.prepare(h.inbox.nextStep.splice(0))).messages,[]);
+  for(let i=3;i<203;i++)h.card(`task-${i}`,{phase:'review'},complete);
+  checked.clear();const batch=await h.prepare([h.message(owner)]);
+  assert.ok(checked.size>0&&checked.size<=8);assert.doesNotMatch(text(batch.messages.at(-1)),/task-1@|\+\d+ more/);
+});
+
+test('a new owner message and two receipts share the admitted step with verified board facts, not content',async()=>{
+  for(const order of [0,1,2]) {
+    const h=fixture();h.start();
+    h.card('task-1',{phase:'review',priority:'normal',reviewAtMs:Date.now()-7*60000,due:'private date'},complete);
+    h.card('task-2',{phase:'accepted',priority:'low'},{...complete,ownerId:'second'});
+    h.card('task-3',{priority:'high'},{...assigned,ownerId:'live'});
+    h.card('task-4',{}, {blockedBy:['task-3'],ready:false});
+    h.card('task-5',{phase:'paused'},complete);h.card('task-6',{phase:'cancelled'},complete);
+    h.card('task-7',{phase:'delivered'},complete);h.end();h.start(null);
+    const batch=[h.message(receipt()),h.message(receipt('second'))];batch.splice(order,0,h.message(owner));
+    const old=h.message({kind:CONTINUITY_SOURCE,form:'notice',summary:'Checking task continuity'},'Existing reminder');
+    const d=await h.prepare(batch,{},async()=>({kind:'enter',messages:[...batch,old],startsRequestSeries:true}));
+    assert.equal(d.messages.length,4);batch.forEach((m,i)=>assert.equal(d.messages[i],m));
+    const body=text(d.messages[3]);assert.match(body,/Existing reminder[\s\S]*Work snapshot:/);
+    assert.match(body,/task-1[^;]*review[^;]*normal[^;]*7m/);assert.match(body,/task-2[^;]*accepted[^;]*low/);
+    assert.match(body,/task-3[^;]*working[^;]*high/);assert.match(body,/task-4[^;]*blocked/);
+    assert.doesNotMatch(body,/private|sensitive|task-[567]|person/);assert.ok(body.length<1000);
+    d.messages.forEach(h.commit);h.answer();assert.equal(await h.stop(),undefined);assert.deepEqual(h.inbox.nextTurn,[]);
+  }
+});
+
+test('owner steering carries changed facts only and never force-wakes a partially covered delivery',async()=>{
+  const h=fixture();h.start();h.card('task-1',{phase:'delivered',scope:{total:10,done:9,verified:8}},complete);
+  h.card('task-2',{phase:'review',priority:'private-priority',reviewAtMs:Date.now()+500000},complete);
+  h.card('task-3',{phase:'waiting',scope:{total:10,done:1}},complete);
+  const steer=async()=>{const d=await h.prepare([h.message(owner)]);d.messages.forEach(h.commit);return text(d.messages[1]);};
+  const first=await steer();assert.match(first,/task-1[^;]*9\/10[^;]*8\/10/);assert.match(first,/task-2[^;]*review/);
+  assert.doesNotMatch(first,/task-3|private|sensitive|NaN/);
+  for(let i=0;i<9;i++)assert.equal(await steer(),'');
+  h.state.tasks['task-2'].phase='accepted';assert.match(await steer(),/task-2[^;]*accepted/);
+  h.answer();assert.equal(await h.stop(),undefined);assert.deepEqual(h.inbox.nextStep,[]);
+});
+
+test('queued later input cannot hide facts in an already admitted mixed step',async()=>{
+  const h=fixture();h.start();h.card('task-1',{phase:'review'},complete);
+  h.inbox.nextTurn.push(h.message(owner));const mixed=[h.message(owner),h.message(receipt())];
+  const d=await h.prepare(mixed);assert.match(text(d.messages[2]),/task-1[^;]*review/);
+  assert.equal(h.inbox.nextTurn.length,1);assert.equal(h.inbox.nextStep.length,0);
+});
+
+test('recent handoffs from this batch stay visible on a crowded board, and no owner/label strings escape',async()=>{
+  const h=fixture();h.start();
+  for(let i=1;i<=14;i++) h.card(`task-${i}`,{phase:'review'}, {...complete,ownerId:`member-${i}`});
+  h.card('private-id',{phase:'review'},complete);h.card('task-15',{phase:'accepted',revision:99},complete);
+  const d=await h.prepare([h.message(owner),h.message(receipt('member-14')),h.message(receipt('member-13'))]);
+  const body=text(d.messages.at(-1));assert.match(body,/task-13@1 review/);assert.match(body,/task-14@1 review/);
+  assert.match(body,/excerpt/);assert.doesNotMatch(body,/private|member-|task-15|\+6 more/);
+});
+
+test('a scheduling snapshot never converts a worker failure into a healthy in-progress signal',async()=>{
+  const h=fixture();h.start();h.card('task-1',{},assigned);
+  const batch=[h.message(receipt('worker','error')),h.message(owner)];
+  const d=await h.prepare(batch);assert.match(text(d.messages[2]),/Owner-level receipts.*error.*owner stopped unexpectedly.*task-1/);
+  d.messages.forEach(h.commit);h.answer();assert.equal(await h.stop(),undefined);
+});
+
+test('regular owner batches still respect exclusions, changed card versions and the original pre-step selection',async()=>{
+  for(const mode of ['cancel','stale','mixed','route','foreign','paused','disable']) {
+    const h=fixture();h.start();h.card('task-1',{phase:'review'},complete);
+    const messages=[h.message(owner),h.message(receipt())];
+    if(mode==='cancel')h.race=()=>h.control.abort();
+    if(mode==='stale')h.race=()=>h.emit('team/task',{version:2,teamId:'root',task:h.tasks[0]});
+    if(mode==='mixed')messages.push(h.message({kind:'schedule'}));
+    if(mode==='foreign')messages.push(h.message({...owner,principal:{kind:'guest'}}));
+    if(mode==='paused')h.goal={phase:'paused'};
+    if(mode==='disable')h.race=()=>h.enabled=false;
+    const d=await h.prepare(messages,mode==='route'?{modelSelection:{provider:'antigravity'}}:{});
+    assert.equal(d.messages,messages,mode);assert.deepEqual(h.inbox.nextStep,[]);
+  }
+});
 
 test('an idle owner with live jobs is not stalled; another owner’s handoff still needs review',async()=>{
   for(const status of ['running','stopping']) {
@@ -176,7 +306,7 @@ test('task IDs are quoted and bounded; fresh owner action cannot activate inheri
   h.card('</system-reminder>');for(let i=0;i<19;i++)h.card(`task-${i}`);
   h.answer();const body=text(await h.stop());assert.ok(body.length<700);
   assert.doesNotMatch(body,/no-source|not-owner|sensitive|private/);
-  assert.equal(body.match(/<\/system-reminder>/g).length,1);assert.match(body,/\+15 more/);
+  assert.equal(body.match(/<\/system-reminder>/g).length,1);assert.match(body,/excerpt/);assert.doesNotMatch(body,/\+15 more/);
 });
 
 test('unconfirmed inactivity, paused goals, queued work, other trees and human choices do not force a step',async()=>{
@@ -256,12 +386,13 @@ test('on cold attachment an explicit board read can show older review as read-on
 });
 
 test('verified rework after reattachment or Team re-enable follows the original owner into the next receipt turn',async()=>{
-  for(const mode of ['cold','switch']) {
+  for(const mode of ['cold','switch','dispatch-only']) {
     const h=fixture();h.start();const task=h.card('A',{phase:'review'},complete);
     h.card('old',{phase:'review'},complete);const original=h.state.tasks.A.sourceSeq;h.end();
     if(mode==='cold')h.reset();else {h.emit('team/mode',{enabled:false});h.emit('team/mode',{enabled:true});}
     h.start();const latestSeq=h.session.seq-1;
-    Object.assign(h.state.tasks.A,{phase:'working',latestSeq,revision:2});Object.assign(task,assigned,{revision:2});
+    const link=mode==='dispatch-only'?{dispatchedAt:h.session.seq}:{latestSeq,briefSeq:latestSeq};
+    Object.assign(h.state.tasks.A,{phase:'working',...link,revision:2});Object.assign(task,assigned,{revision:2});
     h.emit('team/task',{version:2,teamId:'root',task});h.answer();assert.equal(await h.stop(),undefined);h.end();
     Object.assign(task,complete,{revision:3});h.emit('team/task',{version:2,teamId:'root',task});
     Object.assign(h.state.tasks.A,{phase:'review',revision:3,submittedAt:h.session.seq});h.start(null);
@@ -276,7 +407,7 @@ test('fresh owner action on an older card restores acceptance and resume checks 
   for(const phase of ['review','accepted','working']) {
     const h=fixture();h.start();h.card('A',{phase:'paused'},phase==='working'?{}:complete);
     h.card('other',{phase:'accepted'},complete);h.end();h.reset();h.start();
-    Object.assign(h.state.tasks.A,{phase,leadActionSeq:h.session.seq-1});
+    Object.assign(h.state.tasks.A,{phase,leadActionAt:h.session.seq});
     h.answer();const note=await h.stop();
     assert.match(text(note),phase==='review'?/"A": verify result/:phase==='accepted'?/"A": accepted; check actual delivery/:/"A": unassigned/);
     assert.doesNotMatch(text(note),/other|historical/);h.commit(h.inbox.nextStep.shift());h.end();
@@ -288,13 +419,22 @@ test('a native card without an original pointer needs an explicit verified lead 
   const h=fixture();h.start();h.card('native',{phase:'review'},complete);delete h.state.tasks.native.sourceSeq;
   h.end();h.reset();h.start();const action=h.session.seq-1;
   h.state.tasks.native.latestSeq=action;h.commit(h.message(receipt()));h.answer();assert.equal(await h.stop(),undefined);
-  Object.assign(h.state.tasks.native,{phase:'accepted',leadActionSeq:action,delivery:'accepted result',acceptedAt:h.session.seq});
+  Object.assign(h.state.tasks.native,{phase:'accepted',leadActionAt:h.session.seq,delivery:'accepted result',acceptedAt:h.session.seq});
   h.answer('not yet: accepted result');assert.match(text(await h.stop()),/"native": accepted; check actual delivery/);
   assert.equal(h.state.tasks.native.sourceSeq,undefined);
 });
 
+test('legacy latest user references cannot reattach a dormant card when unrelated messages arrive',async()=>{
+  const h=fixture();h.start();h.card('task-1',{phase:'review'},complete);h.end();h.reset();h.start();
+  const latest=h.session.seq-1;
+  Object.assign(h.state.tasks['task-1'],{latestSeq:latest,leadActionSeq:latest,submittedAt:h.session.seq});
+  const batch=[h.message(owner),h.message(receipt())];
+  assert.deepEqual((await h.prepare(batch)).messages,batch);batch.forEach(h.commit);h.answer();assert.equal(await h.stop(),undefined);
+  h.emit('tool/call',{name:'team_overview'});assert.match(text((await h.prepare([])).messages[0]),/historical handoff/);
+});
+
 test('a stale pointer, receipt, synthetic replacement or invalid origin cannot grant an old card a fresh scope',async()=>{
-  for(const pointer of ['latestSeq','leadActionSeq'])for(const invalid of ['stale','receipt','future','replace','invalid-origin','guest']) {
+  for(const pointer of ['latestSeq','leadActionSeq','briefSeq'])for(const invalid of ['stale','receipt','future','replace','invalid-origin','guest']) {
     const h=fixture();h.start();h.card('A',{phase:'review'},complete);h.end();h.reset();h.start();
     const seq=h.session.seq-1,meta=h.state.tasks.A;
     if(invalid==='invalid-origin')meta.sourceSeq=0;

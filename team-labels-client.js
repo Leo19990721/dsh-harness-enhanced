@@ -12,40 +12,43 @@ export function teamLabel(task, row, zh) {
   const lang = teamLabels[zh ? 'zh' : 'en'];
   if (!Object.hasOwn(lang, phase) || !['high','normal','low'].includes(row.priority)) return;
   const priority = lang[row.priority];
-  const status = lang[phase];
+  const status = phase === 'delivered' && row.blockedCoverage === true ? (zh ? '部分交付' : 'Partial') : lang[phase];
   return { label: row.priority === 'normal' || ['cancelled','delivered'].includes(phase) ? status : `${priority} · ${status}`,
     title: `${zh ? '优先级：' : 'Priority: '}${priority} · ${status}` };
 }
 
 export function registerTeamLabelsClient(ctx, React, view = window) {
   const slot = 'conversation.session.panel.activity.item.actions';
-  // One request shared by all mounted rows for this board revision. Refresh on
-  // work settling (including user-facing delivery), not on every streamed token.
+  // Acceptance and delivery do not change the native board revision. Share one
+  // request per board and workflow signal, even when every row updates together.
   const pending = new WeakMap();
-  function load(board,id,running) {
+  function load(board,id,signal) {
     const prior = pending.get(board);
-    if (prior?.id === id && prior.running === running) return prior.promise;
+    if (prior?.id === id && prior.signal === signal) return prior.promise;
     const url = new URL('api/harness-team.labels',view.document.baseURI);
     if (url.host !== view.location.host || url.protocol !== view.location.protocol || url.username || url.password) return Promise.resolve();
     url.searchParams.set('sessionId',id);
     const promise = view.fetch(url,{ credentials:'same-origin', redirect:'error', cache:'no-store', signal:AbortSignal.timeout(4000) })
       .then(r => r.status === 200 ? r.json() : undefined).catch(() => undefined);
-    const entry = {id,running,promise};
+    const entry = {id,signal,promise};
     pending.set(board,entry);
     promise.finally(() => { if (pending.get(board) === entry) pending.delete(board); });
     return promise;
   }
   function Label({itemId, sessionId, useProjection, useSession}) {
     const board = useProjection('agentTeam');
+    const revision = useProjection('harnessTeamLabels');
+    // Keep the lifecycle fallback for Hosts without the workflow projection.
     const running = useSession(s => s.running);
+    const signal = revision ?? running;
     const [data, setData] = React.useState();
     React.useEffect(() => {
-      if (!board?.enabled || board.failure || !board.tasks.length) return;
+      if (!sessionId || !board?.enabled || board.failure !== undefined || !board.tasks.length) return;
       let active = true;
-      load(board,sessionId,running).then(rows => { if (active) setData({board,rows}); });
+      load(board,sessionId,signal).then(rows => { if (active) setData({board,sessionId,rows}); });
       return () => { active = false; };
-    }, [board,sessionId,running]);
-    if (!board?.enabled || board !== data?.board || !data.rows?.[itemId]) return null;
+    }, [board,sessionId,signal]);
+    if (!board?.enabled || board !== data?.board || sessionId !== data.sessionId || !data.rows?.[itemId]) return null;
     const label = teamLabel(board.tasks.find(t => t.id === itemId), data.rows[itemId], ctx.locale.resolveText({zh:'zh', en:'en'}) === 'zh');
     if (!label) return null;
     return React.createElement('span',{ 'data-he-team-phase':'', title:label.title, 'aria-label':label.title,

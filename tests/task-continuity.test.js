@@ -6,13 +6,13 @@ import { CONTINUITY_SOURCE, isDirectOwnerInput } from '../turn-source.js';
 const owner = {kind:'user', rpcId:'request'};
 const input = (source = owner, text = 'question') => ({role:'user', source, content:[{type:'text',text}]});
 const open = (content, status='in_progress') => ({content, status});
-function fixture({ cut=0, log=[], services={}, tools=['todo_write', 'subagent'] }={}) {
+function fixture({ cut=0, log=[], services={}, tools=['todo_write', 'subagent','team_task_list','team_task_get'],checkGuards }={}) {
   const events=[...log];
   let state=events.reduce(projection.apply,projection.init({},cut));
   const handlers={};
   const agent={id:'root',session:{header:{version:4,id:'root'},inheritedEventCount:cut,eventAt:i=>events[i],get seq(){return events.length;}},
     inbox:{nextTurn:[],nextStep:[]},steer:m=>agent.inbox.nextStep.push(m)};
-  const ctx={on:(key,cb)=>handlers[key]=cb, get:key=>services[key],tools:{get:key=>tools.includes(key)?{}:undefined}};
+  const ctx={on:(key,cb)=>handlers[key]=cb, get:key=>services[key],tools:{get:key=>tools.includes(key)?{}:undefined,checkGuards}};
   install(ctx,{stateOf:()=>state},m=>({role:'user',...m}));
   function emit(type,data={},surfaceOp) {
     const event={seq:events.length,type,data,surfaceOp};events.push(event);
@@ -42,11 +42,54 @@ function fixture({ cut=0, log=[], services={}, tools=['todo_write', 'subagent'] 
 
 test('steering and batched prompts reconcile even before a plan; messages are neither duplicated nor rewritten',async()=>{
   const h=fixture();h.start();assert.equal(await h.prepare(input()),'');
-  assert.match(await h.prepare(input()),/side questions.*return/);
+  const notice=await h.prepare(input());assert.match(notice,/arrival order.*priority/i);
+  assert.match(notice,/natural checkpoint/i);assert.doesNotMatch(notice,/Answer side questions briefly then return/);
   assert.equal(await h.prepare(),'');
   h.end();h.start(2);const combined=await h.prepare(input(),input());
   assert.match(combined,/ongoing commitments/);
   const r=fixture({tools:[]});r.start();assert.doesNotMatch(await r.prepare(input(),input()),/delegate|whole-list|one writer/);
+});
+
+test('ordinary steering preserves a single displaced item past replacement, clearing it only on completion or clear',async()=>{
+  const h=fixture();h.start();h.message(input());h.write(open('private original'));
+  const seq=h.events.length-1;const first=await h.prepare(input(owner,'private steer'));
+  assert.match(first,new RegExp(`Resume point:.*@${seq}`));assert.doesNotMatch(first,/private original|private steer/);
+  h.write(open('second'));assert.match(await h.prepare(),/absent[\s\S]*private original/);
+  h.answer();h.write(open('second','completed'));const check=await h.prepare();
+  assert.match(check,/private original/);assert.equal(await h.prepare(),'');
+  h.write(open('private original','completed'));assert.equal(await h.prepare(),'');
+  h.emit('compaction/summary');assert.equal(await h.prepare(),'');
+});
+
+test('mixed steering references the active step and receipt count without copying private labels',async()=>{
+  const h=fixture();h.start();h.message(input());h.write(open('private active'),open('private pending','pending'));
+  const original=h.events.length-1;
+  const note=await h.prepare(input({kind:'agent-message',senderSessionId:'first'},'private A'),input(owner,'private question'),
+    input({kind:'subagent-settled',senderSessionId:'second'},'private B'));
+  assert.match(note,new RegExp(`Resume point:.*@${original}.*in_progress.*pending`));assert.match(note,/2 child receipts/);
+  assert.match(note,/arrival order.*priority/i);assert.doesNotMatch(note,/private/);
+  h.answer();h.stop();assert.deepEqual(h.agent.inbox.nextStep,[]);
+});
+
+test('a burst of ten ordinary messages does not repeat the unchanged bookmark or let stale rows leak',async()=>{
+  const h=fixture();h.start();h.message(input(owner,'private goal'));
+  assert.match(await h.prepare(input()),/Resume point:.*owner input @1/);
+  h.write(open('active'));const note=await h.prepare(input());assert.match(note,/Resume point: todo\/write/);
+  for(let i=0;i<9;i++)assert.equal(await h.prepare(input()),'');
+  h.write(open('next'));const changed=await h.prepare(input());
+  assert.match(changed,/Resume point: todo\/write/);assert.doesNotMatch(changed,/"active"|"next"/);
+  h.end();h.start(2);await h.prepare(input());h.end();h.start(3);assert.equal(await h.prepare(input()),'');
+  const next=await h.prepare(input());assert.doesNotMatch(next,/todo\/write|active|"next"/);
+});
+
+test('a prior plan does not turn subsequent steering into repeated historical excerpts',async()=>{
+  const h=fixture();h.start();h.message(input());h.write(open('older work'));h.end();h.start(2);
+  assert.match(await h.prepare(input()),/Historical plan/);
+  assert.match(await h.prepare(input()),/Resume point:/);
+  for(let i=0;i<5;i++)assert.equal(await h.prepare(input()),'');
+  h.write(open('temporary'));assert.match(await h.prepare(),/absent[\s\S]*older work/);
+  h.write(open('temporary','completed'));assert.match(await h.prepare(),/older work/);
+  h.write();assert.equal(await h.prepare(),'');h.end();h.start(3);assert.equal(await h.prepare(input()),'');
 });
 
 test('detect dropped open items, not ordinary completion, reordering or explicit clear',async()=>{
@@ -168,6 +211,13 @@ test('an enabled Team does not expose its backlog for ordinary work or a discuss
   for(let i=0;i<14;i++){step(h);assert.equal(await h.prepare(),'');}
   h.end();h.start(2);assert.equal(await h.prepare(ask('> quoted text')),'');
   assert.equal(reads,0);assert.deepEqual(h.agent.inbox.nextStep,[]);
+});
+
+test('a denied native list cannot leak a board via a plain child receipt',async()=>{
+  let reads=0;const services={agentTeams:{isEnabled:()=>true,listTasks:()=>{reads++;return [{id:'task-1',status:'pending',subject:'secret'}];}}};
+  const h=fixture({services,checkGuards:({name})=>name==='team_task_list'?'denied':undefined});h.start();
+  const notice=await h.prepare(input({kind:'subagent-settled',senderSessionId:'worker'}));
+  assert.doesNotMatch(notice,/Team board|task-1|secret/);assert.match(notice,/each result promptly/);assert.equal(reads,0);
 });
 
 test('a collapsed snapshot is looked up only once and cannot leak data into checkpoints',async()=>{

@@ -87,11 +87,202 @@ test('explicit create starts only the missing specialist; a second card uses the
   assert.deepEqual(h.actions(), ['team_task_create','subagent','reassign','team_task_create','reassign','send_message']);
 });
 
+test('unrelated steering never becomes a rework source or causes duplicate delivery after restart', async () => {
+  const h = fixture();
+  const first = await h.run(work,h.exec);
+  h.events.push(user('unrelated'));
+  const next = { task: first.task, message: 'Check the original again.' };
+  const sent = await h.run(next,h.exec);
+  assert.doesNotMatch(h.calls.at(-1).message, /seq:2/);
+  assert.doesNotMatch(h.cards[0].description, /seq:2/);
+  const meta = h.table.data.tasks['task-1'];
+  assert.equal(meta.sourceSeq, 0);
+  assert.deepEqual(meta.sourceSeqs, [0]);
+  assert.equal(meta.latestSeq, undefined);
+  assert.equal(meta.briefSeq, undefined);
+  assert.equal(meta.dispatchedAt, h.events.length);
+  h.events.push(user('unrelated again'));
+  const same = await h.tool().execute({ ...next, task: sent.task },h.exec);
+  assert.equal(same.replayed, true);
+  assert.equal(h.calls.length, 5);
+});
+
+test('explicit root sources are chronological and unique, remain linked on the same card, and reject foreign input', async () => {
+  const h = fixture();
+  h.events.push(user('two'), user('three'), user('four'), user('unrelated'));
+  const first = await h.run({ ...work, sourceSeqs: [2,0,2] },h.exec);
+  assert.equal(first.sourceSeq, 0);
+  assert.equal(h.table.data.tasks['task-1'].briefSeq, 2);
+  assert.equal((await h.run({ ...work, sourceSeqs: [0,2] },h.exec)).replayed, true);
+  const args = { task: first.task, message: 'Adjust details.', sourceSeq: 3, sourceSeqs: [4,2] };
+  const change = await h.run(args,h.exec);
+  const meta = h.table.data.tasks['task-1'];
+  assert.equal(meta.sourceSeq, 0);
+  assert.deepEqual(meta.sourceSeqs, [0,2,3,4]);
+  assert.equal(meta.latestSeq, 4);
+  assert.equal(meta.briefSeq, 4);
+  assert.doesNotMatch(h.calls.at(-1).message, /seq:5/);
+  assert.equal((await h.run({ ...args, sourceSeqs: [2,4] },h.exec)).replayed, true);
+  for (const sourceSeqs of [[1,2],[],[6]]) {
+    await assert.rejects(h.run({ task: change.task, message: 'Invalid', sourceSeqs },h.exec), { code: 'TEAM_INVALID_SOURCE' });
+  }
+  assert.equal(h.calls.length, 5);
+  await h.run({ task: change.task, message: 'Check this version.' },h.exec);
+  const later = h.table.data.tasks['task-1'];
+  assert.deepEqual(later.sourceSeqs, meta.sourceSeqs);
+  assert.equal(later.latestSeq, 4);
+  assert.equal(later.briefSeq, undefined);
+});
+
+test('additional citations never create a second card after unknown creation, unknown notification or successful delivery', async () => {
+  for (const fail of ['team_task_create','send_message',null]) {
+    const h = fixture(), args = { ...work, sourceSeq: 0 };
+    h.events.push(user('more evidence'));
+    h.hooks.after = (name, result) => { if (name === fail) Object.assign(result,error('TEAM_OUTCOME_UNKNOWN')); };
+    const first = await h.run(args,h.exec);
+    h.hooks.after = null;
+    const retry = await h.tool().execute({ ...args, sourceSeqs: [2] },h.exec);
+    assert.equal(h.cards.length, 1, String(fail));
+    assert.equal(retry.replayed, true);
+    assert.equal(retry.task, first.task);
+    assert.equal(retry.notification, first.notification);
+    assert.equal(retry.code, first.code);
+    assert.equal(h.calls.length, fail === 'team_task_create' ? 1 : 3);
+    if (!fail) {
+      assert.match(retry.next, /same card/);
+      const linked = await h.run({ task: retry.task, message: 'Consider this correction.', sourceSeq: 2 },h.exec);
+      assert.equal(linked.task, 'task-1@3');
+      assert.deepEqual(h.table.data.tasks['task-1'].sourceSeqs, [0,2]);
+      assert.equal(h.cards.length, 1);
+    }
+  }
+});
+
+test('legacy inferred latestSeq is not promoted; project fields survive without turning old checkpoints into instructions', async () => {
+  const h = fixture();
+  const first = await h.run(work,h.exec);
+  assert.doesNotMatch(h.calls.at(-1).message, /team_overview/);
+  h.events.push(user('other project'));
+  const old = h.table.data.tasks['task-1'];
+  delete old.sourceSeqs;
+  delete old.dispatchedAt;
+  const extras = { due: 'Monday', scope: { total: 10 }, baseline: { revision: 1 }, checkpoint: 'Old next step', reworks: 2 };
+  Object.assign(old, extras, { latestSeq: 2 });
+  h.table.data.reminders.project = { context: [{ text: 'Project decision' }] };
+  const change = await h.run({ task: first.task, message: 'Compare the new version.' },h.exec);
+  const updated = h.table.data.tasks['task-1'];
+  for (const k of Object.keys(extras)) assert.deepEqual(updated[k], extras[k]);
+  assert.equal(updated.latestSeq, undefined);
+  assert.deepEqual(updated.sourceSeqs, [0]);
+  assert.match(h.calls.at(-1).message, /team_overview/);
+  assert.doesNotMatch(h.calls.at(-1).message, /Old next step|seq:2|Project decision/);
+  delete h.table.data.tasks['task-1'];
+  await assert.rejects(h.run({ task: change.task, message: 'Check.' },h.exec), { code: 'TEAM_INVALID_SOURCE' });
+  assert.equal((await h.run({ task: change.task, message: 'Check.', sourceSeq: 0 },h.exec)).sourceSeq, 0);
+});
+
+test('unrelated input during an edit allows explicit same-card continuation without appending twice', async () => {
+  const h = fixture(), message = 'Check before delivery.';
+  await h.run(work,h.exec);
+  h.hooks.after = () => h.exec.agent.inbox.nextStep.push(user('steer').data);
+  const stopped = await h.run({ task: 'task-1@2', message },h.exec);
+  assert.equal(stopped.code, 'TEAM_REQUEST_CHANGED');
+  assert.equal(stopped.notification, 'not_sent');
+  assert.match(stopped.next, /affects this task/);
+  h.hooks.after = null;
+  h.exec.agent.inbox.nextStep.length = 0;
+  h.events.push(user('steer'));
+  assert.equal((await h.run({ task: 'task-1', message },h.exec)).replayed, true);
+  const args = { task: stopped.task, message };
+  const [sent, replay] = await Promise.all([h.run(args,h.exec), h.run(args,h.exec)]);
+  assert.equal(sent.task, stopped.task);
+  assert.equal(sent.notification, 'accepted');
+  assert.equal(replay.replayed, true);
+  assert.deepEqual(h.actions().slice(3), ['edit','send_message']);
+  assert.deepEqual(h.table.data.tasks['task-1'].sourceSeqs, [0]);
+});
+
+test('only explicit new links distinguish otherwise identical messages; unknown receipt still blocks retries', async () => {
+  const h = fixture(), message = 'Check the linked requests.';
+  await h.run(work,h.exec);
+  const first = await h.run({ task: 'task-1@2', message },h.exec);
+  h.events.push(user('new instruction'), user('other project'));
+  h.hooks.before = name => name === 'send_message' ? error('TEAM_OUTCOME_UNKNOWN') : undefined;
+  const change = await h.run({ task: first.task, message, sourceSeq: 2 },h.exec);
+  assert.equal(change.notification, 'unknown');
+  assert.equal(change.task, 'task-1@4');
+  const retry = await h.tool().execute({ task: change.task, message, sourceSeq: 3 },h.exec);
+  assert.equal(retry.replayed, true);
+  assert.equal(retry.notification, 'unknown');
+  assert.deepEqual(h.table.data.tasks['task-1'].sourceSeqs, [0,2]);
+  assert.equal(h.calls.length, 7);
+});
+
+test('plan links are not delivery: the same correction reaches the owner once, even with later out-of-order sources', async () => {
+  const h = fixture(), message = '按最新修改';
+  const update = teamUpdateTool(h.ctx, createTeamHub(h.ctx,h.table)).execute;
+  await h.run(work,h.exec);
+  const first = await h.run({ task: 'task-1@2', message },h.exec);
+  h.events.push(user('earlier detail'), user('correction'));
+  assert.equal((await update({ task: first.task, action: 'plan', sourceSeqs: [3] },h.exec)).ok, true);
+  const args = { task: first.task, message, sourceSeq: 3 };
+  const [sent,retry] = await Promise.all([h.run(args,h.exec), h.run(args,h.exec)]);
+  assert.equal(sent.task, 'task-1@4');
+  assert.equal(sent.notification, 'accepted');
+  assert.notEqual(sent.messageId, first.messageId);
+  assert.equal(retry.replayed, true);
+  assert.match(h.calls.at(-1).message, /Related seq: 3\./);
+  assert.equal((await update({ task: sent.task, action: 'plan', sourceSeqs: [2] },h.exec)).ok, true);
+  const run = h.tool().execute;
+  for (const seq of [0,3]) assert.equal((await run({ task: sent.task, message, sourceSeq: seq },h.exec)).replayed, true);
+  const revised = await run({ task: sent.task, message, sourceSeqs: [3,2] },h.exec);
+  assert.equal(revised.task, 'task-1@5');
+  assert.equal(revised.notification, 'accepted');
+  assert.equal(revised.sentRefs, undefined);
+  for (const seq of [0,2,3]) assert.equal((await run({ task: revised.task, message, sourceSeq: seq },h.exec)).replayed, true);
+  Object.assign(h.cards[0], { revision: 6, status: 'completed' });
+  assert.equal((await run({ task: 'task-1@6', message, sourceSeq: 2 },h.exec)).replayed, true);
+  assert.equal(h.table.data.tasks['task-1'].latestSeq, 3);
+  assert.deepEqual(h.table.data.tasks['task-1'].sourceSeqs, [0,2,3]);
+  assert.deepEqual(h.actions().slice(5), ['edit','send_message','edit','send_message']);
+});
+
+test('a blocked card retains additional planning sources on release without repeating its creation', async () => {
+  const h = fixture(), args = { ...work, sourceSeq: 0, blockedBy: ['task-1'] };
+  h.events.push(user('plan details'));
+  await h.run(work,h.exec);
+  const pending = await h.run(args,h.exec);
+  assert.equal(pending.notification, 'blocked');
+  Object.assign(h.table.data.tasks['task-2'], { sourceSeqs: [0,2], latestSeq: 2 });
+  h.cards[0].status = 'completed';
+  assert.equal((await h.run(args,h.exec)).notification, 'accepted');
+  assert.deepEqual(h.table.data.tasks['task-2'].sourceSeqs, [0,2]);
+  assert.equal(h.table.data.tasks['task-2'].latestSeq, 2);
+  assert.match(h.calls.at(-1).message, /Related seq: 2\./);
+  assert.equal(h.cards.length, 2);
+});
+
+test('pre-upgrade delivery keyed to an unrelated turn still deduplicates after the next card revision', async () => {
+  const h = fixture(), message = 'Check the details.';
+  await h.run(work,h.exec);
+  h.events.push(user('aside'));
+  const old = await h.run({ task: 'task-1', message },h.exec);
+  const state = h.table.data, key = Object.keys(state.operations).find(k => k.startsWith('0:'));
+  state.operations[`2:${key.slice(2)}`] = state.operations[key];
+  delete state.operations[key];
+  delete state.tasks['task-1'].sourceSeqs;
+  state.tasks['task-1'].latestSeq = 2;
+  assert.equal((await h.run({ task: old.task, message },h.exec)).replayed, true);
+  const other = await h.run({ task: old.task, message: 'Correct the heading.' },h.exec);
+  assert.equal((await h.run({ task: other.task, message },h.exec)).replayed, true);
+  assert.equal(h.calls.length, 7);
+});
+
 test('follow-ups preserve original and new source, rework reopens and resets evidence; latest native owner wins', async () => {
   const h = fixture();
   await h.run({ ...work, priority: 'high' },h.exec);
   h.events.push(user('two'));
-  const args = { task: 'task-1@2', message: 'Add blue.' };
+  const args = { task: 'task-1@2', message: 'Add blue.', sourceSeq: 2 };
   const b = await h.run(args,h.exec);
   assert.equal(b.task, 'task-1@3');
   assert.match(h.calls.at(-1).message, /seq:2.*Add blue.*\nOriginal request: .*seq:0/);
@@ -103,11 +294,12 @@ test('follow-ups preserve original and new source, rework reopens and resets evi
   await assert.rejects(h.run({ task: 'task-1@3', message: 'Fix.' },h.exec), /STALE_REVISION/);
   await assert.rejects(h.run({ task: 'task-1@4', owner: 'other', message: 'Fix.' },h.exec), /current named/);
   h.events.push(user('three'));
-  const c = await h.run({ task: 'task-1@4', message: 'Fix.' },h.exec);
+  const c = await h.run({ task: 'task-1@4', message: 'Fix.', sourceSeq: 3 },h.exec);
   assert.equal(c.task, 'task-1@7');
   assert.deepEqual(h.actions().slice(3), ['edit','send_message','reopen','edit','reassign','send_message']);
-  assert.deepEqual(h.table.data.tasks['task-1'], { owner: 'writer', sourceSeq: 0, latestSeq: 3, priority: 'high', phase: 'working', revision: 7 });
-  assert.equal(Object.keys(h.table.data.operations).length, 2);
+  assert.deepEqual(h.table.data.tasks['task-1'], { owner: 'writer', sourceSeq: 0, sourceSeqs: [0,2,3], latestSeq: 3, briefSeq: 3,
+    priority: 'high', phase: 'working', revision: 7, dispatchedAt: 4, reworks: 1, previousDelivery: { revision: 4, line: 'draft', seq: 7 } });
+  assert.equal(Object.keys(h.table.data.operations).length, 3);
   h.members.push(child('review/check'));
   Object.assign(h.cards[0], { revision: 8, ownerName: 'review/check', ownerId: 'id:review/check' });
   const d = await h.run({ task: 'task-1@8', message: 'Confirm.' },h.exec);
@@ -194,7 +386,7 @@ test('new user input in the lane or during native writes stops old notifications
   assert.equal(stale.code, 'TEAM_REQUEST_CHANGED');
   assert.equal(stale.notification, 'not_sent');
   h.hooks.after = null;
-  const accepted = await h.run({ task: stale.task, message: 'Use latest instructions' },h.exec);
+  const accepted = await h.run({ task: stale.task, message: 'Use latest instructions', sourceSeq: 3 },h.exec);
   assert.equal(accepted.notification, 'accepted');
   assert.equal(h.table.data.tasks['task-1'].latestSeq, 3);
   assert.deepEqual(h.actions(), ['team_task_create','reassign','edit','send_message']);
@@ -285,7 +477,7 @@ test('disabled board, child caller, foreign input, non-continuable owner and mis
   await assert.rejects(h.run(work,h.exec), /TEAM_DISABLED/);
   h.ctx.agentTeams.isEnabled = () => true;
   await assert.rejects(h.run(work,{ ...h.exec, agent: h.worker }), /LEAD_REQUIRED/);
-  await assert.rejects(h.run({ ...work, sourceSeq: 1 },h.exec), /direct user/);
+  await assert.rejects(h.run({ ...work, sourceSeq: 1 },h.exec), { code: 'TEAM_INVALID_SOURCE' });
   h.members.push({ ...child('external'), mode: 'external' });
   await assert.rejects(h.run({ ...work, owner: 'external', create: true },h.exec), /continuable/);
   assert.match((await h.run(work,{ ...h.exec, parent: {} })).next, /native/);

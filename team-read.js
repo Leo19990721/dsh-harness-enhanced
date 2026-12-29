@@ -197,6 +197,28 @@ function attachment(type, ref) {
   return image;
 }
 
+// Inspect line starts in the safe source, not the clipped text: a slice can
+// start inside a quote or a code fence. Number lines within the returned text.
+function quoteLines(text, start, end) {
+  if (!text.includes('>') || start >= end) return;
+  const ranges = [];
+  let fence, line = 0;
+  for (const { index, 0: raw } of text.matchAll(/[^\r\n]*(?:\r\n?|\n|$)/g)) {
+    if (index >= end) break;
+    if (index + raw.length > start) line++;
+    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(raw)?.[1];
+    if (fence) {
+      if (marker?.startsWith(fence) && raw.trim() === marker) fence = undefined;
+    } else if (marker) fence = marker;
+    else if (line && /^ {0,3}>/.test(raw)) {
+      if (ranges.at(-1)?.[1] === line - 1) ranges.at(-1)[1] = line;
+      else ranges.push([line, line]);
+      if (ranges.length > 12) break;
+    }
+  }
+  return ranges.slice(0, 12).map(([a, b]) => a === b ? a : `${a}-${b}`).join(',') + (ranges.length > 12 ? ',…' : '');
+}
+
 function visible(event, accepted, args) {
   const { type, seq, data, time } = event;
   const detail = args.seq !== undefined, recent = !detail && !args.query;
@@ -239,6 +261,16 @@ function visible(event, accepted, args) {
   if (start > text.length) return;
   if (start && /[\uDC00-\uDFFF]/.test(text.charAt(start))) start--;
   if (/[\uDC00-\uDFFF]/.test(text.charAt(end))) end--;
+  if (user && end > start) {
+    // Keep a short quoted suggestion and its surrounding response together
+    // in the existing excerpt budget. Plain matches stay local to their line.
+    let quoted = quoteLines(text, start, end);
+    if (args.query && quoted && text.length <= 320 && (start || end < text.length)) {
+      start = 0; end = text.length;
+      quoted = quoteLines(text, start, end);
+    }
+    if (quoted) result.markdownQuoteLines = quoted;
+  }
   if (end > start && text) result.text = text.slice(start, end);
   const at = args.attachment_offset ?? 0, limit = detail ? 8 : 2;
   for (const { type, ref } of matches.slice(at, at + limit)) (result[`${type}s`] ??= []).push(ref);
@@ -270,10 +302,14 @@ async function read(ctx, args, exec, signal, leases) {
   check();
   const result = { agent: path, running: target?.status === 'running', items,
     truncated: omitted || items.some(i => i.truncated) || (!detail && before > floor) };
+  const hints = [];
   if (!detail && before > floor) {
     result.before_seq = before;
-    result.hint = 'Repeat with before_seq for older events, or use the assignment’s original seq directly.';
+    hints.push('Repeat with before_seq for older events, or use the assignment’s original seq directly.');
   }
+  if (items.some(i => i.markdownQuoteLines)) hints.push('markdownQuoteLines: 1-based > lines in the excerpt. Formatting only, not authorship or approval.');
+  if (args.query && items.some(i => i.kind === 'user' && i.truncated)) hints.push('Partial input: read seq from offset 0 and follow next_offset for context.');
+  if (hints.length) result.hint = hints.join(' ');
   if (omitted) result.omitted = 'Oversize message. Use the original seq in the authorized native history tool.';
   if (detail && !items.length) {
     const e = events.at(-1);
@@ -314,7 +350,7 @@ export function agentReadTool(ctx) {
       try { return await read(ctx, args, exec, signal, leases); }
       catch {
         exec.signal.throwIfAborted();
-        throw Object.assign(new Error('Agent unavailable. Check name and workspace; use the authorized native history tool for approval.'), { code: 'AGENT_READ_UNAVAILABLE' });
+        throw Object.assign(new Error('Check agent name, workspace and native history access (session_event_read; queries also need session_event_search). If unavailable, ask lead for an authorized excerpt or request approval via the native tool.'), { code: 'AGENT_READ_UNAVAILABLE' });
       } finally {
         for (const lease of leases) { try { lease[Symbol.dispose](); } catch { /* release remaining leases */ } }
       }

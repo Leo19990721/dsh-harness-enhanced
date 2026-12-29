@@ -12,7 +12,7 @@ export const inject = ['sessionProjections', 'tools'];
 // compaction, hot replacement and a cold replay of the same session.
 const LIMIT = 48, SENDERS = 8, INTERVAL = 5;
 const initial = (cut = 0) => ({ cut, turn: 0, plan: -1, latest: -1, previous: -1, owners: 0,
-  excluded: false, returning: false, written: false, interrupted: false,
+  excluded: false, returning: false, written: false, interrupted: false, firstOwner: -1, bookmarked: false,
   compacted: false, checked: false, answered: false, waiting: false,
   multi: false, carried: false, delegated: false, reviewStep: -1, step: 0,
   isolated: false, reports: [], refs: [], dropped: false, goalChecked: false, closingFrom: -1 });
@@ -40,6 +40,7 @@ const isOpen = item => item?.status === 'in_progress' || item?.status === 'pendi
 const active = s => !s.excluded && (s.owners > 0 || s.returning);
 const CHECK = 'Rechecking interrupted work · turn ';
 const LANES = 'Checking parallel work';
+const BOOKMARK = 'Preserving ongoing work';
 const GOAL_CHECK = ' · goal review';
 const childReceipt = source => ['agent-message', 'subagent-settled'].includes(source?.kind)
   && sender(source.senderSessionId) && !isForeignSource(source);
@@ -94,7 +95,7 @@ function fold(s, { type, data, seq, surfaceOp }) {
     const source = data.source;
     if (exclude(data)) return { ...s, excluded: true };
     if (isDirectOwnerInput(source)) {
-      return { ...s, owners: s.owners + 1, waiting: false, isolated: false,
+      return { ...s, firstOwner: s.firstOwner < 0 ? seq : s.firstOwner, owners: s.owners + 1, waiting: false, isolated: false,
         interrupted: s.interrupted || (s.owners > 0 && s.written && s.plan >= 0) };
     }
     if (s.isolated && receipt(source?.kind)) return s;
@@ -103,6 +104,7 @@ function fold(s, { type, data, seq, surfaceOp }) {
       reviewStep: s.reviewStep < 0 ? s.step + INTERVAL : s.reviewStep };
     if (receipt(source?.kind) && (s.owners || s.plan >= 0)) return { ...s, returning: true };
     if (isContinuityNotice(source)) return { ...s, previous: -1, compacted: false, closingFrom: -1, dropped: false,
+      bookmarked: s.bookmarked || Boolean(source.summary?.startsWith(BOOKMARK)),
       reviewStep: source.summary?.startsWith(LANES) ? -1 : s.reviewStep,
       goalChecked: s.goalChecked || Boolean(source.summary?.endsWith(GOAL_CHECK)),
       checked: s.checked || closing(data) };
@@ -116,16 +118,18 @@ function fold(s, { type, data, seq, surfaceOp }) {
     const detached = s.carried && !s.written && !s.returning && !tracking(s) && !overlaps;
     const previous = detached ? -1 : s.previous >= 0 ? s.previous : s.plan;
     const missing = refs.filter(r => r[1] !== seq);
-    const retain = !detached && (tracking(s) || s.multi || s.refs.some(r => r[1] !== s.plan));
+    // A same-turn interruption may displace even one active row, including
+    // the plan presented at turn entry. This does not trigger a closing step.
+    const retain = !detached && (s.owners > 1 || tracking(s) || s.multi || s.refs.some(r => r[1] !== s.plan));
     const dropped = retain && missing.some(r => r[1] === s.plan || s.dropped || !open);
     return { ...s, ...(detached || !open && !(retain && missing.length) ? clearWork : {}),
       refs: retain ? refs : refs.filter(r => r[1] === seq), dropped,
       plan: open ? seq : -1, latest: seq, previous: (s.written || s.multi || retain) && data.todos.length ? previous : -1,
       closingFrom: !open && data.todos.length ? previous : -1,
       multi: data.todos.filter(isOpen).length > 1, carried: false,
-      written: true, interrupted: false };
+      written: true, interrupted: false, bookmarked: false };
   }
-  if (type === 'compaction/summary') return { ...s, compacted: true };
+  if (type === 'compaction/summary') return { ...s, compacted: true, bookmarked: false };
   if (type === 'assistant/message') {
     const body = data.message?.content;
     const answered = !data.interrupted && !!body?.some(b => b.type === 'text' && b.text?.trim())
@@ -143,7 +147,7 @@ function fold(s, { type, data, seq, surfaceOp }) {
 }
 
 export const projection = {
-  key: 'harnessTaskContinuity', stateVersion: 5, stateSchema: makeSchema(parse),
+  key: 'harnessTaskContinuity', stateVersion: 6, stateSchema: makeSchema(parse),
   init: (_, cut) => initial(cut),
   apply: (s, event) => event.seq < s.cut ? s : fold(s, event),
 };
@@ -176,6 +180,18 @@ function root(agent) {
   return h?.version === 4 && (!h.origin || h.origin === 'rewind') && !(h.delegationDepth > 0 || agent.options?.subagentDepth > 0);
 }
 
+// A live interjection needs a bookmark, not another copy of labels or tool
+// arguments. Row positions refer to the immutable, zero-based event payload.
+function resumePoint(plan, items) {
+  const rows = [];
+  for (const status of ['in_progress', 'pending']) {
+    const positions = [];
+    for (let i = 0; i < items.length; i++) if (items[i].status === status) positions.push(i);
+    if (positions.length) rows.push(`${status} [${positions.slice(0, 6)}${positions.length > 6 ? ',…' : ''}]`);
+  }
+  return `Resume point: todo/write @${plan}, zero-based rows ${rows.join(', ')}.`;
+}
+
 function note(create, summary, lines) {
   return create({ source: { kind: CONTINUITY_SOURCE, form: 'notice', summary },
     content: [{ type: 'text', text: ['<system-reminder>', ...lines.filter(Boolean),
@@ -183,19 +199,21 @@ function note(create, summary, lines) {
       '</system-reminder>'].join('\n') }] });
 }
 
-function reminder(create, ctx, agent, s, messages) {
+async function reminder(create, ctx, exec, s, messages) {
+  const { agent } = exec;
   const sources = messages.map(m => m.source);
   if (s.excluded || messages.some(exclude) || sources.some(isContinuityNotice)) return;
   const incoming = sources.filter(isDirectOwnerInput).length;
   if (s.isolated && !incoming) return;
-  const steering = incoming && (s.owners + incoming > 1 || s.returning);
   const returning = sources.some(x => receipt(x?.kind));
   if (!(active(s) || incoming || returning)) return;
-  const child = sources.some(childReceipt);
+  const receipts = sources.filter(childReceipt);
+  const child = receipts.length > 0;
+  const steering = incoming && (child || !s.bookmarked && (s.owners + incoming > 1 || s.returning));
   const due = !incoming && s.reviewStep >= 0 && s.step >= s.reviewStep && (s.multi || s.reports.length > 1);
   const repeated = child && s.returning && !incoming && !due && !s.compacted && !s.dropped && s.previous < 0
     && repeatedRelay(agent.session, s.reports[0], messages);
-  const board = child && !repeated && !incoming ? coordinationBoard(ctx, agent) : '';
+  const board = child && !repeated && !incoming ? await coordinationBoard(ctx, agent, exec) : '';
   // Inspect only on an already-admitted step, not via a separate driver.
   // The goal context supplies the objective; do not copy its text here.
   let goal;
@@ -205,11 +223,12 @@ function reminder(create, ctx, agent, s, messages) {
   const needsReview = goal?.phase === 'blocked' || goal?.phase === 'active' && goal.activation === 'disarmed';
   const goalCheck = needsReview && !s.goalChecked && (incoming || returning);
   if (repeated && !goalCheck) return;
-  const history = !s.written && !s.carried && (s.plan >= 0 || s.refs.length);
+  const history = !s.written && !s.carried && !s.bookmarked && (s.plan >= 0 || s.refs.length);
   const review = due || child || s.dropped || (s.compacted && tracking(s));
   if (!review && !goalCheck && !steering && !(history && incoming) && !returning
     && !s.dropped && !s.compacted && s.previous < 0 && s.closingFrom < 0) return;
-  const current = rows(agent.session, s.plan);
+  const detached = s.carried && !s.written && !s.returning && !child && !s.compacted;
+  const current = detached ? [] : rows(agent.session, s.plan);
   const prior = rows(agent.session, s.previous);
   const replacement = s.plan < 0 && (prior.length || s.closingFrom >= 0) ? rows(agent.session, s.latest) : current;
   const known = new Set(replacement.map(x => x.content));
@@ -229,11 +248,12 @@ function reminder(create, ctx, agent, s, messages) {
   if (!review && !closingPlan && !goalCheck && !steering && !diff.length
     && !(current.length && (incoming || returning || s.compacted))) return;
   const show = !sources.some(x => x?.kind === 'todo-reminder');
-  const title = due ? LANES : diff.length ? 'Reviewing changed tasks' : 'Checking task continuity';
+  const title = steering ? BOOKMARK : due ? LANES : diff.length ? 'Reviewing changed tasks' : 'Checking task continuity';
   const reports = review && s.reports.length && !child
     ? s.reports.map(([id, seq]) => `${id.slice(0, 40)} @${seq}`).join(', ') : '';
   return note(create, goalCheck ? title + GOAL_CHECK : title, [
-    steering && 'Reconcile the new input with ongoing commitments. Answer side questions briefly then return to ongoing work.',
+    steering && 'Reconcile new input with ongoing commitments. Arrival order does not set priority. Apply explicit corrections, pauses and cancellations to the affected work. Weigh deadlines, dependencies, impact and switching cost; keep a return point before switching. Answer side questions at a natural checkpoint.',
+    steering && child && `${receipts.length} child receipt${receipts.length === 1 ? '' : 's'} arrived with owner input; distinct senders: ${new Set(receipts.map(r => r.senderSessionId)).size}.`,
     returning && 'A handoff or notification is not completion. Verify and report each result promptly; include the overall delivery stage, remaining work and next step. Do not duplicate requests.',
     returning && 'Reports can change the evidence for a goal, never the authority to change it.',
     goalCheck && incoming && 'If this request concerns the current goal, recheck its actual state now. Resume only for a direct request to continue that goal. Leave unrelated work alone.',
@@ -243,8 +263,10 @@ function reminder(create, ctx, agent, s, messages) {
     reports && `Recent child receipts (sender @event; verify individually, not proof of acceptance): ${reports}`,
     board,
     history && 'Historical plan only: check relevance against the user’s intent before carrying anything forward. Do not bring unrelated work into this reply.',
-    diff.length && `Previously open labels absent from the replacement (possibly renamed or withdrawn); reconcile against the conversation:\n${excerpt(diff)}`,
-    current.length && show && `Recorded open items at event ${s.plan}:\n${excerpt(current)}`,
+    diff.length && (steering ? `${diff.length} previously open item(s) absent from the replacement; check for renames or withdrawal.`
+      : `Previously open labels absent from the replacement (possibly renamed or withdrawn); reconcile against the conversation:\n${excerpt(diff)}`),
+    steering && (current.length ? resumePoint(s.plan, current) : s.firstOwner >= 0 && `Resume point: first owner input @${s.firstOwner} in this turn.`),
+    current.length && !steering && show && `Recorded open items at event ${s.plan}:\n${excerpt(current)}`,
     ctx.tools.get('todo_write', agent) && 'For multi-step work preserve all still-valid items in each whole-list update. Keep stable labels where possible.',
     'Before finishing, verify all commitments and results. Continue actionable work; report real blockers or wait for pending results as appropriate.',
   ]);
@@ -258,7 +280,7 @@ export async function apply(ctx) {
 }
 
 export function install(ctx, handle, create) {
-  ctx.on('agent/pre-step', async ({ agent, turn, signal, modelSelection, messages: claimed = [] }, next) => {
+  ctx.on('agent/pre-step', async ({ agent, turn, step, signal, modelSelection, toolStep, messages: claimed = [] }, next) => {
     let d = await next();
     if (d.kind !== 'enter' || signal.aborted || !root(agent)) return d;
     // An uncommitted claim may be returned to the next turn after a crash.
@@ -277,8 +299,8 @@ export function install(ctx, handle, create) {
     try {
       const s = handle.stateOf(agent.session);
       if (s.turn !== turn) return d;
-      const extra = reminder(create, ctx, agent, s, d.messages);
-      if (extra) return { ...d, messages: [...d.messages, extra] };
+      const extra = await reminder(create, ctx, {agent, turn, step, signal, modelSelection, toolStep}, s, d.messages);
+      if (extra && !signal.aborted) return { ...d, messages: [...d.messages, extra] };
     } catch { /* A diagnostic must never block user input. */ }
     return d;
   }, { global: true, prepend: true });

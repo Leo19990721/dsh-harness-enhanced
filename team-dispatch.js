@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { carryForward, mergeSources } from './team-context.js';
 import { latestRequest, ownerRequest } from './team-hub.js';
 import { callNative } from './team-native.js';
 import { onHold } from './team-workflow.js';
@@ -17,12 +18,14 @@ function resumeRequired(task, phase) {
     next: `Check the latest instructions. Only if authorized, use team_update({action:'resume',task:'${ref(task)}'}) before team_assign.` };
 }
 
-function report(receipt, replayed = false) {
+function report({ sentRefs, ...receipt }, replayed = false) {
   let next;
   if (receipt.stage === 'reopened') {
     next = 'Card reopened and unassigned. Edit unconfirmed. Read the latest user message and team_task_get before continuing with the original owner.';
   } else if (receipt.code === 'TEAM_REQUEST_CHANGED') {
-    next = 'Read the latest user message and team_overview. Respect pauses; use {task,message} with the current ref for confirmed changes.';
+    next = 'Check whether the latest user message affects this task. Keep unrelated work. '
+      + (receipt.notification === 'accepted' ? 'Already sent; verify before any correction.' : receipt.task
+        ? 'Continue via {task,message} on this ref. Link only relevant changes with sourceSeq.' : 'Use the original sourceSeq if still applicable.');
   } else if (receipt.code) next = verify;
   else if (receipt.notification === 'blocked') {
     next = `After dependencies clear, continue ${receipt.task} with team_assign({task,message}); add create:true only for a missing new specialist.`;
@@ -30,12 +33,26 @@ function report(receipt, replayed = false) {
   return { ok: !receipt.code, ...receipt, ...(replayed ? { replayed } : {}), ...(next ? { next } : {}) };
 }
 
-function notice(task, meta, revision) {
+function notice(task, meta, revision, context) {
   const target = `${task.id}@${revision}`;
+  const related = meta.sourceSeqs.filter(seq => seq !== meta.sourceSeq);
   return `${target} · ${meta.priority} · ${task.subject}\n${task.description}\n`
-    + `Original request: ${read(meta.sourceSeq)}. Check team_task_get({task_id:'${task.id}'}) before acting; `
-    + `only proceed on ${target} assigned to you with dependencies complete. Report a mismatch to lead. `
+    + `Original request: ${read(meta.sourceSeq)}.${related.length ? ` Related seq: ${related.join(', ')}.` : ''} `
+    + (context?.length ? 'Check project decisions in team_overview. ' : '')
+    + `Verify version, owner and dependencies in team_task_get before acting. Report mismatches to lead. `
     + `Submit with team_update({action:'submit',task:'${target}',result:'outcome and evidence'}).`;
+}
+
+function sources(session, prior, task, { sourceSeq, sourceSeqs }) {
+  const explicit = sourceSeq === undefined ? sourceSeqs : [sourceSeq, ...(sourceSeqs ?? [])];
+  const linked = mergeSources(session, prior, explicit ?? (task ? undefined : [latestRequest(session)]));
+  if (!linked.length) throw Object.assign(new Error('No linked request. Supply sourceSeq from this root.'), { code: 'TEAM_INVALID_SOURCE' });
+  const result = { sourceSeq: prior?.sourceSeq ?? sourceSeq ?? linked[0], sourceSeqs: linked };
+  if (explicit) {
+    result.briefSeq = Math.max(...explicit);
+    result.latestSeq = linked.at(-1);
+  } else if (prior?.sourceSeqs?.includes(prior.latestSeq)) result.latestSeq = prior.latestSeq;
+  return result;
 }
 
 async function assign(ctx, exec, args, floor, { root, teams, tree, state, tasks, save, check }) {
@@ -43,7 +60,7 @@ async function assign(ctx, exec, args, floor, { root, teams, tree, state, tasks,
   const { subject, description, message, create = false, blockedBy = [], writeScopes = [] } = args;
   const match = args.task === undefined ? null : taskRef.exec(args.task);
   if (args.task !== undefined && !match) throw new Error('Use a task reference such as task-1@3.');
-  if (match ? !nonempty(message) || ['subject', 'description', 'priority', 'sourceSeq', 'blockedBy', 'writeScopes'].some(k => k in args)
+  if (match ? !nonempty(message) || ['subject', 'description', 'priority', 'blockedBy', 'writeScopes'].some(k => k in args)
     : !nonempty(subject) || !nonempty(description) || !nonempty(args.owner) || message !== undefined) {
     throw new Error('Use {subject,description,owner} for new work or {task,message} to continue with its owner.');
   }
@@ -66,20 +83,27 @@ async function assign(ctx, exec, args, floor, { root, teams, tree, state, tasks,
   if (!nonempty(owner) || owner === 'lead' || args.owner !== undefined && args.owner !== owner) {
     throw new Error('Use the current named teammate. Check list_agents and team_task_get.');
   }
-  const latest = latestRequest(root.session);
-  const sourceSeq = prior?.sourceSeq ?? args.sourceSeq ?? latest;
-  if (!ownerRequest(root.session, sourceSeq)) throw new Error('sourceSeq must point to a direct user request in this root.');
+  let links = sources(root.session, prior, task, args);
+  const { sourceSeq, sourceSeqs, briefSeq } = links;
   const priority = prior?.priority ?? args.priority ?? 'normal';
-  // Ignore optional/default spelling, the presence of create and the revision
-  // returned by an earlier attempt. A new user instruction is a new intent.
+  // Extra citations belong to the same card, even if creation lost its ack.
   const intent = task ? [task.id, owner, message] : [sourceSeq, owner, subject, description, priority, [...blockedBy].sort(), [...writeScopes].sort()];
-  const key = (task ? `${latest}:` : '') + createHash('sha256').update(JSON.stringify(intent)).digest('base64url');
+  const digest = createHash('sha256').update(JSON.stringify(intent)).digest('base64url');
+  // Pre-upgrade keys used the last turn, even when unrelated. The digest
+  // already identifies the card, owner and message independently of it.
+  const key = task ? Object.keys(state.operations).find(k => k.endsWith(`:${digest}`)) ?? `${sourceSeq}:${digest}` : digest;
   const last = state.operations[key];
-  // A repeated instruction starts another review cycle only when the lead
-  // names the newer completed revision. Bare IDs and uncertain sends replay.
-  const rework = last?.notification === 'accepted' && !last.code && task?.status === 'completed'
-    && args.task === ref(task) && Number(taskRef.exec(last.task)?.[2]) < task.revision;
-  const previous = rework ? undefined : last;
+  // Reuse wording for explicitly linked changes or a new completion. An
+  // uncertain send never becomes a fresh intent merely because time passed.
+  // A plan can link a correction without notifying the specialist. Compare
+  // only the requested links to this message's last successful delivery.
+  const delivered = last?.sentRefs?.split('.') ?? [];
+  const newSource = briefSeq !== undefined && [args.sourceSeq, ...(args.sourceSeqs ?? [])].some(seq =>
+    seq !== sourceSeq && sourceSeqs.includes(seq) && !delivered.includes(seq.toString(36)));
+  const rework = last?.notification === 'accepted' && !last.code && task && (newSource || (briefSeq === undefined && task.status === 'completed'
+    && args.task === ref(task) && Number(taskRef.exec(last.task)?.[2]) < task.revision));
+  const resume = last?.code === 'TEAM_REQUEST_CHANGED' && last.notification === 'not_sent' && task && args.task === last.task && args.task === ref(task);
+  const previous = rework || (resume && last.stage === 'reopened') ? undefined : last;
   // Preserve the actual delivery ref and ack. Native writers do not share
   // the hub lane and may have moved the card during the final table put.
   function confirmed(receipt, replayed = false) {
@@ -92,14 +116,19 @@ async function assign(ctx, exec, args, floor, { root, teams, tree, state, tasks,
   const unmet = ids => ids.some(id => !tasks.some(t => t.id === id && t.status === 'completed'));
   if (previous) {
     const current = tasks.find(t => ref(t) === previous.task);
-    if (!current || previous.notification !== 'blocked') return confirmed(previous, true);
+    if (!match && current && !previous.code && sourceSeqs.some(seq => !(state.tasks[current.id]?.sourceSeqs ?? [sourceSeq]).includes(seq))) {
+      return { ...confirmed(previous, true), next: 'Link new sources on the same card with team_update plan, or team_assign {task,message,sourceSeqs} to notify.' };
+    }
+    if (!current || (!resume && previous.notification !== 'blocked')) return confirmed(previous, true);
     const saved = state.tasks[current.id];
     if (onHold(saved?.phase)) return resumeRequired(current, saved.phase);
-    if (saved?.phase !== 'working' || saved.revision !== current.revision || (saved.latestSeq ?? saved.sourceSeq) !== latest) {
+    if (saved?.phase !== 'working' || saved.revision !== current.revision || (!resume && args.task !== previous.task
+      && latestRequest(root.session) >= (saved.dispatchedAt ?? saved.sourceSeq + 1))) {
       return report({ ...previous, code: 'TEAM_REQUEST_CHANGED' }, true);
     }
     if (unmet(current.blockedBy)) return report(previous, true);
     task = current;
+    if (!match) links = sources(root.session, saved, task, args);
   }
   if (match?.[2] && Number(match[2]) !== task.revision) throw new Error(`TEAM_TASK_STALE_REVISION: read ${ref(task)} before updating.`);
   const waiting = unmet(task?.blockedBy ?? blockedBy);
@@ -123,13 +152,9 @@ async function assign(ctx, exec, args, floor, { root, teams, tree, state, tasks,
 
   const receipt = { owner, sourceSeq, notification: 'not_sent' };
   if (prior?.owner && prior.owner !== owner) receipt.previousOwner = prior.owner;
-  const meta = { owner, sourceSeq, priority: previous ? state.tasks[task.id].priority : priority, phase: 'working' };
-  if (prior?.latestSeq !== undefined) meta.latestSeq = prior.latestSeq;
-  // Follow-ups can only use the latest request. New cards can explicitly
-  // reference an older sourceSeq, so their keys must survive later turns.
-  for (const id of Object.keys(state.operations)) {
-    if (id.includes(':') && !id.startsWith(`${latest}:`)) delete state.operations[id];
-  }
+  const saved = task && state.tasks[task.id];
+  const meta = { ...carryForward(saved, task ?? undefined), owner, priority: saved?.priority ?? priority,
+    phase: 'working', dispatchedAt: root.session.seq };
   // A crash after any native mutation must leave a durable stop sign. Never
   // persist the user text, prompt, or task description in the sidecar.
   async function record(fields) {
@@ -165,18 +190,16 @@ async function assign(ctx, exec, args, floor, { root, teams, tree, state, tasks,
       // clears the native owner, so checkpoint the specialist before editing.
       if (task.status === 'completed') {
         await update('reopen');
-        state.tasks[task.id] = meta;
-        meta.revision = task.revision;
+        state.tasks[task.id] = { ...meta, ...sources(root.session, prior, task, prior?.sourceSeq === undefined ? args : {}), revision: task.revision };
         receipt.stage = 'reopened';
         await record(uncertain);
       }
-      const origin = latest === sourceSeq ? '' : ` (${read(latest)})`;
+      const origin = briefSeq === undefined || briefSeq === sourceSeq ? '' : ` (${read(briefSeq)})`;
       await update('edit', { description: `${task.description}\n\nFollow-up${origin}: ${message}` });
       delete receipt.stage;
-      if (latest !== sourceSeq) meta.latestSeq = latest;
     }
     state.tasks[task.id] = meta;
-    meta.revision = task.revision;
+    Object.assign(meta, links, { revision: task.revision });
     const blocked = live => live.blockedBy.some(id => teams.getTask(root, id).status !== 'completed');
     if (blocked(current()) || waiting) return record({ notification: 'blocked' });
     if (member && task.status === 'pending') {
@@ -189,11 +212,16 @@ async function assign(ctx, exec, args, floor, { root, teams, tree, state, tasks,
     if (member ? live.ownerId !== member.id || live.status !== 'in_progress' : !live.ready) {
       return record({ notification: 'not_sent', code: 'TEAM_TASK_BLOCKED' });
     }
-    const prompt = notice(live, meta, live.revision + (member ? 0 : 1));
+    const prompt = notice(live, meta, live.revision + (member ? 0 : 1), state.reminders.project?.context);
     receipt.notification = 'unknown';
     const ack = await callNative(ctx, exec, notify, member ? { agent: owner, message: prompt } : { name: owner, description: live.subject, prompt });
     if (member ? !nonempty(ack?.messageId) : ack?.kind !== 'activation' || ack.name !== owner) throw new Error('Missing notification receipt');
     receipt.notification = 'accepted';
+    // Original source is already on the receipt. Pack only additional ids
+    // for follow-ups, not the full record, brief or user text.
+    if (match && links.sourceSeqs.length > 1) {
+      receipt.sentRefs = links.sourceSeqs.filter(seq => seq !== sourceSeq).map(seq => seq.toString(36)).join('.');
+    }
     if (member) receipt.messageId = ack.messageId;
     else {
       // The board can only assign a child that already exists.
@@ -221,7 +249,7 @@ async function assign(ctx, exec, args, floor, { root, teams, tree, state, tasks,
 export function teamAssignTool(ctx, hub) {
   return {
     name: 'team_assign', host: 'independent',
-    description: 'Lead: create and notify a named teammate with {subject,description,owner}, or append/rework with {task,message} for the same owner. Accepted means inbox acceptance, not execution. Check code and next before retrying.',
+    description: 'Lead: delegate {subject,description,owner} or continue {task,message} with the same specialist. Accepted means received, not executed. Check next before retrying.',
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
@@ -231,7 +259,8 @@ export function teamAssignTool(ctx, hub) {
         priority: { type: 'string', enum: ['high', 'normal', 'low'] },
         blockedBy: { type: 'array', items: { type: 'string' }, description: 'Dependency task ids. Register only until complete.' },
         writeScopes: { type: 'array', items: { type: 'string' }, description: 'Workspace-relative file or directory prefixes.' },
-        sourceSeq: { type: 'integer', description: 'Original root user event; defaults to the latest.' },
+        sourceSeq: { type: 'integer', description: 'Relevant root user event. New cards default to latest; follow-ups keep linked sources.' },
+        sourceSeqs: { type: 'array', items: { type: 'integer' }, description: 'Link multiple related user events (up to 8 total).' },
         task: { type: 'string', description: 'Use task-1@3 for a specific revision, task-1 for latest.' },
         message: { type: 'string', description: 'Additional instructions or corrections.' },
       },

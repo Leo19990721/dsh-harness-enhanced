@@ -85,6 +85,74 @@ test('ordinary and team reads need no board; owner query is local to a line, seq
   assert.doesNotMatch(JSON.stringify(recent), /确认|sha256|HIDDEN/);
 });
 
+test('a short quote hit keeps the surrounding correction once, with display-line formatting, original text and references intact', async () => {
+  const { lead, run } = fixture();
+  const original = '  > 建议把十项全部发出\r\n>> 现在执行\r\n\r\n先给我看，不要发。\r\n> 另一段引用\r\n这句先讨论。';
+  const { seq } = lead.user([text(original), { type: 'image', attachment: image }, { type: 'file', attachment: file }]);
+  for (const args of [{ query: '全部发出' }, { seq }]) {
+    const result = await run({ agent: 'lead', ...args });
+    const item = result.items[0];
+    assert.equal(item.text, original);
+    assert.equal(item.markdownQuoteLines, '1-2,5');
+    assert.deepEqual(item.images, [image]); assert.deepEqual(item.files, [file]);
+    assert.equal(JSON.stringify(result).split('现在执行').length, 2);
+    assert.match(result.hint, /formatting only/i);
+  }
+});
+
+test('mid-quote fragments keep their marker across pages; omitted context is recoverable without repeating text', async () => {
+  const { lead, run } = fixture();
+  const original = '> ' + '字'.repeat(1500) + '建议上传' + '尾'.repeat(640) + '\n先别上传。';
+  const { seq } = lead.user([text(original)]);
+  const hit = await run({ agent: 'lead', query: '建议上传' });
+  assert.equal(hit.items[0].markdownQuoteLines, '1');
+  assert.doesNotMatch(hit.items[0].text, /^>/);
+  assert.ok(hit.items[0].text.length <= 320 && hit.items[0].offset > 0 && hit.items[0].next_offset);
+  assert.match(hit.hint, /seq.*offset/);
+  const first = (await run({ agent: 'lead', seq })).items[0];
+  const second = (await run({ agent: 'lead', seq, offset: first.next_offset })).items[0];
+  assert.equal(second.markdownQuoteLines, '1');
+  assert.equal(first.text + second.text, original);
+});
+
+test('fenced code, indented code, comparisons and non-owner replies do not acquire quote metadata', async () => {
+  const { lead, run } = fixture();
+  const msg = lead.user([text('```js\n> literal\n```\n~~~\n> literal\n~~~\n    > code\nx > 0\n\\> literal')]);
+  const reply = lead.reply('> model reply');
+  for (const seq of [msg.seq, reply.seq]) {
+    const result = await run({ agent: 'lead', seq });
+    assert.equal(result.items[0].markdownQuoteLines, undefined);
+    assert.equal(result.hint, undefined);
+  }
+});
+
+test('quote metadata stays bounded, uses sanitized text and does not expose hidden or unmatched passages', async () => {
+  const { lead, run } = fixture();
+  const { seq } = lead.user([text('> api_key=HIDDEN\n' + '> proposal\nresponse\n'.repeat(40))]);
+  const full = await run({ agent: 'lead', seq });
+  assert.match(full.items[0].markdownQuoteLines, /^2,4,6,.*,…$/);
+  assert.ok(full.items[0].markdownQuoteLines.length < 60);
+  assert.doesNotMatch(JSON.stringify(full), /HIDDEN/);
+  const match = await run({ agent: 'lead', query: 'response' });
+  assert.equal(match.items[0].text, 'response');
+  assert.equal(match.items[0].markdownQuoteLines, undefined);
+  assert.match(match.hint, /seq.*offset/);
+  assert.deepEqual((await run({ agent: 'lead', query: 'HIDDEN' })).items, []);
+});
+
+test('missing or restricted native history tools explain how to continue without accessing a cold target', async () => {
+  for (const name of ['session_event_read', 'session_event_search']) {
+    const h = fixture(); h.cool(h.peer); h.permissions.delete(name);
+    await assert.rejects(h.run({ agent: 'peer', query: 'HIDDEN' }), error => {
+      assert.equal(error.code, denied.code);
+      assert.match(error.message, /session_event_read/); assert.match(error.message, /session_event_search/);
+      assert.match(error.message, /lead/i); assert.doesNotMatch(error.message, /HIDDEN/);
+      return true;
+    });
+    assert.deepEqual(h.observed, []); assert.deepEqual(h.reads, []);
+  }
+});
+
 test('bounded live reads strip hidden payloads, inherited and replayed events, interrupted or changed replies, and secrets', async () => {
   const { lead, run, reads } = fixture();
   lead.reply('HIDDEN inherited'); lead.session.inheritedEventCount = 1;

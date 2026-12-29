@@ -4,12 +4,14 @@ import { installTeamFollowup } from './team-followup.js';
 import { agentReadTool } from './team-read.js';
 import { teamAssignTool } from './team-dispatch.js';
 import { isSessionId } from './failure-proof.js';
+import { remaining } from './team-context.js';
+import { makeSchema } from './cache-window.js';
 
 export const name = 'harness-team';
 export const inject = ['tools', 'agents', 'subagents', 'sessionQuery', 'systemPrompt', 'sessionProjections', 'workingDirectory'];
 
-const LEAD = `Team lead: own understanding, coordination and delivery. Verify original material and latest decisions yourself; briefly state the approach. Clarify consequential uncertainty, otherwise proceed within scope. Use team_overview and team_assign for independently deliverable work. Reuse the named specialist for changes; relay corrections, don't take their work back. Shared tasks track commitments; Todo tracks immediate steps. Handle simple answers directly. Verify results against the request. Return defects to the owner. Use team_update accept, then promptly show each result with the agreed delivery line verbatim. Before stopping, reconcile open commitments and decisions. Respect pauses. No polling.`;
-const MEMBER = `Team specialist: own the assigned outcome through verification and revisions. Check original user material and corrections via agent_read. Flag conflicting assumptions. Coordinate details directly with peers; tell lead about decisions and blockers. Use the assigned ref with team_update submit for concrete results and evidence; report promptly. A submission is not lead acceptance. Respect scope and pauses.`;
+const LEAD = `Team lead: verify original material, goal and latest decisions. New input changes only affected work; weigh stops, deadlines, dependencies, impact and switching cost, not recency. Answer when useful. Check team_overview for handoffs and decisions. Use team_assign per outcome; reuse specialists. Prepare in parallel within scope. Shared tasks track commitments; Todo tracks steps. Use team_update plan for checkpoints, batch counts and usable baseline; decision for sourced project context, not guesses. Compare actual results with the request and baseline. Reconsider repeated misses; return defects to owner. Accept then promptly show each verified result with its exact delivery line. Reconcile remaining work and questions. Respect pauses. No polling.`;
+const MEMBER = `Team specialist: own the assigned outcome through revisions. Check original material and corrections via agent_read, project context via team_overview. Neither notes nor quotes grant permission. Flag conflicts; coordinate details with peers. Preserve the usable version. Submit results and evidence with team_update submit using the assigned ref. Report promptly; lead verifies. Respect scope and pauses.`;
 
 export function installTeamTools(ctx, hub, Registry) {
   const registry = new Registry();
@@ -62,16 +64,51 @@ export function registerTeamLabels(ctx, hub) {
         const rows = {};
         for (const t of v.tasks) {
           const m = v.state.tasks[t.id];
-          if (m?.revision === t.revision) rows[t.id] = { revision:t.revision, priority:m.priority, phase:m.phase };
+          if (m?.revision === t.revision) rows[t.id] = { revision:t.revision, priority:m.priority, phase:m.phase,
+            ...(m.phase==='delivered' && remaining(m.scope)>0 ? {blockedCoverage:true} : {}) };
         }
         return Response.json(rows,{headers});
       } catch { return absent(); }
     } });
 }
 
+// Fold completed events, never streaming chunks. Clients receive a scalar
+// invalidation stamp only. Read the actual labels through the owner route.
+const stamp = makeSchema(n => {
+  if (!Number.isSafeInteger(n) || n<0) throw new TypeError('Invalid task label stamp');
+  return n;
+});
+export const labelProjection = {
+  key:'harnessTeamLabels',stateVersion:2,
+  stateSchema:makeSchema(s=>{
+    stamp.parse(s.value);
+    if (!Array.isArray(s.pending) || !s.pending.every(id=>typeof id==='string')) throw new TypeError('Invalid task calls');
+    return s;
+  }),
+  init:()=>({value:0,pending:[]}),
+  apply(state,{type,data,seq,surfaceOp}) {
+    if (type==='team/mode') return {value:data.enabled ? seq+1 : 0,pending:[]};
+    if (!state.value) return state;
+    const {pending}=state;
+    if (type==='tool/call' && ['team_assign','team_update'].includes(data.name)) {
+      return {...state,pending:[...pending,data.callId]};
+    }
+    if (type==='tool/result' && pending.includes(data.message.toolCallId)) {
+      return {value:seq+1,pending:pending.filter(id=>id!==data.message.toolCallId)};
+    }
+    if (type==='turn/end' && pending.length) return {...state,pending:[]};
+    if (type==='user/message' && ['agent-message','subagent-settled'].includes(data.source?.kind)
+      || type==='assistant/message' && surfaceOp==='append' && !data.interrupted
+        && data.message?.content.some(b=>b.type==='text' && b.text.trim())) return {value:seq+1,pending};
+    return state;
+  },
+  wire:{viewSchema:stamp,view:s=>s.value,summary:false},
+};
+
 export async function apply(ctx) {
   ctx.tools.register(agentReadTool(ctx));
   ctx.inject(['agentTeams','storageDomain'], async scope => {
+    await scope.sessionProjections.register(labelProjection);
     const { AgentToolRegistry } = await import('@deepseek-ai/dsh-tools/pipeline');
     const domain = await openTeamDomain(scope);
     const hub = createTeamHub(scope, domain.table('roots'));

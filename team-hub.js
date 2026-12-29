@@ -6,7 +6,8 @@ import { isDirectOwnerInput } from './turn-source.js';
 export function ownerRequest(session, seq) {
   if (!Number.isSafeInteger(seq) || seq < (session.inheritedEventCount ?? 0) || seq >= session.seq) return;
   const e = session.eventAt(seq);
-  return e?.type === 'user/message' && e.surfaceOp === 'append' && isDirectOwnerInput(e.data.source) ? e : undefined;
+  return e?.type === 'user/message' && e.surfaceOp === 'append' && !e.sourceEventSeqs && !e.ignorable
+    && isDirectOwnerInput(e.data.source) ? e : undefined;
 }
 
 export function latestRequest(session) {
@@ -17,6 +18,8 @@ export async function openTeamDomain(ctx) {
   const { defineDomain, domainTable } = await import('@deepseek-ai/dsh-storage-domain');
   const { z } = createRequire(import.meta.resolve('@deepseek-ai/dsh-storage-domain'))('zod');
   const map = z.record(z.string(), z.json());
+  // Store project notes in the v1 extension map so an older plugin rewriting
+  // the root record does not strip them on downgrade.
   const record = z.object({ tasks: map, operations: map, reminders: map });
   return ctx.storageDomain.open(defineDomain({ name: 'harness_team_delivery', version: 1,
     layout: 'per-record', tables: { roots: domainTable(record) } }));

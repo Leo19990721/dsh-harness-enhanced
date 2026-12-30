@@ -20,7 +20,13 @@ $pins = foreach ($row in $rows) {
     $names = @($names | Where-Object { $_ -cne $fields.Name })
     $fields
 }
-$release = ($pins | Where-Object Name -ceq '@local/dsh-harness-enhanced').Version + '-r1'
+# The setup guide's Release URL owns the office revision. Bump rN in both guides
+# even for a community-only change; never reuse an earlier public tag.
+$baseVersion = ($pins | Where-Object Name -ceq '@local/dsh-harness-enhanced').Version
+$setup = [IO.File]::ReadAllText((Join-Path $docs 'office-setup.md'))
+$revision = [regex]::Match($setup, '/releases/tags/office-' + [regex]::Escape($baseVersion) + '-r([1-9]\d*)`')
+if (-not $revision.Success) { throw 'Set the office revision in office-setup.md for this Harness version.' }
+$release = "$baseVersion-r$($revision.Groups[1].Value)"
 $tag = "office-$release"
 $assetName = "dsh-office-$release.zip"
 $npm = foreach ($name in 'dsh-toolbox-ui','dshmarket') {
@@ -56,6 +62,14 @@ foreach ($guide in 'office-setup.md','office-update.md') {
     $text = [IO.File]::ReadAllText((Join-Path $docs $guide))
     if (-not $text.Contains("/releases/download/$tag/$assetName.sha256") -or -not $text.Contains("/releases/download/$tag/$assetName)")) { throw "Stale kit link: $guide" }
 }
+$refs = Invoke-RestMethod "https://api.github.com/repos/Leo19990721/dsh-harness-enhanced/git/matching-refs/tags/office-$baseVersion-r" -TimeoutSec 25
+$last = 0
+foreach ($ref in $refs) {
+    if ($ref.ref -cmatch ('^refs/tags/office-' + [regex]::Escape($baseVersion) + '-r(\d+)$')) {
+        $last = [Math]::Max($last, [int]$Matches[1])
+    }
+}
+if ([int]$revision.Groups[1].Value -le $last) { throw "Office revision already published. Use office-$baseVersion-r$($last + 1) in both guides." }
 $output = [IO.Path]::GetFullPath($OutDir, $PSScriptRoot)
 [void][IO.Directory]::CreateDirectory($output)
 $zip = Join-Path $output $assetName
@@ -95,7 +109,7 @@ try {
     $recovery = Join-Path $stage 'recovery'
     [void][IO.Directory]::CreateDirectory($recovery)
     $previous = [regex]::Matches($source, "(?m)^    '((?:local-dsh-harness-enhanced|dsh-toolbox-enhanced|dsh-windows-mcp|dsh-subscriptions-enhanced|dsh-toolbox-ui|dshmarket)-[0-9.]+\.tgz)' = @\((\d+), '([0-9a-f]{64})'\)")
-    if ($previous.Count -ne 22) { throw 'Recheck the approved office recovery list.' }
+    if ($previous.Count -ne 23) { throw 'Recheck the approved office recovery list.' }
     foreach ($m in $previous) {
         $asset = $m.Groups[1].Value
         $file = Join-Path $recovery $asset

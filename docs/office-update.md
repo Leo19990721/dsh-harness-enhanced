@@ -9,7 +9,7 @@
 ## 先检查，再选一条路径
 
 1. 确认是 Windows Desktop 办公环境，独立同步环境沿用其原维护方式。核对原生插件管理器、各包启用选择和实际运行状态、未完成的批次和本机模型目录。有未结操作先查原回执。**按本机实际能力逐项处理**：主程序版本不同照常检查，较新插件保留并验证可用性；只跳过手动停用、来源不明或无法升级的包及其直接依赖项。保留审批、权限、账号和个人选择，不升级主程序或添加版本豁免。不要输出账号、密钥、代理、历史聊天或配置全文。
-2. 助手自行下载 [办公介质](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/office-0.1.62-r1/dsh-office-0.1.62-r1.zip) 和[同版校验文件](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/office-0.1.62-r1/dsh-office-0.1.62-r1.zip.sha256)。核对仓库 `Leo19990721/dsh-harness-enhanced` 该版本 Release 中同名资产的 SHA-256、大小及校验文件；校验不通过停下，不执行。通过后完整解压到本机新建的独立目录，勿覆盖旧文件。不需要克隆仓库、全局 Node、登录 GitHub 或手工寻找版本。网络中断仅有限重试读取，可复用校验通过的同版介质。不可放宽 TLS、代理或权限设置。
+2. 助手自行下载 [办公介质](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/office-0.1.62-r2/dsh-office-0.1.62-r2.zip) 和[同版校验文件](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/office-0.1.62-r2/dsh-office-0.1.62-r2.zip.sha256)。核对仓库 `Leo19990721/dsh-harness-enhanced` 该版本 Release 中同名资产的 SHA-256、大小及校验文件；校验不通过停下，不执行。通过后完整解压到本机新建的独立目录，勿覆盖旧文件。不需要克隆仓库、全局 Node、登录 GitHub 或手工寻找版本。网络中断仅有限重试读取，可复用校验通过的同版介质。不可放宽 TLS、代理或权限设置。
 3. 下面的脚本用 Windows PowerShell 5.1 `-NoProfile -File` 在解压目录分别运行，子进程 `PSModulePath` 只用系统 WindowsPowerShell 模块目录。不要把命令行传给用户自行拼装。以本机 `DSH_HOME` 为准，不指到其他电脑或账户。先运行 `install-plugins.ps1 -Profile office -PlanOnline`。只校验和暂存，**不加 `-Install`**。待升级归档在本机的 `plugin-packages`，不要删。
 
 ## 已装环境优先在线
@@ -28,7 +28,9 @@
 
 尚未提交在线批次且无在途安装，确认需要完整修复时，助手先准备好已验真的本地目录，直接给出文件夹和 `setup-office.cmd` 的本机链接。请用户先打开文件夹，保存工作、从托盘退出 Desktop 后双击一次，看到「已完成本机配置」再打开。返回 2 先看保留项；1 先核实失败步骤、已完成动作及原配置。首次补依赖可能需要联网。无需改变包源。首次部署详见[办公电脑安装手册](office-setup.md)。
 
-四个增强包：Harness 0.1.62、订阅 0.4.56、Windows MCP 0.2.24、工具箱 0.1.16。社区包：`dsh-toolbox-ui 2.4.2`、`dshmarket 1.89.3`。已启用的旧版仅在本地归档或 npm 锁定摘要与公开包一致时升级。社区市场或工具箱故障时，工具箱增强仍可独立安装。保留使用者指定的加载模式、分组和工具选择。只在原路径、锁定摘要和公开版本均能核实时恢复丢失的增强包。请勿迁移其他电脑的账号、浏览器、聊天或私人规则，不加手机远程、个人同步或消息插件。
+本次从 [r1](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/office-0.1.62-r1) 更新到 r2 只变更 `dsh-toolbox-ui 2.4.3`。本机原生检查拒绝新版时，保留可用的 `2.4.2`；缺失或更早的版本可使用经校验且通过本机检查的 `2.4.2`。不降级，不覆盖手动停用、加载模式、分组或工具选择。
+
+其余五包：Harness 0.1.62、订阅 0.4.56、Windows MCP 0.2.24、工具箱增强 0.1.16、`dshmarket 1.89.3`。已启用的旧版仅在本地归档或 npm 锁定摘要与公开包一致时升级。社区市场或工具箱故障时，工具箱增强仍可独立安装。只在原路径、锁定摘要和公开版本均能核实时恢复丢失的增强包。请勿迁移其他电脑的账号、浏览器、聊天或私人规则，不加手机远程、个人同步或消息插件。
 
 ## 验收
 

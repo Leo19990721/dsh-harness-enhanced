@@ -24,7 +24,7 @@ function Run([int]$code, [string]$script, [string[]]$options) {
 function Set-Packages([bool]$old) {
     $deps = [ordered]@{}
     foreach ($item in Get-ChildItem "$kitDir\bundles" -Filter '*.tgz') {
-        # Last office release, plus the observed independently updated marketplace.
+        # Earlier office deployment, plus the observed independently updated marketplace.
         $oldNames = @{
             'local-dsh-harness-enhanced' = 'local-dsh-harness-enhanced-0.1.35.tgz'
             'dsh-toolbox-enhanced' = 'dsh-toolbox-enhanced-0.1.11.tgz'
@@ -131,6 +131,31 @@ packages:
     Assert-Plan 5 ''
     Set-Packages $true
     Write-Host 'PASS: 0.1.35 + market 1.88.8 -> 6 upgrades; bad source, newer version, lock mismatch isolated'
+    # Exercise the real compatibility evaluator against an earlier Desktop's declarations.
+    # Only the fixture's runtime-version argument changes; no live settings or exemptions.
+    $actualKit = $kitDir
+    $kitDir = Join-Path $testDir 'compat'
+    [void][IO.Directory]::CreateDirectory($kitDir)
+    Copy-Item -LiteralPath "$actualKit\install-plugins.ps1" -Destination $kitDir
+    Copy-Item -LiteralPath "$actualKit\bundles","$actualKit\recovery" -Destination $kitDir -Recurse
+    $common = [IO.File]::ReadAllText("$actualKit\desktop-deploy-common.ps1")
+    $older = $common.Replace('boot.evaluatePluginCompatibility(input.bundle)', "boot.evaluatePluginCompatibility(input.bundle, {}, '0.3.0-rc.4')")
+    if ($older -ceq $common) { throw 'Missing native compatibility hook' }
+    [IO.File]::WriteAllText("$kitDir\desktop-deploy-common.ps1",$older,[Text.UTF8Encoding]::new($true))
+    $fallback = 'dsh-toolbox-ui-2.4.2.tgz'
+    $log = Run 0 install-plugins @('-PlanOnline')
+    $plan = (($log -split "`n" | Where-Object { $_.StartsWith('OFFICE_PLAN=') }).Substring(12)) | ConvertFrom-Json
+    if ("$stage\$fallback" -notin $plan.paths -or $plan.paths -match 'dsh-toolbox-ui-2\.4\.3' -or
+        (Get-FileHash "$stage\$fallback").Hash -ne (Get-FileHash "$kitDir\recovery\$fallback").Hash) { throw "Fallback not selected: $log" }
+    $manifest.dependencies.'dsh-toolbox-ui' = 'file:' + "$stage\$fallback".Replace('\','/')
+    Seed "$profileDir\node_modules\dsh-toolbox-ui\package.json" (& tar.exe -xOzf "$stage\$fallback" package/package.json | Out-String)
+    Seed "$profileDir\package.json" ($manifest | ConvertTo-Json -Depth 6)
+    $log = Run 0 install-plugins @('-PlanOnline')
+    $plan = (($log -split "`n" | Where-Object { $_.StartsWith('OFFICE_PLAN=') }).Substring(12)) | ConvertFrom-Json
+    if ($plan.paths -match 'dsh-toolbox-ui-' -or $plan.paths.Count -ne 5) { throw "Compatible toolbox replaced: $log" }
+    $kitDir = $actualKit
+    Set-Packages $true
+    Write-Host 'PASS: native declaration refusal selects verified fallback, preserves equal install and independent upgrades'
     $models = 'update-office-models'
     $manifest.dependencies.'@local/dsh-harness-enhanced' = 'file:../../plugin-packages/unverified.tgz'
     Seed "$stage\unverified.tgz" 'same-name counterfeit'

@@ -88,6 +88,7 @@ $stage = Join-Path $dshHome 'plugin-packages'
 $owner = 'Leo19990721'
 # Independently checked GitHub Release hashes for recent office media, not inferred from the profile.
 $knownReleases = @{
+    'dsh-toolbox-ui-2.4.2.tgz' = @(1127714, '65b6eb7d3c19b6e42966144979468f9fcfd9aab893f0fdff0e43077b8d55f324')
     'local-dsh-harness-enhanced-0.1.35.tgz' = @(185492, 'c094ef5a557f0a1df01479305698a63dd99aa274814962ed19e855f674d7fe4c')
     'dsh-toolbox-enhanced-0.1.11.tgz' = @(39303, 'fc1a6e357f577c6f1cea38ae97a78aa8ae62a8318ddb23506dad29079397146c')
     'dsh-windows-mcp-0.2.23.tgz' = @(121130, '6e5b80c32d30a1da125fc891204a55b0e660fc86f69b7a0e887e3940a878a927')
@@ -413,6 +414,7 @@ function Restore-LockedRelease([hashtable]$Recovery, [hashtable]$State) {
 
 # Only known public npm archives may be migrated, including prior office kits.
 $communityIntegrity = @{
+    'dsh-toolbox-ui@2.4.2' = 'sha512-cLJ/OXkSK3QLUTFZP4/tY+vuJH1h7jjCF6iTZO6xlVKgP3waqlswUjWLeGX8GcWqGRMLc6ujRU6kKLLutiClJg=='
     'dsh-toolbox-ui@2.0.5' = 'sha512-Fnnaqg0s57Z6m4lfp95H8GkoS12kDvoLMNZlCgeDuYc+Lahah7jcKJGCHjAQBsM18cCm7Hff7By8Uz20SBKt3w=='
     'dshmarket@1.88.5' = 'sha512-XkwuOIWZI5Qk1/KtDohW2wIMTy3wTOjvCvEZHvK37g5nkKBM1glZw5M+gZIvu+W//5LkRJNWcqfwvhINU3ebWg=='
     'dshmarket@1.88.8' = 'sha512-cTuFGUcswTWHlo3eFz+yefy19LCNwAYUMQtTOyeYC7kVp48apkhYLhzfyNfRf+XuBME2E51XfD3eKqc48E6/4w=='
@@ -421,9 +423,10 @@ $communityIntegrity = @{
     'dsh-toolbox-ui@1.16.1' = 'sha512-2G0AzY/04+yA5qhe1HaYwJoh8rVO9/UBt1751+vs2T+6a30oT7/8I1vD0wnKacvobKdLL55gd3ogbchE0mcNAA=='
 }
 $toolboxUiRelease = @{
-    Name = 'dsh-toolbox-ui'; Version = '2.4.2'; Asset = 'dsh-toolbox-ui-2.4.2.tgz'
-    RegistryUrl = 'https://registry.npmjs.org/dsh-toolbox-ui/-/dsh-toolbox-ui-2.4.2.tgz'
-    ExpectedSize = 1127714; ExpectedHash = '65b6eb7d3c19b6e42966144979468f9fcfd9aab893f0fdff0e43077b8d55f324'
+    Name = 'dsh-toolbox-ui'; Version = '2.4.3'; Asset = 'dsh-toolbox-ui-2.4.3.tgz'
+    RegistryUrl = 'https://registry.npmjs.org/dsh-toolbox-ui/-/dsh-toolbox-ui-2.4.3.tgz'
+    ExpectedSize = 1091557; ExpectedHash = '17ad436bcbd02b5b5aee279ce0908a6d77435748128bcd65bdda28dab51efff2'
+    FallbackVersion = '2.4.2'
 }
 $marketRelease = @{
     Name = 'dshmarket'; Version = '1.89.3'; Asset = 'dshmarket-1.89.3.tgz'
@@ -664,7 +667,23 @@ function Prepare-OfficeItems([hashtable]$Plan) {
                 $checkPath = $item.Path
             }
             if (-not (Test-OfficeSupport (Read-ArchiveManifest $checkPath))) {
-                throw '宿主不接受此包的兼容声明，请核对已适配的上游版本。'
+                if (-not $item.Bundle.FallbackVersion) { throw '宿主不接受此包的兼容声明，请核对已适配的上游版本。' }
+                # Only a native refusal may select the approved fallback. Never replace an equal/newer install.
+                $fallback = Get-BundleRelease $item.Bundle $item.Bundle.FallbackVersion
+                if ($item.State.Installed -and (Compare-BundleVersion $item.State.Installed.version $fallback.Version) -ge 0) {
+                    if (-not (Test-OfficeSupport $item.State.Installed)) { throw '本机插件和新版声明均未通过，请单独核对上游。' }
+                    Write-Host "宿主未接受新版，保留 $name@$($item.State.Installed.version)。"
+                    continue
+                }
+                if (-not $fallback.ExpectedHash) { throw '缺少已核准的备用包摘要。' }
+                $fallback.RegistryUrl = "https://registry.npmjs.org/$name/-/$($fallback.Asset)"
+                $item.Path = Save-ReleaseArchive $fallback (Join-Path $PSScriptRoot "recovery\$($fallback.Asset)")
+                $manifestForCheck = Read-ArchiveManifest $item.Path
+                if ((Invoke-DesktopPatch -DesktopRoot $desktopRoot -Action CheckBundle -BundleManifest $manifestForCheck) -ne 'accepted') {
+                    throw '备用包未通过宿主原生兼容检查，保留现状。'
+                }
+                $item.Bundle = $fallback
+                Write-Host "宿主未接受新版，改用通过原生检查的 $name@$($fallback.Version)。"
             }
             $ready += $item
         } catch { $Plan.Unresolved += "${name}：$($_.Exception.Message)" }

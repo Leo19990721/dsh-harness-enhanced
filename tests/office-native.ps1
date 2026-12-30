@@ -1,7 +1,7 @@
 ﻿#requires -Version 5.1
 # Run in a dedicated Windows PowerShell process; never launch Desktop or pass a user profile.
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Kit, [Parameter(Mandatory)][string]$DesktopInstallDir, [switch]$LiveBrowser, [switch]$Upgrade)
+param([Parameter(Mandatory)][string]$Kit, [Parameter(Mandatory)][string]$DesktopInstallDir, [switch]$LiveBrowser, [switch]$Upgrade, [string]$PreviousKit)
 $ErrorActionPreference = 'Stop'
 $Kit = (Resolve-Path -LiteralPath $Kit).Path
 $root = Join-Path ([IO.Path]::GetTempPath()) ('office-native-' + [guid]::NewGuid().ToString('N'))
@@ -45,7 +45,21 @@ try {
     $errorText = $p.StandardError.ReadToEnd(); $p.WaitForExit()
     if ($p.ExitCode) { throw $errorText }
     [IO.File]::AppendAllText("$dir\pnpm-workspace.yaml", "`nstoreDir: '$($root.Replace('\','/'))/store'`n")
-    if ($Upgrade) {
+    if ($PreviousKit) {
+        if ($Upgrade) { throw 'Choose either the legacy fixture or an earlier extracted kit' }
+        $next = $Kit
+        $Kit = (Resolve-Path -LiteralPath $PreviousKit).Path
+        Install-Kit
+        $Kit = $next
+        $selection = [IO.File]::ReadAllText($patch).Replace('mode: recommended', 'mode: all-resident')
+        if ($selection -notmatch 'mode: all-resident') { throw 'Missing prior toolbox settings' }
+        [IO.File]::WriteAllText($patch, $selection)
+        $before = [IO.File]::ReadAllText($manifest) | ConvertFrom-Json
+        $stamp = Snapshot
+        $output = @(& "$Kit\install-plugins.ps1" -PlanOnline -DesktopInstallDir $DesktopInstallDir)
+        $plan = ($output | Where-Object { $_ -like 'OFFICE_PLAN=*' }).Substring(12) | ConvertFrom-Json
+        if ($LASTEXITCODE -or $plan.paths.Count -ne 1 -or (Split-Path $plan.paths[0] -Leaf) -cne 'dsh-toolbox-ui-2.4.3.tgz' -or (Snapshot) -cne $stamp) { throw 'Unexpected r1 upgrade plan' }
+    } elseif ($Upgrade) {
         $stage = Join-Path $root 'plugin-packages'
         [void][IO.Directory]::CreateDirectory($stage)
         $previous = foreach ($name in 'dsh-toolbox-ui-2.0.5.tgz','dshmarket-1.88.8.tgz','dsh-toolbox-enhanced-0.1.11.tgz','local-dsh-harness-enhanced-0.1.35.tgz','dsh-windows-mcp-0.2.23.tgz','dsh-subscriptions-enhanced-0.4.51.tgz') {
@@ -78,7 +92,13 @@ try {
         Write-Host "PASS: installed and selected $($package.name)@$($package.version)"
     }
     $config = [IO.File]::ReadAllText($patch)
-    if ($Upgrade) {
+    if ($PreviousKit) {
+        foreach ($dep in $before.dependencies.PSObject.Properties) {
+            if ($dep.Name -ne 'dsh-toolbox-ui' -and $doc.dependencies.($dep.Name) -cne $dep.Value) { throw "Unrelated dependency changed: $($dep.Name)" }
+        }
+        if ((Compare-Object $before.dsh.profile.bundles $doc.dsh.profile.bundles) -or $config -cne $selection) { throw 'Prior choices changed' }
+        Write-Host 'PASS: r1 -> r2 changes only Toolbox UI, original selection and patch retained'
+    } elseif ($Upgrade) {
         if ($config -cne $selection) { throw 'Toolbox user selection changed' }
     } elseif ($config -notmatch 'mode: recommended' -or $config -notmatch 'knowledge: resident') { throw 'Toolbox defaults missing' }
     $stamp = Snapshot

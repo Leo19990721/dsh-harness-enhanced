@@ -5,7 +5,6 @@ param([string]$DesktopInstallDir)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'desktop-deploy-common.ps1')
 $desktop = Get-DesktopInstallDir $DesktopInstallDir
-Assert-OfficeDesktop $desktop
 $root = Get-DshHome
 $null = Get-DesktopPatchPath $root
 Assert-OfficeHome $root
@@ -19,10 +18,7 @@ function Invoke-OfficeSteps {
         @{ Name = '办公规则'; File = 'update-office-rules.ps1'; Options = @() }
     )
     foreach ($step in $steps) {
-        if ($step.File -eq 'update-office-models.ps1' -and ($failed.Count -or $preserved.Count)) {
-            Write-Warning '插件尚未确认，暂不写模型清单。'
-            continue
-        }
+        # Each step checks its own prerequisites, including the model visibility provider.
         Assert-DesktopClosed
         $options = $step.Options
         $file = Join-Path $PSScriptRoot $step.File

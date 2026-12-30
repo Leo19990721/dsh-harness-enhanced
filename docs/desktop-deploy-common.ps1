@@ -86,14 +86,6 @@ function Get-DesktopInstallDir([string]$RequestedDir) {
     throw '找不到 DeepSeek Harness Desktop。若已安装到自定义位置，请用 -DesktopInstallDir 指定软件目录，不要指定 profile 目录。'
 }
 
-function Assert-OfficeDesktop([string]$DesktopRoot) {
-    # ProductVersion drops the prerelease suffix. Use the Windows file version instead.
-    $version = (Get-Item -LiteralPath (Join-Path $DesktopRoot 'DeepSeek Harness.exe')).VersionInfo.FileVersion
-    if ($version -cne '0.3.0-rc.4') {
-        throw "本办公包仅面向 Desktop 0.3.0-rc.4，检测到 [$version]。未安装，请保留现有环境；旧版入口见 office-setup.md。"
-    }
-}
-
 function Assert-DesktopClosed {
     if (Get-Process -Name 'DeepSeek Harness' -ErrorAction SilentlyContinue) {
         throw 'Desktop 仍在运行。请从右下角托盘彻底退出 Desktop，再重跑脚本。'
@@ -115,7 +107,9 @@ function Invoke-DesktopPatch {
     param(
         [string]$DesktopRoot,
         [string]$Path,
-        [ValidateSet('Normalize', 'FindPlaywright', 'InspectPlaywright', 'AddPlaywright', 'RepairPlaywright', 'ProbePlaywright', 'OfficeModels', 'CheckModels')][string]$Action,
+        [ValidateSet('Normalize', 'FindPlaywright', 'InspectPlaywright', 'AddPlaywright', 'RepairPlaywright', 'ProbePlaywright', 'OfficeModels', 'CheckModels', 'CheckBundle', 'OfficeToolbox', 'CheckRegistry')][string]$Action,
+        [object]$BundleManifest,
+        [hashtable]$Provider,
         [System.Collections.IDictionary]$PlaywrightConfig,
         [string]$HomePatchPath,
         [string]$ExpectedRevision
@@ -123,8 +117,16 @@ function Invoke-DesktopPatch {
 
     # Only Desktop's Electron Node mode can resolve the packages inside app.asar.
     $params = @{ action = $Action; config = $PlaywrightConfig; home = $HomePatchPath; revision = $ExpectedRevision }
+    if ($Action -eq 'CheckBundle') {
+        $params.bundle = @{}
+        foreach ($field in 'name','version','engines','peerDependencies') {
+            if ($BundleManifest.PSObject.Properties[$field]) { $params.bundle[$field] = $BundleManifest.$field }
+        }
+    }
+    if ($Action -eq 'CheckRegistry') { $params.registry = $Provider }
     if ($Action -in 'OfficeModels','CheckModels') {
         $params.models = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'office-models.json')) | ConvertFrom-Json
+        $params.provider = $Provider
     }
     $inputJson = $params | ConvertTo-Json -Compress -Depth 8
     $js = @'
@@ -142,6 +144,25 @@ const serverId = 'mcp-playwright';
 const launcher = "for (const key of Object.keys(process.env)) if (/^PLAYWRIGHT_/i.test(key)) delete process.env[key]; require(process.argv[1]);";
 
 async function update() {
+  if (input.action === 'CheckRegistry') {
+    const { name, version, spec, integrity } = input.registry;
+    const semver = load('semver');
+    if (!spec.trim() || !semver.satisfies(version, spec)) return 'unknown';
+    const lock = load('yaml').parse(fs.readFileSync(file, 'utf8'), { maxAliasCount: 50 });
+    const dep = lock?.importers?.['.']?.dependencies?.[name];
+    if (dep?.specifier !== spec || typeof dep.version !== 'string' || dep.version.split('(')[0] !== version) return 'unknown';
+    const resolution = lock.packages?.[`${name}@${version}`]?.resolution;
+    if (resolution?.integrity !== integrity || (resolution.tarball &&
+        resolution.tarball !== `https://registry.npmjs.org/${name}/-/${name}-${version}.tgz`)) return 'unknown';
+    return 'verified';
+  }
+  if (input.action === 'CheckBundle') {
+    // Use Desktop's own declaration check when available. Never load plugin code or grant exemptions.
+    let boot;
+    try { boot = load('@deepseek-ai/dsh-app-boot'); } catch { return 'unknown'; }
+    if (typeof boot.evaluatePluginCompatibility !== 'function') return 'unknown';
+    return boot.evaluatePluginCompatibility(input.bundle) ? 'incompatible' : 'accepted';
+  }
   if (input.action === 'ProbePlaywright') {
     const { Client } = load('@modelcontextprotocol/client');
     const { StdioClientTransport } = load('@modelcontextprotocol/client/stdio');
@@ -316,6 +337,7 @@ async function update() {
   // A visibility override is a patch on the existing bundle row, never a new provider.
   const modelId = 'harness-enhanced-model-visibility';
   const modelName = '@local/dsh-harness-enhanced/model-visibility';
+  let providerChecked = false;
   function modelState(doc) {
     const checkLocal = location => {
       if (!path.win32.isAbsolute(location) || !/^[a-z]:\\/i.test(location)) throw new Error('Expected a local office profile');
@@ -334,8 +356,27 @@ async function update() {
     const base = path.join(profile, 'node_modules', bundle);
     checkLocal(path.join(base, 'package.json'));
     checkLocal(path.join(base, 'cordis.patch.yml'));
+    checkLocal(path.join(base, 'model-visibility-host.js'));
     const pkg = json(path.join(base, 'package.json'));
-    if (pkg.name !== bundle || pkg.dsh?.bundle?.patch !== './cordis.patch.yml') return 'unavailable';
+    if (pkg.name !== bundle || pkg.dsh?.bundle?.patch !== './cordis.patch.yml' ||
+        pkg.exports?.['./model-visibility'] !== './model-visibility-host.js') return 'unavailable';
+    if (!providerChecked) {
+      // Recheck inside the same lock as the write. Match the installed entry and patch to the
+      // authenticated archive, not just a package name supplied by an arbitrary local checkout.
+      const trusted = input.provider;
+      const digest = p => createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+      if (!trusted || digest(path.join(profile, 'package.json')) !== trusted.manifest.toLowerCase() ||
+          digest(trusted.archive) !== trusted.sha256.toLowerCase()) return 'unavailable';
+      const { execFileSync } = require('node:child_process');
+      for (const part of ['package.json', 'cordis.patch.yml', 'model-visibility-host.js']) {
+        const bytes = execFileSync(trusted.tar, ['-xOzf', trusted.archive, 'package/' + part], { windowsHide: true, timeout: 10000 });
+        const local = path.join(base, part);
+        if (!fs.existsSync(local) || !bytes.equals(fs.readFileSync(local))) return 'unavailable';
+      }
+      const boot = load('@deepseek-ai/dsh-app-boot');
+      if (typeof boot.evaluatePluginCompatibility === 'function' && boot.evaluatePluginCompatibility(pkg)) return 'unavailable';
+      providerChecked = true;
+    }
     const shipped = parse(fs.readFileSync(path.join(base, 'cordis.patch.yml'), 'utf8'));
     const provided = localRows(shipped).filter(row => row.get('id') === modelId);
     if (provided.length !== 1 || provided[0].get('name') !== modelName || provided[0].has('disabled')) return 'unavailable';
@@ -383,7 +424,19 @@ async function update() {
     const doc = parse(source);
     const root = doc.contents;
     const eol = source.includes('\r\n') ? '\r\n' : '\n';
-    if (input.action === 'OfficeModels') {
+    if (input.action === 'OfficeToolbox') {
+      // Called only after a verified first install. Any prior choice belongs to the user.
+      if (process.env.DSH_MCP_TOOL_SEARCH?.toLowerCase() === 'off') return 'custom';
+      const reserved = document => {
+        let found = false;
+        yaml.visit(document, { Map(_k, row) {
+          if (row.get('id') === 'mcp-manager-ui' || row.get('name') === 'dsh-toolbox-ui' || row.has('toolLoading') ||
+              row.has('<<') || ['cordis:include', '@deepseek-ai/cordis-plugin-include'].includes(row.get('name'))) found = true;
+        } });
+        return found;
+      };
+      if (reserved(doc) || (input.home && fs.existsSync(input.home) && reserved(parse(fs.readFileSync(input.home, 'utf8'))))) return 'custom';
+    } else if (input.action === 'OfficeModels') {
       const state = modelState(doc);
       if (state !== 'missing') return state;
     } else if (input.action !== 'Normalize') {
@@ -406,9 +459,11 @@ async function update() {
         root.add(doc.createNode({ insert: [] }));
         next = doc.toString().replace(/\n/g, eol);
       }
-    } else if (input.action === 'OfficeModels') {
+    } else if (input.action === 'OfficeModels' || input.action === 'OfficeToolbox') {
       // Only append a single plain override. Never reserialize the user's existing rows.
-      const row = { id: modelId, name: modelName, config: { hiddenModels: input.models } };
+      const row = input.action === 'OfficeToolbox' ? { id: 'mcp-manager-ui', name: 'dsh-toolbox-ui',
+        config: { toolLoading: { mode: 'recommended', groups: { knowledge: 'resident' } } } } :
+        { id: modelId, name: modelName, config: { hiddenModels: input.models } };
       const block = new yaml.Document([row]).toString({ lineWidth: 0 }).replace(/\n/g, eol);
       const [start, end] = root.range;
       if (root.flow) {
@@ -420,7 +475,7 @@ async function update() {
         next = source.slice(0, at) + eol + block + source.slice(at);
       }
       const checked = parse(next);
-      if (modelState(checked) !== 'aligned' || !isDeepStrictEqual(
+      if ((input.action === 'OfficeModels' && modelState(checked) !== 'aligned') || !isDeepStrictEqual(
         checked.toJS({ maxAliasCount: 50 }), [...doc.toJS({ maxAliasCount: 50 }), row])) return 'custom';
     } else if (input.action === 'RepairPlaywright') {
       const row = findPlaywright(doc)[0];

@@ -1,4 +1,4 @@
-#requires -Version 7.4
+﻿#requires -Version 7.4
 # Exercise Windows PowerShell against a local, already extracted office kit. Never run the CLI.
 param([Parameter(Mandatory)][string]$Kit)
 $ErrorActionPreference = 'Stop'
@@ -24,15 +24,17 @@ function Run([int]$code, [string]$script, [string[]]$options) {
 function Set-Packages([bool]$old) {
     $deps = [ordered]@{}
     foreach ($item in Get-ChildItem "$kitDir\bundles" -Filter '*.tgz') {
-        # The 0.1.25-r3 kit already shipped Windows MCP 0.2.23.
+        # Last office release, plus the observed independently updated marketplace.
         $oldNames = @{
-            'local-dsh-harness-enhanced-0.1.35.tgz' = 'local-dsh-harness-enhanced-0.1.25.tgz'
-            'dsh-toolbox-enhanced-0.1.11.tgz' = 'dsh-toolbox-enhanced-0.1.10.tgz'
-            'dsh-subscriptions-enhanced-0.4.51.tgz' = 'dsh-subscriptions-enhanced-0.4.46.tgz'
-            'dsh-toolbox-ui-2.0.5.tgz' = 'dsh-toolbox-ui-1.16.1.tgz'
-            'dshmarket-1.88.5.tgz' = 'dshmarket-1.88.1.tgz'
+            'local-dsh-harness-enhanced' = 'local-dsh-harness-enhanced-0.1.35.tgz'
+            'dsh-toolbox-enhanced' = 'dsh-toolbox-enhanced-0.1.11.tgz'
+            'dsh-windows-mcp' = 'dsh-windows-mcp-0.2.23.tgz'
+            'dsh-subscriptions-enhanced' = 'dsh-subscriptions-enhanced-0.4.51.tgz'
+            'dsh-toolbox-ui' = 'dsh-toolbox-ui-2.0.5.tgz'
+            'dshmarket' = 'dshmarket-1.88.8.tgz'
         }
-        $orig = if ($old -and $oldNames[$item.Name]) { Get-Item -LiteralPath "$kitDir\recovery\$($oldNames[$item.Name])" } else { $item }
+        $key = $item.Name -replace '-[0-9.]+\.tgz$',''
+        $orig = if ($old) { Get-Item -LiteralPath "$kitDir\recovery\$($oldNames[$key])" } else { $item }
         $path = Join-Path $stage $orig.Name
         if (-not (Test-Path $path)) { [IO.File]::Copy($orig.FullName,$path) }
         $pkg = (& tar.exe -xOzf $path package/package.json | Out-String)
@@ -40,7 +42,10 @@ function Set-Packages([bool]$old) {
         $name = ($pkg | ConvertFrom-Json).name
         $deps[$name] = 'file:' + $path.Replace('\','/')
         Seed "$profileDir\node_modules\$name\package.json" $pkg
-        if ($name -eq '@local/dsh-harness-enhanced') { Seed "$profileDir\node_modules\$name\cordis.patch.yml" (& tar.exe -xOzf $path package/cordis.patch.yml | Out-String) }
+        if ($name -eq '@local/dsh-harness-enhanced') {
+            & tar.exe -xzf $path -C "$profileDir\node_modules\$name" --strip-components 1 package/package.json package/cordis.patch.yml package/model-visibility-host.js
+            if ($LASTEXITCODE) { throw 'Missing model provider' }
+        }
     }
     $script:manifest = @{dependencies=$deps;dsh=@{profile=@{bundles=@($deps.Keys)}}}
     Seed "$profileDir\package.json" ($manifest|ConvertTo-Json -Depth 6)
@@ -51,25 +56,92 @@ try {
     Seed $patch $initial
     Set-Packages $true
     $before = (Get-FileHash "$profileDir\package.json").Hash
+    $manifest.dependencies.dshmarket = 'file://host.invalid/share/custom.tgz'
+    Seed "$profileDir\package.json" ($manifest | ConvertTo-Json -Depth 6)
+    $mixed = (Get-FileHash "$profileDir\package.json").Hash
+    foreach ($mode in '-PlanOnline','-Install') {
+        $response = Run 2 install-plugins @($mode)
+        $result = (($response -split "`n" | Where-Object { $_.StartsWith('OFFICE_PLAN=') }).Substring(12)) | ConvertFrom-Json
+        if ($result.paths.Count -or $result.prepared.Count -ne 5 -or $result.prepared -match 'dshmarket-' -or
+            $result.blockedBy.Count -ne 1 -or $result.blockedBy[0] -cne 'dshmarket' -or $response -match 'host\.invalid') { throw "Unsafe mixed plan: $response" }
+        foreach ($candidate in $result.prepared) {
+            if ((Split-Path $candidate -Parent) -cne $stage -or (Get-FileHash -LiteralPath $candidate).Hash -ne (Get-FileHash "$kitDir\bundles\$(Split-Path $candidate -Leaf)").Hash) { throw 'Invalid prepared media' }
+        }
+        if ($mixed -ne (Get-FileHash "$profileDir\package.json").Hash -or [IO.File]::ReadAllText($patch) -cne $initial) { throw 'Unsafe shared profile write' }
+    }
+    Write-Host 'PASS: unsafe market reference isolated online and offline; five verified candidates, zero submitted, profile untouched'
+    Set-Packages $true
     $log = Run 0 install-plugins @('-PlanOnline')
     $plan = (($log -split "`n" | Where-Object { $_.StartsWith('OFFICE_PLAN=') }).Substring(12)) | ConvertFrom-Json
-    $expected = @('dsh-toolbox-ui-2.0.5.tgz','dshmarket-1.88.5.tgz','dsh-subscriptions-enhanced-0.4.51.tgz','dsh-toolbox-enhanced-0.1.11.tgz','local-dsh-harness-enhanced-0.1.35.tgz')
-    if ($plan.enabled -ne $false -or $plan.paths.Count -ne 5 -or $plan.paths[-1] -cne "$stage\$($expected[-1])" -or (Compare-Object $plan.paths @($expected | ForEach-Object { "$stage\$_" }))) { throw "Unexpected online plan: $log" }
+    $expected = @(Get-ChildItem "$kitDir\bundles" -Filter '*.tgz' | ForEach-Object Name)
+    if ($plan.enabled -ne $false -or $plan.paths.Count -ne 6 -or $plan.paths[-1] -notlike '*\local-dsh-harness-enhanced-*.tgz' -or (Compare-Object $plan.paths @($expected | ForEach-Object { "$stage\$_" }))) { throw "Unexpected online plan: $log" }
     foreach ($asset in $expected) { if ((Get-FileHash "$stage\$asset").Hash -ne (Get-FileHash "$kitDir\bundles\$asset").Hash) { throw "Incorrect staged archive: $asset" } }
     if ($before -ne (Get-FileHash "$profileDir\package.json").Hash -or [IO.File]::ReadAllText($patch) -cne $initial) { throw 'plan wrote profile' }
-    $manifest.dependencies.'dsh-toolbox-ui' = '^1.16.1'
+    $manifest.dependencies.'dsh-toolbox-ui' = '^2.0.5'
     Seed "$profileDir\package.json" ($manifest | ConvertTo-Json -Depth 6)
-    $lock = "packages:`n`n  dsh-toolbox-ui@1.16.1:`n    resolution: {integrity: sha512-2G0AzY/04+yA5qhe1HaYwJoh8rVO9/UBt1751+vs2T+6a30oT7/8I1vD0wnKacvobKdLL55gd3ogbchE0mcNAA==}`n"
+    $lock = "importers:`n  .:`n    dependencies:`n      dsh-toolbox-ui:`n        specifier: ^2.0.5`n        version: 2.0.5`npackages:`n`n  dsh-toolbox-ui@2.0.5:`n    resolution: {integrity: sha512-Fnnaqg0s57Z6m4lfp95H8GkoS12kDvoLMNZlCgeDuYc+Lahah7jcKJGCHjAQBsM18cCm7Hff7By8Uz20SBKt3w==}`n"
     Seed "$profileDir\pnpm-lock.yaml" $lock
-    $null = Run 0 install-plugins @('-PlanOnline')
-    Seed "$profileDir\pnpm-lock.yaml" $lock.Replace('sha512-2G','sha512-0G')
-    $null = Run 2 install-plugins @('-PlanOnline')
+    function Assert-Plan([int]$count, [string]$excluded) {
+        $response = Run 0 install-plugins @('-PlanOnline')
+        $result = (($response -split "`n" | Where-Object { $_.StartsWith('OFFICE_PLAN=') }).Substring(12)) | ConvertFrom-Json
+        if ($result.paths.Count -ne $count -or ($excluded -and ($result.paths -match $excluded -or -not $result.preserved.Count))) { throw $response }
+    }
+    Assert-Plan 6 ''
+    Seed "$profileDir\pnpm-lock.yaml" $lock.Replace('sha512-Fn','sha512-0n')
+    Assert-Plan 5 'toolbox-ui'
     Set-Packages $true
-    Seed "$stage\dshmarket-1.88.1.tgz" 'custom archive'
-    $null = Run 2 install-plugins @('-PlanOnline')
-    [IO.File]::Copy("$kitDir\recovery\dshmarket-1.88.1.tgz", "$stage\dshmarket-1.88.1.tgz", $true)
-    Write-Host 'PASS: 0.1.25-r3 -> 5 verified upgrades, unchanged Windows MCP, npm lock, conflicting archives'
+    $manifest.dependencies.dshmarket = '^1.88.5'
+    Seed "$profileDir\package.json" ($manifest | ConvertTo-Json -Depth 6)
+    $marketLock = @'
+lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      dshmarket:
+        specifier: ^1.88.5
+        version: 1.88.8(@deepseek-ai/cordis@4.3.0)
+packages:
+  dshmarket@1.88.8:
+    resolution: {integrity: sha512-cTuFGUcswTWHlo3eFz+yefy19LCNwAYUMQtTOyeYC7kVp48apkhYLhzfyNfRf+XuBME2E51XfD3eKqc48E6/4w==}
+'@
+    Seed "$profileDir\pnpm-lock.yaml" $marketLock
+    Assert-Plan 6 ''
+    foreach ($bad in $marketLock.Replace('sha512-cT','sha512-0T'), $marketLock.Replace('version: 1.88.8','version: 1.88.7'),
+        $marketLock.Replace('specifier: ^1.88.5','specifier: ^1.88.4'), $marketLock.Replace('{integrity:', '{tarball: https://host.invalid/private.tgz, integrity:')) {
+        Seed "$profileDir\pnpm-lock.yaml" $bad
+        Assert-Plan 5 'dshmarket'
+    }
+    $manifest.dependencies.dshmarket = '^1.89.0'
+    Seed "$profileDir\package.json" ($manifest | ConvertTo-Json -Depth 6)
+    Seed "$profileDir\pnpm-lock.yaml" $marketLock.Replace('^1.88.5','^1.89.0')
+    Assert-Plan 5 'dshmarket'
+    Write-Host 'PASS: verified ^1.88.5 -> 1.88.8; bad hash, importer, private tarball and out-of-range install isolated'
+    Set-Packages $true
+    $manifest.dsh.profile.bundles = @($manifest.dsh.profile.bundles | Where-Object { $_ -ne 'dsh-toolbox-ui' })
+    Seed "$profileDir\package.json" ($manifest | ConvertTo-Json -Depth 6)
+    Assert-Plan 5 'toolbox-ui'
+    Set-Packages $true
+    Seed "$stage\dshmarket-1.88.8.tgz" 'custom archive'
+    Assert-Plan 5 'dshmarket'
+    [IO.File]::Copy("$kitDir\recovery\dshmarket-1.88.8.tgz", "$stage\dshmarket-1.88.8.tgz", $true)
+    $market = "$profileDir\node_modules\dshmarket\package.json"
+    $newer = [IO.File]::ReadAllText($market) | ConvertFrom-Json
+    $newer.version = '9.0.0'
+    Seed $market ($newer | ConvertTo-Json -Depth 30)
+    Assert-Plan 5 ''
+    Set-Packages $true
+    Write-Host 'PASS: 0.1.35 + market 1.88.8 -> 6 upgrades; bad source, newer version, lock mismatch isolated'
     $models = 'update-office-models'
+    $manifest.dependencies.'@local/dsh-harness-enhanced' = 'file:../../plugin-packages/unverified.tgz'
+    Seed "$stage\unverified.tgz" 'same-name counterfeit'
+    Seed "$profileDir\package.json" ($manifest | ConvertTo-Json -Depth 6)
+    $null = Run 2 $models
+    Set-Packages $true
+    Seed "$profileDir\node_modules\@local\dsh-harness-enhanced\model-visibility-host.js" 'modified'
+    $null = Run 2 $models
+    if ([IO.File]::ReadAllText($patch) -cne $initial -or @(Get-ChildItem "$patch.office-*.bak").Count) { throw 'Untrusted provider changed model settings' }
+    Write-Host 'PASS: standalone model updates reject counterfeit sources and modified provider code'
+    Set-Packages $true
     $null = Run 3 $models @('-Check')
     $null = Run 0 $models
     $saved = [IO.File]::ReadAllText($patch)
@@ -93,7 +165,7 @@ try {
     $null = Run 0 $models @('-Check')
     $manifest.dsh.profile.bundles = @($manifest.dsh.profile.bundles | Where-Object { $_ -ne 'dshmarket' })
     Seed "$profileDir\package.json" ($manifest|ConvertTo-Json -Depth 6)
-    $null = Run 2 install-plugins @('-PlanOnline')
+    Assert-Plan 5 'dshmarket'
     Set-Packages $false
     $log = Run 0 install-plugins @('-PlanOnline')
     if ($log -notmatch '"paths":\[\]') { throw 'expected empty plan' }

@@ -1,6 +1,10 @@
 #requires -Version 7.0
-[CmdletBinding()]
-param([Parameter(Mandatory)][string]$Packages, [string]$OutDir = '.local-install')
+[CmdletBinding(DefaultParameterSetName='Pack')]
+param(
+    [Parameter(Mandatory,ParameterSetName='Pack')][string]$Packages,
+    [Parameter(ParameterSetName='Pack')][string]$OutDir = '.local-install',
+    [Parameter(Mandatory,ParameterSetName='Check')][switch]$CheckUpdates
+)
 $ErrorActionPreference = 'Stop'
 $docs = Join-Path $PSScriptRoot 'docs'
 $source = [IO.File]::ReadAllText((Join-Path $docs 'install-plugins.ps1'))
@@ -9,11 +13,54 @@ $office = [regex]::Match($source, '(?ms)^\$bundles = @\(\r?\n(.*?)^\)\r?$')
 $rows = [regex]::Matches($office.Groups[1].Value, '(?s)@\{([^{}]+)\}')
 if ($rows.Count -ne 4) { throw 'Expected four office release declarations.' }
 $names = @('@local/dsh-harness-enhanced','@local/dsh-toolbox-enhanced','dsh-windows-mcp','dsh-subscriptions-enhanced')
-$release = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'package.json') -Raw | ConvertFrom-Json).version
+$pins = foreach ($row in $rows) {
+    $fields = @{}
+    foreach ($m in [regex]::Matches($row.Groups[1].Value, "(\w+)\s*=\s*(?:'([^']+)'|(\d+))")) { $fields[$m.Groups[1].Value] = $m.Groups[2].Value + $m.Groups[3].Value }
+    if ($fields.Name -cnotin $names -or $fields.Asset -cnotmatch '^[a-z0-9.-]+\.tgz$' -or $fields.Repo -cnotmatch '^dsh-[a-z-]+$') { throw 'Invalid office package declaration.' }
+    $names = @($names | Where-Object { $_ -cne $fields.Name })
+    $fields
+}
+$release = ($pins | Where-Object Name -ceq '@local/dsh-harness-enhanced').Version + '-r1'
+$tag = "office-$release"
+$assetName = "dsh-office-$release.zip"
+$npm = foreach ($name in 'dsh-toolbox-ui','dshmarket') {
+    $m = [regex]::Match($source, "(?ms)^    Name = '$name'; Version = '([^']+)'; Asset = '([^']+)'\r?\n    RegistryUrl = '([^']+)'\r?\n    ExpectedSize = (\d+); ExpectedHash = '([0-9a-f]{64})'")
+    $version = $m.Groups[1].Value
+    $asset = $m.Groups[2].Value
+    if (-not $m.Success -or $asset -cne "$name-$version.tgz" -or $asset -cnotmatch '^[a-z0-9.-]+\.tgz$' -or
+        $m.Groups[3].Value -cne "https://registry.npmjs.org/$name/-/$asset") { throw "Invalid npm pin: $name" }
+    @{Name=$name;Version=$version;Asset=$asset;ExpectedSize=[long]$m.Groups[4].Value;ExpectedHash=$m.Groups[5].Value}
+}
+if ($CheckUpdates) {
+    # Read-only upstream discovery. A newer tag is a review candidate, never an install instruction.
+    $updates = @(); $errors = @()
+    foreach ($pin in ($pins + $npm)) {
+        try {
+            if ($pin.Repo) {
+                $list = Invoke-RestMethod "https://api.github.com/repos/Leo19990721/$($pin.Repo)/releases?per_page=30" -TimeoutSec 25
+                $latest = $list | Where-Object { -not $_.draft -and -not $_.prerelease -and $_.tag_name -cmatch '^v\d+\.\d+\.\d+$' } |
+                    ForEach-Object { $_.tag_name.Substring(1) } | Sort-Object { [version]$_ } -Descending | Select-Object -First 1
+            } else {
+                $latest = (Invoke-RestMethod "https://registry.npmjs.org/$($pin.Name)/latest" -TimeoutSec 25).version
+            }
+            if ($latest -cnotmatch '^\d+\.\d+\.\d+$') { throw 'No stable release found' }
+            if ([version]$latest -gt [version]$pin.Version) { $updates += @{name=$pin.Name; current=$pin.Version; latest=$latest} }
+        } catch { $errors += @{name=$pin.Name;error=$_.Exception.Message} }
+    }
+    [ordered]@{tag=$tag;asset=$assetName;updates=$updates;errors=$errors} | ConvertTo-Json -Compress -Depth 4
+    if ($errors.Count) { exit 1 }
+    if ($updates.Count) { exit 2 }
+    return
+}
+foreach ($guide in 'office-setup.md','office-update.md') {
+    $text = [IO.File]::ReadAllText((Join-Path $docs $guide))
+    if (-not $text.Contains("/releases/download/$tag/$assetName.sha256") -or -not $text.Contains("/releases/download/$tag/$assetName)")) { throw "Stale kit link: $guide" }
+}
 $output = [IO.Path]::GetFullPath($OutDir, $PSScriptRoot)
 [void][IO.Directory]::CreateDirectory($output)
-$zip = Join-Path $output "dsh-office-$release.zip"
-if ((Test-Path -LiteralPath $zip) -or (Test-Path -LiteralPath "$zip.sha256")) { throw 'Office kit already exists.' }
+$zip = Join-Path $output $assetName
+$lock = [IO.Path]::ChangeExtension($zip, '.json')
+if ((Test-Path -LiteralPath $zip) -or (Test-Path -LiteralPath "$zip.sha256") -or (Test-Path -LiteralPath $lock)) { throw 'Office kit already exists.' }
 $stage = Join-Path $output ('kit-' + [guid]::NewGuid().ToString('N'))
 $media = Join-Path $stage 'bundles'
 [void][IO.Directory]::CreateDirectory($media)
@@ -24,12 +71,7 @@ try {
         if ($file.EndsWith('.ps1') -and [BitConverter]::ToString([IO.File]::ReadAllBytes($path), 0, 3) -ne 'EF-BB-BF') { throw "Windows PowerShell requires UTF-8 BOM for this kit: $file" }
         Copy-Item -LiteralPath $path -Destination $stage
     }
-    foreach ($row in $rows) {
-        $fields = @{}
-        foreach ($m in [regex]::Matches($row.Groups[1].Value, "(\w+)\s*=\s*(?:'([^']+)'|(\d+))")) { $fields[$m.Groups[1].Value] = $m.Groups[2].Value + $m.Groups[3].Value }
-        if ($fields.Name -cnotin $names -or $fields.Asset -cnotmatch '^[a-z0-9.-]+\.tgz$' -or
-            ($fields.Name -eq '@local/dsh-harness-enhanced' -and $fields.Version -cne $release)) { throw 'Check office package list and release versions.' }
-        $names = @($names | Where-Object { $_ -cne $fields.Name })
+    foreach ($fields in $pins) {
         $file = Join-Path $media $fields.Asset
         [IO.File]::Copy((Join-Path $Packages $fields.Asset), $file, $false)
         if ((Get-Item -LiteralPath $file).Length -ne [long]$fields.ExpectedSize -or (Get-FileHash -LiteralPath $file).Hash -ine $fields.ExpectedHash) { throw "Release mismatch: $($fields.Asset)" }
@@ -39,15 +81,11 @@ try {
         if ($manifest.name -cne $fields.Name -or $manifest.version -cne $fields.Version -or -not $manifest.dsh.bundle.patch) { throw "Unexpected package: $($fields.Asset)" }
     }
     # Pin public community media instead of fetching the latest registry version on site.
-    foreach ($name in 'dsh-toolbox-ui','dshmarket') {
-        $m = [regex]::Match($source, "(?ms)^    Name = '$name'; Version = '([^']+)'; Asset = '([^']+)'\r?\n    RegistryUrl = '[^']+'\r?\n    ExpectedSize = (\d+); ExpectedHash = '([0-9a-f]{64})'")
-        if (-not $m.Success) { throw "Missing npm pin: $name" }
-        $version = $m.Groups[1].Value
-        $asset = $m.Groups[2].Value
-        if ($asset -cne "$name-$version.tgz" -or $asset -cnotmatch '^[a-z0-9.-]+\.tgz$') { throw 'Invalid asset name' }
+    foreach ($pin in $npm) {
+        $name = $pin.Name; $version = $pin.Version; $asset = $pin.Asset
         $file = Join-Path $media $asset
         [IO.File]::Copy((Join-Path $Packages $asset), $file, $false)
-        if ((Get-Item -LiteralPath $file).Length -ne [long]$m.Groups[3].Value -or (Get-FileHash -LiteralPath $file).Hash -ine $m.Groups[4].Value) { throw "Release mismatch: $asset" }
+        if ((Get-Item -LiteralPath $file).Length -ne $pin.ExpectedSize -or (Get-FileHash -LiteralPath $file).Hash -ine $pin.ExpectedHash) { throw "Release mismatch: $asset" }
         $pkg = (& tar.exe -xOzf $file 'package/package.json' | Out-String) | ConvertFrom-Json
         if ($LASTEXITCODE -or $pkg.version -cne $version -or $pkg.name -cne $name -or -not $pkg.dsh.bundle.patch -or $pkg.license -cne 'MIT') { throw "Unexpected package: $name" }
         $license = & tar.exe -xOzf $file 'package/LICENSE' | Out-String
@@ -57,16 +95,25 @@ try {
     $recovery = Join-Path $stage 'recovery'
     [void][IO.Directory]::CreateDirectory($recovery)
     $previous = [regex]::Matches($source, "(?m)^    '((?:local-dsh-harness-enhanced|dsh-toolbox-enhanced|dsh-windows-mcp|dsh-subscriptions-enhanced|dsh-toolbox-ui|dshmarket)-[0-9.]+\.tgz)' = @\((\d+), '([0-9a-f]{64})'\)")
-    if ($previous.Count -ne 15) { throw 'Recheck the approved office recovery list.' }
+    if ($previous.Count -ne 22) { throw 'Recheck the approved office recovery list.' }
     foreach ($m in $previous) {
         $asset = $m.Groups[1].Value
         $file = Join-Path $recovery $asset
         [IO.File]::Copy((Join-Path $Packages $asset), $file, $false)
         if ((Get-Item -LiteralPath $file).Length -ne [long]$m.Groups[2].Value -or (Get-FileHash -LiteralPath $file).Hash -ine $m.Groups[3].Value) { throw "Recovery media mismatch: $asset" }
+        $pkg = (& tar.exe -xOzf $file 'package/package.json' | Out-String) | ConvertFrom-Json
+        $prefix = $pkg.name.Replace('@local/', '')
+        if ($pkg.name -ceq '@local/dsh-harness-enhanced') { $prefix = 'local-' + $prefix }
+        if ($LASTEXITCODE -or -not $pkg.dsh.bundle.patch -or $asset -cne "$prefix-$($pkg.version).tgz") { throw "Invalid rollback package: $asset" }
     }
     Compress-Archive -LiteralPath @(Get-ChildItem -LiteralPath $stage | ForEach-Object FullName) -DestinationPath $zip
     $hash = (Get-FileHash -LiteralPath $zip).Hash.ToLowerInvariant()
     [IO.File]::WriteAllText("$zip.sha256", "$hash  $([IO.Path]::GetFileName($zip))`n")
+    $plugins = foreach ($pin in ($pins + $npm)) {
+        [ordered]@{name=$pin.Name;version=$pin.Version;sha256=$pin.ExpectedHash}
+    }
+    $manifest = [ordered]@{tag=$tag;asset=$assetName;plugins=$plugins} | ConvertTo-Json -Depth 4
+    [IO.File]::WriteAllText($lock, "$manifest`n")
     Write-Output "$zip $hash"
 } finally {
     $resolved = (Resolve-Path -LiteralPath $stage).Path

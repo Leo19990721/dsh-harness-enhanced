@@ -118,19 +118,10 @@ try {
         throw 'unexpected release download'
     }
     New-Fixture 'uninitialized' $false
-    Expect-Failure { & $testInstall -Install -DesktopInstallDir $fakeDesktop } '0\.3\.0-rc\.4'
-    Expect-Failure { & $testInstall -PlanOnline -DesktopInstallDir $fakeDesktop } '0\.3\.0-rc\.4'
+    Expect-Failure { & $testInstall -PlanOnline -DesktopInstallDir $fakeDesktop } 'Desktop.+\u521d\u59cb\u5316'
     Expect-Failure { & $testInstall -Profile full -Install -DesktopInstallDir $fakeDesktop } 'Desktop.+\u521d\u59cb\u5316'
-    Assert (-not (Test-Path -LiteralPath $env:DSH_HOME)) 'Unsupported Desktop wrote to home'
-    # Give only the synthetic executable a version after testing the production guard.
-    function Get-Item {
-        [CmdletBinding()] param([string]$LiteralPath, [switch]$Force)
-        if ($LiteralPath -eq (Join-Path $fakeDesktop 'DeepSeek Harness.exe')) {
-            return [pscustomobject]@{VersionInfo=@{FileVersion='0.3.0-rc.4'}}
-        }
-        Microsoft.PowerShell.Management\Get-Item @PSBoundParameters
-    }
-    Write-Host 'PASS: unsupported office host rejected before writes; full mode unaffected'
+    Assert (-not (Test-Path -LiteralPath $env:DSH_HOME)) 'Uninitialized Desktop wrote to home'
+    Write-Host 'PASS: no executable version required; missing profile rejected before writes'
     Expect-Failure { & $testInstall -Install -DesktopInstallDir $fakeDesktop } 'Desktop.+\u521d\u59cb\u5316'
     Assert (-not (Test-Path -LiteralPath $profile)) 'Installer wrote an uninitialized profile'
 
@@ -154,7 +145,7 @@ try {
     Add-FixturePlugin 'dsh-windows-mcp' $versions[2] $versions[2] '' $false
     $manifest.dependencies['dsh-plugin-subscriptions-enhanced'] = '0.2.8'
     Save-FixtureManifest
-    Expect-Failure { & $testInstall -Install -DesktopInstallDir $fakeDesktop } 'dsh-plugin-subscriptions-enhanced'
+    Expect-Preserved { & $testInstall -Install -DesktopInstallDir $fakeDesktop } 'dsh-plugin-subscriptions-enhanced'
     Write-Host 'PASS: no-op, newer versions, disabled settings and both kinds of same-name conflict'
 
     New-Fixture 'unsigned-existing'
@@ -180,15 +171,18 @@ try {
             if ($PathType) { return (Microsoft.PowerShell.Management\Test-Path -LiteralPath $LiteralPath -PathType $PathType) }
             return (Microsoft.PowerShell.Management\Test-Path -LiteralPath $LiteralPath)
         }
-        try { Expect-Failure { & $testInstall -Install -DesktopInstallDir $fakeDesktop } '\u4ec5\u652f\u6301\u672c\u673a' }
+        try {
+            $log = @(& $testInstall -PlanOnline -DesktopInstallDir $fakeDesktop 3>&1)
+            Assert ($LASTEXITCODE -eq 2 -and ($log -join "`n") -match '\u4ec5\u652f\u6301\u672c\u673a') 'Unsafe spec not isolated from missing packages'
+        }
         finally { Remove-Item -LiteralPath 'Function:\Test-Path' }
     }
     Write-Host 'PASS: ambiguous and non-local archive specs are rejected before file access'
 
     New-Fixture 'bad-toggle'
-    Expect-Failure { & $testInstall -Install -SkipCommunityPlugins -DesktopInstallDir $fakeDesktop } 'SkipCommunityPlugins'
+    Expect-Failure { & $testInstall -Install -Profile full -SkipCommunityPlugins -DesktopInstallDir $fakeDesktop } 'SkipCommunityPlugins'
     Add-FixturePlugin 'dsh-toolbox-ui' '1.1.0' '1.1.0' '' $false
-    Expect-Preserved { & $testInstall -Install -SkipCommunityPlugins -DesktopInstallDir $fakeDesktop } 'dsh-toolbox-ui'
+    Expect-Preserved { & $testInstall -Install -DesktopInstallDir $fakeDesktop } 'dsh-toolbox-ui'
 
     if ($PublishedPackages) {
         $media = Join-Path $testScripts 'bundles'
@@ -251,6 +245,39 @@ try {
         Assert (@(Get-ChildItem -LiteralPath $stage -Filter '*.tgz').Count -eq 4) 'Did not finish preparing media before telling user to quit'
         Write-Host 'PASS: running Desktop stages assets but leaves the profile untouched'
 
+        # A refused CLI add must leave the unrelated additions eligible. Simulate only the
+        # subprocess and its profile writes in a separate copy; run the actual planner and checks.
+        New-Fixture 'partial-cli'
+        $isolated = Join-Path $base 'partial-scripts'
+        [void][IO.Directory]::CreateDirectory($isolated)
+        Copy-Item -LiteralPath $installer,$common -Destination $isolated
+        Copy-Item -LiteralPath $media -Destination $isolated -Recurse
+        $events = New-Object Collections.ArrayList
+        [IO.File]::AppendAllText((Join-Path $isolated 'desktop-deploy-common.ps1'), @'
+
+function Invoke-DesktopPatch { param($DesktopRoot,$Path,$Action,$BundleManifest); if ($Action -eq 'CheckBundle') { return 'accepted' }; return 'unchanged' }
+'@, $utf8)
+        $partialScript = Join-Path $isolated 'install-plugins.ps1'
+        $realSource = [IO.File]::ReadAllText($partialScript)
+        $simulated = @'
+[void]$events.Add($Label)
+        if ($Label -eq 'dsh-windows-mcp') { $global:LASTEXITCODE = 6 } else {
+            $info = Read-ArchiveManifest $Packages[0]
+            $current = Read-PluginJson $profileManifestPath
+            $current.dependencies | Add-Member -MemberType NoteProperty -Name $info.name -Value ('file:' + $Packages[0].Replace('\','/'))
+            $current.dsh.profile.bundles += $info.name
+            Write-TestText $profileManifestPath ($current | ConvertTo-Json -Depth 8)
+            Write-TestText (Join-Path $profileDir "node_modules\$($info.name)\package.json") ($info | ConvertTo-Json -Depth 15)
+            $global:LASTEXITCODE = 0
+        }
+'@
+        [IO.File]::WriteAllText($partialScript, $realSource.Replace('& $launcher plugin --profile desktop add --ignore-scripts @Packages',$simulated), [Text.UTF8Encoding]::new($true))
+        Expect-Failure { & $partialScript -Install -SkipCommunityPlugins -DesktopInstallDir $fakeDesktop } 'dsh-windows-mcp.+\u9000\u51fa\u7801 6'
+        Assert ($events.Count -eq 4 -and $events[-1] -eq '@local/dsh-harness-enhanced') 'Independent items after a failed add were skipped'
+        $partial = [IO.File]::ReadAllText($manifestFile) | ConvertFrom-Json
+        Assert ('dsh-windows-mcp' -notin $partial.dsh.profile.bundles -and '@local/dsh-toolbox-enhanced' -in $partial.dsh.profile.bundles -and $partial.dsh.profile.bundles.Count -eq 3) 'Independent Toolbox Enhanced install missing'
+        Write-Host 'PASS: CLI failure isolated; remaining independent items installed'
+
         $oldHarnessFile = 'local-dsh-harness-enhanced-0.1.21.tgz'
         if ([IO.File]::Exists((Join-Path $PublishedPackages $oldHarnessFile))) {
             New-Fixture 'known-office-cache'
@@ -265,7 +292,8 @@ try {
             $desktopRunning = $false
             Assert ([IO.File]::Exists((Join-Path $stage $files[0]))) 'Known release could not proceed offline to stage its upgrade'
             Write-TestText $oldHarness 'replacement with same expected filename'
-            Expect-Preserved { & $testInstall -Install } '@local/dsh-harness-enhanced.+\u6765\u6e90'
+            $log = @(& $testInstall -PlanOnline 3>&1)
+            Assert ($LASTEXITCODE -eq 3 -and ($log -join "`n") -match '@local/dsh-harness-enhanced.+\u6765\u6e90') 'Counterfeit release not isolated'
             Write-Host 'PASS: known historical cache can upgrade offline, counterfeit old cache cannot'
         }
     }
@@ -316,7 +344,7 @@ try {
             $env:NODE_USE_SYSTEM_CA = '1'
             & $oldCli plugin --profile desktop add --ignore-scripts 'dshmarket@1.88.0' '--registry=https://registry.npmjs.org'
             Assert ($LASTEXITCODE -eq 0) 'Old Desktop could not install public Marketplace 1.88.0'
-            Copy-Item -LiteralPath (Join-Path $PublishedPackages 'dshmarket-1.88.5.tgz') -Destination $media
+            Copy-Item -LiteralPath (Join-Path $PublishedPackages 'dshmarket-1.89.3.tgz') -Destination $media
             $savedMarket = Get-Content -LiteralPath $manifestFile -Raw -Encoding UTF8 | ConvertFrom-Json
             $savedMarket.dsh.profile.bundles = @($savedMarket.dsh.profile.bundles | Where-Object { $_ -ne 'dshmarket' })
             Write-TestText $manifestFile ($savedMarket | ConvertTo-Json -Depth 8)
@@ -369,8 +397,8 @@ try {
         }
         if ($PreviousDesktopInstallDir) {
             $market = Get-Content -LiteralPath (Join-Path $profile 'node_modules\dshmarket\package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-            Assert ($market.version -eq '1.88.5') 'New Desktop did not upgrade Marketplace 1.88.0 to 1.88.5'
-            Write-Host 'PASS: real public Marketplace 1.88.0 to 1.88.5 on new Desktop; disabled/custom installs preserved'
+            Assert ($market.version -eq '1.89.3') 'New Desktop did not upgrade Marketplace 1.88.0 to 1.89.3'
+            Write-Host 'PASS: real public Marketplace 1.88.0 to 1.89.3 on new Desktop; disabled/custom installs preserved'
         }
         $toolbox = Get-Content -LiteralPath (Join-Path $profile 'node_modules\@local\dsh-toolbox-enhanced\package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
         Assert ($toolbox.version -eq $toolboxVersion) 'Native CLI did not install the real Toolbox archive'

@@ -8,7 +8,7 @@ Open Desktop once and fully quit it from the tray before using -Install.
 Keep the .tgz files in the DSH home's plugin-packages directory for future updates.
 .PARAMETER PlanOnline
 Only verify and stage same-name office upgrades. Prints one OFFICE_PLAN JSON line.
-No CLI, profile writes or installation. Exit 2 means review, 3 means offline repair.
+No CLI, profile writes or installation. Mixed plans list preserved and repair items separately.
 .PARAMETER SkipCommunityPlugins
 Skip installing missing community bundles. The required community bundles must already be installed and enabled.
 .PARAMETER DesktopInstallDir
@@ -19,6 +19,7 @@ param(
     [ValidateSet('office', 'full')][string]$Profile = 'office',
     [switch]$Install,
     [switch]$PlanOnline,
+    [switch]$CheckModelProvider,
     [switch]$SkipCommunityPlugins,
     [string]$DesktopInstallDir
 )
@@ -35,44 +36,44 @@ if (-not (Test-Path -LiteralPath $tar -PathType Leaf)) { throw '找不到 Window
 $dshHome = Get-DshHome
 
 $community = @('dsh-toolbox-ui', 'dshmarket')
-$requiredCommunity = @('dsh-toolbox-ui')
+$requiredCommunity = @()
 $bundles = @(
     @{
         Repo = 'dsh-harness-enhanced'
-        Version = '0.1.35'
-        Asset = 'local-dsh-harness-enhanced-0.1.35.tgz'
+        Version = '0.1.62'
+        Asset = 'local-dsh-harness-enhanced-0.1.62.tgz'
         Name = '@local/dsh-harness-enhanced'
-        ExpectedSize = 185492
-        ExpectedHash = 'c094ef5a557f0a1df01479305698a63dd99aa274814962ed19e855f674d7fe4c'
+        ExpectedSize = 255164
+        ExpectedHash = '4e64f817090061581b27c119395b233d8ce53b8e81852e65ab2fffc2b9c7f0e6'
     }
     @{
         Repo = 'dsh-toolbox-enhanced'
-        Version = '0.1.11'
-        Asset = 'dsh-toolbox-enhanced-0.1.11.tgz'
+        Version = '0.1.16'
+        Asset = 'dsh-toolbox-enhanced-0.1.16.tgz'
         Name = '@local/dsh-toolbox-enhanced'
-        ExpectedSize = 39303
-        ExpectedHash = 'fc1a6e357f577c6f1cea38ae97a78aa8ae62a8318ddb23506dad29079397146c'
+        ExpectedSize = 48281
+        ExpectedHash = '4e42ca520258767980f01859c6ea0192e644d026c6d188b1e317a53e0eb43428'
     }
     @{
         Repo = 'dsh-windows-mcp-enhanced'
-        Version = '0.2.23'
-        Asset = 'dsh-windows-mcp-0.2.23.tgz'
+        Version = '0.2.24'
+        Asset = 'dsh-windows-mcp-0.2.24.tgz'
         Name = 'dsh-windows-mcp'
-        ExpectedSize = 121130
-        ExpectedHash = '6e5b80c32d30a1da125fc891204a55b0e660fc86f69b7a0e887e3940a878a927'
+        ExpectedSize = 121589
+        ExpectedHash = '633bc66db6f0e90a155647f662cf0274285f21362a8a5ffbb90818fc1d2231d4'
     }
     @{
         Repo = 'dsh-plugin-subscriptions-enhanced'
-        Version = '0.4.51'
-        Asset = 'dsh-subscriptions-enhanced-0.4.51.tgz'
+        Version = '0.4.56'
+        Asset = 'dsh-subscriptions-enhanced-0.4.56.tgz'
         Name = 'dsh-subscriptions-enhanced'
-        ExpectedSize = 389411
-        ExpectedHash = 'b936f5c210762630b668cc6b9b94f54a2946ae24e870a7670d3e067bf3e544aa'
+        ExpectedSize = 393639
+        ExpectedHash = '99a298d2100e633bcd798fa016426fe71be3f5272deddf93d4c2fdccbc97cf47'
     }
 )
 if ($Profile -eq 'full') {
     $community += 'ds-harness-remote'
-    $requiredCommunity += 'ds-harness-remote'
+    $requiredCommunity += 'dsh-toolbox-ui','ds-harness-remote'
     $bundles += @{
         Repo = 'dsh-remote-enhanced'
         Version = '0.1.20'
@@ -87,6 +88,13 @@ $stage = Join-Path $dshHome 'plugin-packages'
 $owner = 'Leo19990721'
 # Independently checked GitHub Release hashes for recent office media, not inferred from the profile.
 $knownReleases = @{
+    'local-dsh-harness-enhanced-0.1.35.tgz' = @(185492, 'c094ef5a557f0a1df01479305698a63dd99aa274814962ed19e855f674d7fe4c')
+    'dsh-toolbox-enhanced-0.1.11.tgz' = @(39303, 'fc1a6e357f577c6f1cea38ae97a78aa8ae62a8318ddb23506dad29079397146c')
+    'dsh-windows-mcp-0.2.23.tgz' = @(121130, '6e5b80c32d30a1da125fc891204a55b0e660fc86f69b7a0e887e3940a878a927')
+    'dsh-subscriptions-enhanced-0.4.51.tgz' = @(389411, 'b936f5c210762630b668cc6b9b94f54a2946ae24e870a7670d3e067bf3e544aa')
+    'dsh-toolbox-ui-2.0.5.tgz' = @(902722, '157ed10abc1488efe08d6adffa3665669922fccc10564f25692f6382e0e0bdfe')
+    'dshmarket-1.88.5.tgz' = @(1249819, '512cc34168b2451c1ccd6380c1316b4b81192b3588b6237a91218b17e24eda82')
+    'dshmarket-1.88.8.tgz' = @(1298187, '54d567236caea2c1ff67b0afca5e31f8a90460e5fb5e18c2cdf60b9ae879c99d')
     'local-dsh-harness-enhanced-0.1.21.tgz' = @(138712, '36358d67deccfff9fa0289143e43ae22aaca17751ff147efe3e29ad79e1f2818')
     'local-dsh-harness-enhanced-0.1.22.tgz' = @(143043, 'db0d20e017d53c1a8a60b52bb02e4efdff5e8eb1579232a58dfa7716e47b47bd')
     'local-dsh-harness-enhanced-0.1.23.tgz' = @(146552, 'a671f467c18c8cd205c1a55cdabf6fb3f3767b2caa485d931de05171772599f5')
@@ -262,13 +270,15 @@ function Read-PluginJson([string]$Path) {
 }
 
 function Get-LocalPluginSource([string]$Spec) {
+    $Spec = $Spec.Trim()
+    if ($Spec -match '^(?:[\\/]{2}|(?:file|link):\s*$)') { throw '仅支持本机插件归档。引用不明确，已保留。' }
     if ($Spec -notmatch '^(?:file|link):(.+)$') { return }
-    $source = $Matches[1]
+    $source = $Matches[1].Trim()
     # Never probe an ambiguous rooted or network path while checking a local installation.
     if ($source -match '^///[a-z]:/') { $source = $source.Substring(3) }
     $decoded = [Uri]::UnescapeDataString($source)
     foreach ($path in @($source, $decoded)) {
-        if ($path -match '^[\\/]|^[a-z]:(?![\\/])' -or $path -replace '^[a-z]:','' -match ':') {
+        if ($path.Trim() -match '^[\\/]|^[a-z]:(?![\\/])' -or $path -replace '^[a-z]:','' -match ':') {
             throw '仅支持本机插件归档。检测到非本机或不明确的路径，未访问该路径，请核对插件来源。'
         }
     }
@@ -284,12 +294,12 @@ function Get-LocalPluginSource([string]$Spec) {
 function Get-ProfilePlugin([object]$Manifest, [string]$Name) {
     $property = if ($Manifest.dependencies) { $Manifest.dependencies.PSObject.Properties[$Name] }
     $spec = if ($property) { [string]$property.Value }
+    $source = Get-LocalPluginSource $spec
     $installedPath = Join-Path $profileDir "node_modules\$Name\package.json"
     $installed = if (Test-Path -LiteralPath $installedPath -PathType Leaf) { Read-PluginJson $installedPath }
     if ($installed -and ($installed.name -cne $Name -or -not $installed.dsh.bundle.patch -or -not $installed.version)) {
         throw "发现同名但不是预期 DSH bundle 的插件：$installedPath。未更换，请先核对来源。"
     }
-    $source = Get-LocalPluginSource $spec
     $temp = $false
     if ($source -and (Split-Path -Parent $source) -ine $stage) {
         foreach ($tempRoot in @($env:TEMP, $env:TMP, [IO.Path]::GetTempPath())) {
@@ -403,24 +413,28 @@ function Restore-LockedRelease([hashtable]$Recovery, [hashtable]$State) {
 
 # Only known public npm archives may be migrated, including prior office kits.
 $communityIntegrity = @{
+    'dsh-toolbox-ui@2.0.5' = 'sha512-Fnnaqg0s57Z6m4lfp95H8GkoS12kDvoLMNZlCgeDuYc+Lahah7jcKJGCHjAQBsM18cCm7Hff7By8Uz20SBKt3w=='
+    'dshmarket@1.88.5' = 'sha512-XkwuOIWZI5Qk1/KtDohW2wIMTy3wTOjvCvEZHvK37g5nkKBM1glZw5M+gZIvu+W//5LkRJNWcqfwvhINU3ebWg=='
+    'dshmarket@1.88.8' = 'sha512-cTuFGUcswTWHlo3eFz+yefy19LCNwAYUMQtTOyeYC7kVp48apkhYLhzfyNfRf+XuBME2E51XfD3eKqc48E6/4w=='
     'dshmarket@1.88.0' = 'sha512-jBkZjn8RSrChyF7V/NOphru8uiaYXg85vhj+fG0LiUkoaWiCqs6p7WWhyzmFd7Quloo9NBZt5xaRcJh8TPoLLA=='
     'dshmarket@1.88.1' = 'sha512-OFog5T8jn+Nf8WjiLTBHBfR2QuIgLSOe1Opn3ywA8IeiquKKjNixdESzt9g6kxo5JD7MVYvD0efK9SdPpfUBsQ=='
     'dsh-toolbox-ui@1.16.1' = 'sha512-2G0AzY/04+yA5qhe1HaYwJoh8rVO9/UBt1751+vs2T+6a30oT7/8I1vD0wnKacvobKdLL55gd3ogbchE0mcNAA=='
 }
 $toolboxUiRelease = @{
-    Name = 'dsh-toolbox-ui'; Version = '2.0.5'; Asset = 'dsh-toolbox-ui-2.0.5.tgz'
-    RegistryUrl = 'https://registry.npmjs.org/dsh-toolbox-ui/-/dsh-toolbox-ui-2.0.5.tgz'
-    ExpectedSize = 902722; ExpectedHash = '157ed10abc1488efe08d6adffa3665669922fccc10564f25692f6382e0e0bdfe'
+    Name = 'dsh-toolbox-ui'; Version = '2.4.2'; Asset = 'dsh-toolbox-ui-2.4.2.tgz'
+    RegistryUrl = 'https://registry.npmjs.org/dsh-toolbox-ui/-/dsh-toolbox-ui-2.4.2.tgz'
+    ExpectedSize = 1127714; ExpectedHash = '65b6eb7d3c19b6e42966144979468f9fcfd9aab893f0fdff0e43077b8d55f324'
 }
 $marketRelease = @{
-    Name = 'dshmarket'; Version = '1.88.5'; Asset = 'dshmarket-1.88.5.tgz'
-    RegistryUrl = 'https://registry.npmjs.org/dshmarket/-/dshmarket-1.88.5.tgz'
-    ExpectedSize = 1249819; ExpectedHash = '512cc34168b2451c1ccd6380c1316b4b81192b3588b6237a91218b17e24eda82'
+    Name = 'dshmarket'; Version = '1.89.3'; Asset = 'dshmarket-1.89.3.tgz'
+    RegistryUrl = 'https://registry.npmjs.org/dshmarket/-/dshmarket-1.89.3.tgz'
+    ExpectedSize = 1389491; ExpectedHash = 'b6cc0f34bc0ee68d0bc629665f90c8b929d161a415c7b32fb7ebe24df236e60a'
 }
 if ($Profile -eq 'full') {
     # Keep the separate personal installation on its original pins.
     $bundles[0] = Get-BundleRelease $bundles[0] '0.1.25'
     $bundles[1] = Get-BundleRelease $bundles[1] '0.1.10'
+    $bundles[2] = Get-BundleRelease $bundles[2] '0.2.23'
     $bundles[3] = Get-BundleRelease $bundles[3] '0.4.46'
     $toolboxUiRelease = Get-BundleRelease $toolboxUiRelease '1.16.1'
     $marketRelease = Get-BundleRelease $marketRelease '1.88.1'
@@ -432,108 +446,147 @@ function Test-PublicCommunity([hashtable]$State) {
     $version = $State.Installed.version
     $key = "$($State.Installed.name)@$version"
     $expected = $communityIntegrity[$key]
+    if (-not $expected -and $Profile -eq 'office' -and $version -cmatch '^\d+\.\d+\.\d+$') {
+        # A colleague may have updated through the market since the last office release.
+        # Query the exact installed version, never install an unreviewed latest release.
+        $name = $State.Installed.name
+        $meta = Invoke-ReleaseRequest @{ Uri = "https://registry.npmjs.org/$name/$version"; MaximumRedirection = 0; TimeoutSec = 15 } -Json
+        if ($meta.name -cne $name -or $meta.version -cne $version -or $meta.dist.tarball -cne "https://registry.npmjs.org/$name/-/$name-$version.tgz" -or
+            $meta.dist.integrity -cnotmatch '^sha512-[A-Za-z0-9+/]{86}==$') { return $false }
+        $expected = $meta.dist.integrity
+    }
     if (-not $expected) { return $false }
     if ($State.Source) {
         return ($State.Spec -cmatch '^file:' -and [IO.File]::Exists($State.Source) -and (Get-ArchiveIntegrity $State.Source) -ceq $expected)
     }
-    if ($State.Spec -cnotmatch ('^\^?' + [regex]::Escape($version) + '$')) { return $false }
     $lock = Join-Path $profileDir 'pnpm-lock.yaml'
     if (-not [IO.File]::Exists($lock)) { return $false }
-    # Confirm the registry package's resolved integrity under packages, not a same-name file/alias entry.
-    $text = [IO.File]::ReadAllText($lock)
-    $entry = [regex]::Match($text, '(?m)^packages:\r?\n(?:[ \t][^\r\n]*\r?\n|\r?\n)*?^  ["'']?' + [regex]::Escape($key) + '["'']?:\r?\n    resolution: \{integrity: ([^,}\s]+)[,}]')
-    return ($entry.Success -and $entry.Groups[1].Value -ceq $expected)
+    # Both the active importer and the resolved archive must match; a same-name transitive
+    # package or a registry alias does not prove the installed source.
+    $proof = @{ name = $State.Installed.name; version = $version; spec = $State.Spec; integrity = $expected }
+    return (Invoke-DesktopPatch -DesktopRoot $desktopRoot -Path $lock -Action CheckRegistry -Provider $proof) -eq 'verified'
 }
 
-function Get-PluginPlan([object]$Manifest, [bool]$ModernDesktop) {
+function Get-PluginPlan([object]$Manifest) {
     $pending = @()
     $missingCommunity = @()
     $unresolved = @()
     $legacy = 'dsh-plugin-subscriptions-enhanced'
-    if (($Manifest.dependencies -and $Manifest.dependencies.PSObject.Properties[$legacy]) -or
+    $legacyFound = ($Manifest.dependencies -and $Manifest.dependencies.PSObject.Properties[$legacy]) -or
         $legacy -cin $Manifest.dsh.profile.bundles -or
-        (Test-Path -LiteralPath (Join-Path $profileDir "node_modules\$legacy\package.json") -PathType Leaf)) {
-        throw "检测到历史订阅增强包 $legacy。为保留配置，未自动卸载或安装同功能的新包；请先在 Desktop 插件管理中确认并移除旧包，再重跑。"
-    }
+        (Test-Path -LiteralPath (Join-Path $profileDir "node_modules\$legacy\package.json") -PathType Leaf)
     foreach ($name in $community) {
-        $state = Get-ProfilePlugin $Manifest $name
-        $target = $communityReleases[$name]
-        if (-not $state.Spec -and -not $state.Installed -and -not $state.Enabled) {
-            if ($SkipCommunityPlugins -and $name -in $requiredCommunity) {
-                throw "缺少已启用的 $name。请去掉 -SkipCommunityPlugins 后重跑。"
-            }
-            if (-not $SkipCommunityPlugins) {
-                if ($target) {
+        try {
+            $state = Get-ProfilePlugin $Manifest $name
+            $target = $communityReleases[$name]
+            if (-not $state.Spec -and -not $state.Installed -and -not $state.Enabled) {
+                if ($SkipCommunityPlugins -and $name -in $requiredCommunity) {
+                    throw "缺少已启用的 $name。请去掉 -SkipCommunityPlugins 后重跑。"
+                }
+                if (-not $SkipCommunityPlugins) {
+                    if ($target) {
+                        $pending += @{ Bundle = $target; State = $state }
+                    } else { $missingCommunity += $name }
+                }
+            } elseif (-not $state.Enabled) {
+                if (-not $SkipCommunityPlugins -or $name -in $requiredCommunity) {
+                    $unresolved += "$name 已安装但未启用。无法区分主动停用和上次安装中断，已保留原状态；如需使用，请在 Desktop 插件管理核对并手动启用。"
+                }
+            } elseif (-not $state.Spec -or -not $state.Installed -or $state.Broken -or $state.Temporary) {
+                throw "$name 有残留、未安装完整或本地引用失效。未重新安装未知版本；请先在 Desktop 插件管理中修复该包。"
+            } elseif (($Profile -eq 'office' -and $target -and (Compare-BundleVersion $state.Installed.version $target.Version) -lt 0) -or
+                ($name -ceq 'dshmarket' -and $state.Installed.version -ceq '1.88.0')) {
+                if ($SkipCommunityPlugins -or -not (Test-PublicCommunity $state)) {
+                    $unresolved += "$name@$($state.Installed.version) 已保留：未核实 npm 发布来源，或已指定 -SkipCommunityPlugins。请在 Desktop 插件管理核对后升级到 $($target.Version) 或更新版。"
+                } else {
                     $pending += @{ Bundle = $target; State = $state }
-                } else { $missingCommunity += $name }
-            }
-        } elseif (-not $state.Spec -or -not $state.Installed -or $state.Broken -or $state.Temporary) {
-            throw "$name 有残留、未安装完整或本地引用失效。未重新安装未知版本；请先在 Desktop 插件管理中修复该包。"
-        } elseif (-not $state.Enabled) {
-            if (-not $SkipCommunityPlugins -or $name -in $requiredCommunity) {
-                $unresolved += "$name 已安装但未启用。无法区分主动停用和上次安装中断，已保留原状态；如需使用，请在 Desktop 插件管理核对并手动启用。"
-            }
-        } elseif (($Profile -eq 'office' -and $target -and (Compare-BundleVersion $state.Installed.version $target.Version) -lt 0) -or
-            ($ModernDesktop -and $name -ceq 'dshmarket' -and $state.Installed.version -ceq '1.88.0')) {
-            if ($SkipCommunityPlugins -or -not (Test-PublicCommunity $state)) {
-                $unresolved += "$name@$($state.Installed.version) 已保留：未核实 npm 发布来源，或已指定 -SkipCommunityPlugins。请在 Desktop 插件管理核对后升级到 $($target.Version) 或更新版。"
+                }
             } else {
-                $pending += @{ Bundle = $target; State = $state }
+                if ($Profile -eq 'office' -and $target -and -not (Test-OfficeSupport $state.Installed)) {
+                    $unresolved += "$name@$($state.Installed.version) 已保留；宿主不接受此版本声明，请单独核对上游。"
+                    continue
+                }
+                Write-Host "保留社区插件 $name@$($state.Installed.version) 及启用状态。"
             }
-        } else {
-            Write-Host "保留社区插件 $name@$($state.Installed.version) 及启用状态。"
+        } catch {
+            if ($Profile -ne 'office') { throw }
+            $unresolved += "${name}：$($_.Exception.Message)"
         }
     }
     foreach ($bundle in $bundles) {
-        $state = Get-ProfilePlugin $Manifest $bundle.Name
-        if (-not $state.Spec -and ($state.Installed -or $state.Enabled)) {
-            throw "$($bundle.Name) 有安装文件或启用记录，但没有依赖记录。未覆盖；请先在 Desktop 插件管理中核查这项。"
-        }
-        if (-not $state.Spec) {
-            $pending += @{ Bundle = $bundle; State = $state }
+        if ($legacyFound -and $bundle.Name -ceq 'dsh-subscriptions-enhanced') {
+            $unresolved += "检测到历史订阅增强包 $legacy，保留现有配置，请核对后再处理订阅增强。"
             continue
         }
-        if (-not $state.Enabled) {
-            $unresolved += "$($bundle.Name) 已登记但未启用。无法区分主动停用和上次安装中断，未更新、未自动启用；如需使用，请在 Desktop 插件管理核对版本、来源后手动启用。"
-            continue
-        }
-        $installed = $state.Installed
-        $recovery = $null
-        if ($state.Broken -and (-not $installed.version -or $state.Spec -notmatch '^file:')) {
-            $unresolved += "$($bundle.Name) 的旧本地归档已丢失，无法确认实装版本或来源。请恢复原引用对应的同版本归档，或在 Desktop 插件管理修复，再重跑。"
-            continue
-        }
-        if (-not $installed -and $state.Source -and [IO.File]::Exists($state.Source) -and $state.Source -match '\.tgz\z') {
-            try { $installed = Read-ArchiveManifest $state.Source } catch { }
-        }
-        $currentVersion = if ($installed.version) { $installed.version } else { $state.Spec }
-        try { $comparison = Compare-BundleVersion $currentVersion $bundle.Version } catch {
-            $unresolved += "$($bundle.Name) 的当前版本或来源无法确认，未替换。请在 Desktop 插件管理核对原包。"
-            continue
-        }
-        $previous = Get-BundleRelease $bundle $currentVersion
-        if ($state.Broken) {
-            if (Test-RestorableArchivePath $state.Source $previous.Asset) {
-                $integrity = Get-LockedArchiveIntegrity $bundle.Name $state.Source
-                $media = Find-LockedReleaseMedia $previous $integrity
-                if ($media) { $recovery = @{ Release = $previous; Integrity = $integrity; Media = $media } }
-            }
-            if (-not $recovery) {
-                $unresolved += "$($bundle.Name) 的旧本地归档已丢失；没有同时匹配原锁定摘要和公开发布摘要的本机介质，或原路径不适合安全恢复。请恢复原引用对应的同版本归档，或在 Desktop 插件管理修复，再重跑。"
+        try {
+            $state = Get-ProfilePlugin $Manifest $bundle.Name
+            if (-not $state.Spec -and ($state.Installed -or $state.Enabled)) {
+                $unresolved += "$($bundle.Name) 有安装文件或启用记录，但没有依赖记录。未覆盖；请先在 Desktop 插件管理中核查这项。"
                 continue
             }
-        } elseif (-not (Test-InstalledRelease $state $previous -AllowOnline)) {
-            $unresolved += "$($bundle.Name)@$currentVersion 来源未通过公开发布包校验（可能为同名自定义包）；已保留，不覆盖也不降级。请在 Desktop 插件管理确认要保留的版本。"
-            continue
+            if (-not $state.Spec) {
+                $pending += @{ Bundle = $bundle; State = $state }
+                continue
+            }
+            if (-not $state.Enabled) {
+                $unresolved += "$($bundle.Name) 已登记但未启用。无法区分主动停用和上次安装中断，未更新、未自动启用；如需使用，请在 Desktop 插件管理核对版本、来源后手动启用。"
+                continue
+            }
+            $installed = $state.Installed
+            $recovery = $null
+            if ($state.Broken -and (-not $installed.version -or $state.Spec -notmatch '^file:')) {
+                $unresolved += "$($bundle.Name) 的旧本地归档已丢失，无法确认实装版本或来源。请恢复原引用对应的同版本归档，或在 Desktop 插件管理修复，再重跑。"
+                continue
+            }
+            if (-not $installed -and $state.Source -and [IO.File]::Exists($state.Source) -and $state.Source -match '\.tgz\z') {
+                try { $installed = Read-ArchiveManifest $state.Source } catch { }
+            }
+            $currentVersion = if ($installed.version) { $installed.version } else { $state.Spec }
+            try { $comparison = Compare-BundleVersion $currentVersion $bundle.Version } catch {
+                $unresolved += "$($bundle.Name) 的当前版本或来源无法确认，未替换。请在 Desktop 插件管理核对原包。"
+                continue
+            }
+            $previous = Get-BundleRelease $bundle $currentVersion
+            if ($state.Broken) {
+                if (Test-RestorableArchivePath $state.Source $previous.Asset) {
+                    $integrity = Get-LockedArchiveIntegrity $bundle.Name $state.Source
+                    $media = Find-LockedReleaseMedia $previous $integrity
+                    if ($media) { $recovery = @{ Release = $previous; Integrity = $integrity; Media = $media } }
+                }
+                if (-not $recovery) {
+                    $unresolved += "$($bundle.Name) 的旧本地归档已丢失；没有同时匹配原锁定摘要和公开发布摘要的本机介质，或原路径不适合安全恢复。请恢复原引用对应的同版本归档，或在 Desktop 插件管理修复，再重跑。"
+                    continue
+                }
+            } elseif ($comparison -gt 0 -and $state.Installed) {
+                Write-Host "保留已装较新版 $($bundle.Name)@$currentVersion，请在 Desktop 核对运行状态。"
+                continue
+            } elseif (-not (Test-InstalledRelease $state $previous -AllowOnline)) {
+                $unresolved += "$($bundle.Name)@$currentVersion 来源未通过公开发布包校验（可能为同名自定义包）；已保留，不覆盖也不降级。请在 Desktop 插件管理确认要保留的版本。"
+                continue
+            }
+            if ($comparison -ge 0 -and $state.Installed -and -not $state.Temporary -and -not $recovery) {
+                Write-Host "保留已校验的 $($bundle.Name)@$currentVersion，无需重复安装。"
+                continue
+            }
+            $target = if ($comparison -ge 0) { $previous } else { $bundle }
+            $pending += @{ Bundle = $target; State = $state; Recovery = $recovery }
+        } catch {
+            if ($Profile -ne 'office') { throw }
+            $unresolved += "$($bundle.Name)：$($_.Exception.Message)"
         }
-        if ($comparison -ge 0 -and $state.Installed -and -not $state.Temporary -and -not $recovery) {
-            Write-Host "保留已校验的 $($bundle.Name)@$currentVersion，无需重复安装。"
-            continue
-        }
-        $target = if ($comparison -ge 0) { $previous } else { $bundle }
-        $pending += @{ Bundle = $target; State = $state; Recovery = $recovery }
     }
     return @{ Community = $missingCommunity; Packages = $pending; Unresolved = $unresolved }
+}
+
+function Get-UnsafeSources([object]$Manifest) {
+    # pnpm may resolve the entire graph even for a single add. Inspect references without
+    # probing UNC paths; distinguish a shared transaction block from a package rejection.
+    foreach ($section in 'dependencies','devDependencies','optionalDependencies') {
+        foreach ($dep in $Manifest.$section.PSObject.Properties) {
+            if (-not $dep) { continue }
+            try { $null = Get-LocalPluginSource ([string]$dep.Value) } catch { $dep.Name }
+        }
+    }
 }
 
 function Assert-OtherSourcesPresent([object]$Manifest, [string[]]$Repairing) {
@@ -582,13 +635,100 @@ function Assert-BundleInstallResult([object[]]$Items, [string[]]$NewCommunity) {
     }
 }
 
+function Test-OfficeSupport([object]$Metadata) {
+    # Desktop without the optional preflight API still has the native install/load check.
+    try {
+        $result = Invoke-DesktopPatch -DesktopRoot $desktopRoot -Action CheckBundle -BundleManifest $Metadata
+    } catch { $result = 'unknown' }
+    if ($result -eq 'unknown') { Write-Warning "$($Metadata.name)：此宿主没有可用的声明预检，交由原生插件管理器检查。" }
+    return $result -ne 'incompatible'
+}
+
+function Prepare-OfficeItems([hashtable]$Plan) {
+    $ready = @()
+    $repair = @()
+    foreach ($item in ($Plan.Packages | Sort-Object { if ($_.Bundle.Name -ceq 'dsh-toolbox-ui') { -1 } elseif ($_.Bundle.Name -ceq '@local/dsh-harness-enhanced') { 1 } else { 0 } })) {
+        $name = $item.Bundle.Name
+        if ($PlanOnline -and ($item.Recovery -or -not $item.State.Installed -or -not $item.State.Enabled -or
+            $item.State.Temporary -or $item.State.Broken -or (Compare-BundleVersion $item.State.Installed.version $item.Bundle.Version) -ge 0)) {
+            $repair += $name
+            continue
+        }
+        try {
+            $destination = Join-Path $stage $item.Bundle.Asset
+            if ($item.Recovery -and $item.State.Source -ieq $destination) {
+                $item.Path = $destination
+                $checkPath = $item.Recovery.Media
+            } else {
+                $item.Path = Save-ReleaseArchive $item.Bundle $item.State.Source
+                $checkPath = $item.Path
+            }
+            if (-not (Test-OfficeSupport (Read-ArchiveManifest $checkPath))) {
+                throw '宿主不接受此包的兼容声明，请核对已适配的上游版本。'
+            }
+            $ready += $item
+        } catch { $Plan.Unresolved += "${name}：$($_.Exception.Message)" }
+    }
+    $Plan.Packages = $ready
+    $Plan.Repair = $repair
+}
+
+function Install-OfficeItems([hashtable]$Plan) {
+    $failed = @()
+    foreach ($item in $Plan.Packages) {
+        $name = $item.Bundle.Name
+        Assert-DesktopClosed
+        if ((Get-FileHash -LiteralPath $profileManifestPath).Hash -ne $manifestStamp) { throw '安装期间清单已变，请重新检查。' }
+        try {
+            if (-not (Test-ReleaseArchive $item.Path $item.Bundle $item.Bundle.ExpectedHash $item.Bundle.ExpectedSize)) { throw '安装介质在规划后发生变化。' }
+            Invoke-PluginAdd @($item.Path) $name
+            Assert-BundleInstallResult @($item) @()
+            if ($name -ceq 'dsh-toolbox-ui') {
+                if (-not $item.State.Spec) {
+                    try {
+                        $result = Invoke-DesktopPatch -DesktopRoot $desktopRoot -Path $patch -HomePatchPath (Join-Path $dshHome 'cordis.patch.yml') -Action OfficeToolbox
+                        if ($result -eq 'updated') { Write-Host '工具箱首装已启用推荐的按需加载模式。' }
+                        else { Write-Host '保留已有工具加载配置。' }
+                    } catch { $failed += "工具箱按需加载配置：$($_.Exception.Message)" }
+                }
+            }
+            Write-Host "已核对 $name@$($item.Bundle.Version) 的安装记录和启用选择。"
+        } catch {
+            $failed += "${name}：$($_.Exception.Message)"
+            # A failed CLI may have committed a partial write. Never assume ownership of concurrent edits.
+            if ((Get-FileHash -LiteralPath $profileManifestPath).Hash -ne $manifestStamp) { throw ($failed -join "`n") }
+            continue
+        }
+        $manifestStamp = (Get-FileHash -LiteralPath $profileManifestPath).Hash
+    }
+    if ($failed.Count) { throw ($failed -join "`n") }
+}
+
 function Invoke-OfficeInstallation {
+    if ($CheckModelProvider) {
+        if ($Install -or $PlanOnline -or $Profile -ne 'office') { throw '模型来源核对只能单独运行。' }
+        Assert-OfficeHome $dshHome
+        $profileDir = Split-Path -Parent (Get-DesktopPatchPath $dshHome -ReadOnly)
+        $file = Join-Path $profileDir 'package.json'
+        $stamp = (Get-FileHash -LiteralPath $file).Hash
+        $state = Get-ProfilePlugin (Read-PluginJson $file) '@local/dsh-harness-enhanced'
+        if (-not $state.Enabled -or -not $state.Installed -or $state.Broken -or $state.Temporary) { return }
+        $version = $state.Installed.version
+        $null = Compare-BundleVersion $version $bundles[0].Version
+        $release = Get-BundleRelease $bundles[0] $version
+        if (-not (Test-InstalledRelease $state $release -AllowOnline)) { return }
+        return @{ manifest = $stamp; archive = $state.Source; sha256 = $release.ExpectedHash; tar = $tar }
+    }
     if ($PlanOnline) {
         if ($Install -or $SkipCommunityPlugins -or $Profile -ne 'office') { throw '在线规划只接受办公版，不得同时安装。' }
     }
     if (-not $Install -and -not $PlanOnline) {
         if ($SkipCommunityPlugins -or $DesktopInstallDir) { Write-Warning '只暂存插件包；-SkipCommunityPlugins 和 -DesktopInstallDir 仅在 -Install 时生效。' }
-        foreach ($bundle in $bundles) { Write-Host (Save-ReleaseArchive $bundle) }
+        $failed = @()
+        foreach ($bundle in $bundles) {
+            try { Write-Host (Save-ReleaseArchive $bundle) } catch { $failed += $_.Exception.Message }
+        }
+        if ($failed.Count) { throw ($failed -join "`n") }
         Write-Host '已暂存，尚未安装。可加 -Install 重跑。'
         return
     }
@@ -596,41 +736,40 @@ function Invoke-OfficeInstallation {
     $desktopRoot = Get-DesktopInstallDir $DesktopInstallDir
     if ($Profile -eq 'office') {
         Assert-OfficeHome $dshHome
-        Assert-OfficeDesktop $desktopRoot
     }
     $patch = Get-DesktopPatchPath $dshHome -ReadOnly
     $profileDir = Split-Path -Parent $patch
     $profileManifestPath = Join-Path $profileDir 'package.json'
     $manifestStamp = (Get-FileHash -LiteralPath $profileManifestPath -Algorithm SHA256).Hash
     $manifest = Read-PluginJson $profileManifestPath
-    $desktopVersion = (Get-Item -LiteralPath (Join-Path $desktopRoot 'DeepSeek Harness.exe')).VersionInfo.FileVersion
-    $modernDesktop = $desktopVersion -match '^\d+\.\d+\.\d+(?:[-+.]|$)' -and
-        (Compare-BundleVersion $Matches[0].TrimEnd('-', '+', '.') '0.3.0') -ge 0
-    $plan = Get-PluginPlan $manifest $modernDesktop
+    $blockedBy = @()
+    $plan = Get-PluginPlan $manifest
+    if ($Profile -eq 'office') { Prepare-OfficeItems $plan }
     if ($plan.Unresolved.Count) {
-        # pnpm can touch the whole dependency tree; never write a partial plan around unidentified or ambiguous state.
-        Write-Warning ("安装检查未完成，未更改 profile：`n- " + ($plan.Unresolved -join "`n- "))
-        exit 2
+        Write-Warning ("以下项目保留原状：`n- " + ($plan.Unresolved -join "`n- "))
+        if ($Profile -ne 'office') { exit 2 }
     }
-    if ($PlanOnline) {
-        # The live manager owns installation. Only stage existing, verified upgrades; never
-        # silently install a disabled or missing bundle, repair a reference, or edit a profile.
-        if ($plan.Community.Count -or @($plan.Packages | Where-Object {
-            $_.Recovery -or -not $_.State.Installed -or -not $_.State.Enabled -or $_.State.Temporary -or
-            $_.State.Broken -or (Compare-BundleVersion $_.State.Installed.version $_.Bundle.Version) -ge 0
-        }).Count) {
-            Write-Warning '有缺包、迁移或归档修复项，请使用完整办公包；未提交在线安装。'
-            exit 3
-        }
-        Assert-OtherSourcesPresent $manifest @()
-        $paths = @(foreach ($item in ($plan.Packages | Sort-Object { [int]($_.Bundle.Name -ceq '@local/dsh-harness-enhanced') })) {
-            Save-ReleaseArchive $item.Bundle $item.State.Source
+    if ($Profile -eq 'office') {
+        $blockedBy = @(Get-UnsafeSources $manifest | Select-Object -Unique)
+        $prepared = @($plan.Packages | ForEach-Object {
+            if ($_.Recovery -and $_.State.Source -ieq $_.Path) { $_.Recovery.Media } else { $_.Path }
         })
+        if ($blockedBy.Count) {
+            Write-Warning "以下依赖的本地引用不安全或无法解析：$($blockedBy -join '、')。共享包管理器可能访问这些引用，暂缓插件写入；已校验其余介质。核实原引用后再规划，其他配置可单独检查。"
+        }
+    }
+    if ($PlanOnline -or $blockedBy.Count) {
         if ((Get-FileHash -LiteralPath $profileManifestPath).Hash -ne $manifestStamp) { throw '清单已变，请重新检查。' }
-        Write-Output ('OFFICE_PLAN=' + (@{ paths = $paths; enabled = $false } | ConvertTo-Json -Compress))
+        $paths = @()
+        if (-not $blockedBy.Count) { $paths = $prepared }
+        Write-Output ('OFFICE_PLAN=' + (@{ paths = $paths; prepared = $prepared; blockedBy = $blockedBy; enabled = $false; preserved = $plan.Unresolved; repair = $plan.Repair } | ConvertTo-Json -Compress))
+        if ($blockedBy.Count) { exit 2 }
+        if (-not $paths.Count -and $plan.Repair.Count) { exit 3 }
+        if (-not $paths.Count -and $plan.Unresolved.Count) { exit 2 }
         return
     }
     if (-not $plan.Community.Count -and -not $plan.Packages.Count) {
+        if ($plan.Unresolved.Count) { exit 2 }
         Write-Host '所选插件已核对，无需重装或重开 Desktop。'
         return
     }
@@ -640,9 +779,12 @@ function Invoke-OfficeInstallation {
     if ($launcher -match '[%"&|<>^!\r\n]' -or $stage -match '[%"&|<>^!\r\n]') {
         throw '安装目录或 DSH 数据目录含 dsh.cmd 无法安全传递的字符。可去掉 -Install，仅暂存后在 Desktop 插件页安装。'
     }
-    $repairing = @($plan.Packages | ForEach-Object { $_.Bundle.Name })
-    Assert-OtherSourcesPresent $manifest $repairing
+    if ($Profile -ne 'office') {
+        $repairing = @($plan.Packages | ForEach-Object { $_.Bundle.Name })
+        Assert-OtherSourcesPresent $manifest $repairing
+    }
     foreach ($item in $plan.Packages) {
+        if ($item.Path) { continue }
         $destination = Join-Path $stage $item.Bundle.Asset
         if ($item.Recovery -and $item.State.Source -ieq $destination) {
             $item.Path = $destination # This exact archive will be copied after the final safety checks.
@@ -659,22 +801,43 @@ function Invoke-OfficeInstallation {
     foreach ($item in $plan.Packages) {
         if ($item.Recovery) {
             Assert-DesktopClosed
-            if ((Get-LockedArchiveIntegrity $item.Recovery.Release.Name $item.State.Source) -cne $item.Recovery.Integrity) {
-                throw '准备介质期间旧归档的锁定摘要有变更，未写回。请原样重跑重新核对。'
+            try {
+                if ((Get-LockedArchiveIntegrity $item.Recovery.Release.Name $item.State.Source) -cne $item.Recovery.Integrity) {
+                    throw '准备介质期间旧归档的锁定摘要有变更，未写回。请原样重跑重新核对。'
+                }
+                Restore-LockedRelease $item.Recovery $item.State
+            } catch {
+                if ($Profile -ne 'office') { throw }
+                $plan.Unresolved += "$($item.Bundle.Name)：$($_.Exception.Message)"
+                Write-Warning $plan.Unresolved[-1]
+                $item.Skip = $true
             }
-            Restore-LockedRelease $item.Recovery $item.State
         }
     }
+    $plan.Packages = @($plan.Packages | Where-Object { -not $_.Skip })
+    if (-not $plan.Packages.Count -and -not $plan.Community.Count) { exit 2 }
     # Normalize only immediately before an actual install; nonempty user patches are left untouched.
-    if ((Invoke-DesktopPatch -DesktopRoot $desktopRoot -Path $patch -Action Normalize) -eq 'updated') {
-        Write-Host '已将空白补丁规范化为块序列。'
+    try {
+        if ((Invoke-DesktopPatch -DesktopRoot $desktopRoot -Path $patch -Action Normalize) -eq 'updated') {
+            Write-Host '已将空白补丁规范化为块序列。'
+        }
+    } catch {
+        if ($Profile -ne 'office') { throw }
+        Write-Warning '无法处理补丁格式，保留原补丁；仅暂缓依赖此格式的 Windows MCP。'
+        if ($plan.Packages.Bundle.Name -contains 'dsh-windows-mcp') {
+            $plan.Unresolved += 'dsh-windows-mcp：补丁格式待核实。'
+            $plan.Packages = @($plan.Packages | Where-Object { $_.Bundle.Name -ne 'dsh-windows-mcp' })
+        }
     }
     # Keep the base layer first for new installs; native CLI preserves the selection of existing dependencies.
     if ($plan.Community.Count) {
         Invoke-PluginAdd $plan.Community '安装缺少的社区插件'
         Assert-BundleInstallResult @() $plan.Community
     }
-    if ($plan.Packages.Count) {
+    if ($Profile -eq 'office') {
+        Install-OfficeItems $plan
+        if ($plan.Unresolved.Count) { exit 2 }
+    } elseif ($plan.Packages.Count) {
         Invoke-PluginAdd @($plan.Packages.Path) '安装或修复增强插件'
         Assert-BundleInstallResult $plan.Packages @()
     }

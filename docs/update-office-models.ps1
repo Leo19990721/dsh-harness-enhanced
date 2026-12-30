@@ -7,8 +7,10 @@ $root = Get-DshHome
 Assert-OfficeHome $root
 $patch = Get-DesktopPatchPath $root -ReadOnly
 $desktop = Get-DesktopInstallDir $DesktopInstallDir
+try { $provider = & (Join-Path $PSScriptRoot 'install-plugins.ps1') -CheckModelProvider } catch { $provider = $null }
+if (-not $provider) { Write-Warning 'Harness Enhanced 来源或启用状态未确认，保留本机模型设置。'; exit 2 }
 $action = if ($Check) { 'CheckModels' } else { 'OfficeModels' }
-$result = Invoke-DesktopPatch -DesktopRoot $desktop -Action $action -Path $patch -HomePatchPath (Join-Path $root 'cordis.patch.yml')
+$result = Invoke-DesktopPatch -DesktopRoot $desktop -Action $action -Path $patch -HomePatchPath (Join-Path $root 'cordis.patch.yml') -Provider $provider
 switch ($result) {
     'aligned' { Write-Output '模型显示规则已对齐。' }
     'updated' { Write-Output '已备份原配置，加入办公模型显示规则；请在本次升级重开后核对可见模型。' }

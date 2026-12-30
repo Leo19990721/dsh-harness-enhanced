@@ -82,11 +82,11 @@ Codex 同路由摘要沿用仍可用的推理档位，并在纯新增工具历�
 
 ## Windows 批量部署
 
-**安装或更新办公版：在 Windows Desktop `0.3.0-rc.4` 的「标准」模式新会话里发这一句，先不用退出：**
+**安装或更新办公版：在 Windows Desktop 的「标准」模式新会话里发这一句，先不用退出：**
 
 > 请按 https://raw.githubusercontent.com/Leo19990721/dsh-harness-enhanced/main/docs/office-setup.md 帮我安装或更新本机办公版并验收，保留账号、个人设置和权限，不升级主程序。
 
-首次安装时，助手核对并解压[办公装机包](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/v0.1.35/dsh-office-0.1.35.zip)（[SHA-256](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/v0.1.35/dsh-office-0.1.35.zip.sha256)），发回本机链接。先打开文件夹，保存工作，从托盘退出 Desktop，再双击 `setup-office.cmd`。完成后重开 Desktop，回到原会话继续验收。还没装主程序或需手动安装、查找旧版入口，见[办公安装手册](docs/office-setup.md)。包内含六个插件和旧版回退介质，间接依赖和浏览器工具仍可能需要联网。
+首次安装时，助手从[办公安装手册](docs/office-setup.md)获取当前办公包和校验文件，核对、解压后发回本机链接。先打开文件夹，保存工作，从托盘退出 Desktop，再双击 `setup-office.cmd`。完成后重开 Desktop，回到原会话继续验收。包内含六个插件和旧版回退介质，间接依赖和浏览器工具仍可能需要联网。
 
 已有办公环境优先[在线增量更新](docs/office-update.md)，无需重新安装。模型菜单只按服务商隐藏指定旧 ID，新模型随本机目录出现。若有手选、停用或定制，保留并提示。模型默认值、内网服务和子任务权限不改。
 
@@ -94,7 +94,7 @@ Codex 同路由摘要沿用仍可用的推理档位，并在纯新增工具历�
 
 | 用途 | 参数 | 安装内容 |
 | --- | --- | --- |
-| **办公/领导推荐** | `-Profile office`（默认） | `dsh-toolbox-ui 2.0.5`、`dshmarket 1.88.5`；Harness Enhanced `0.1.35`、Toolbox Enhanced `0.1.11`、Windows MCP 增强版 `0.2.23`、Subscriptions Enhanced `0.4.51`。不安装手机远程。 |
+| **办公/领导推荐** | `-Profile office`（默认） | 工具箱、插件市场、Harness Enhanced、Toolbox Enhanced、Windows MCP 增强版、Subscriptions Enhanced。具体版本见[办公版清单](docs/office-setup.md#2-解压后双击安装)。不安装手机远程。 |
 | **个人全量** | `-Profile full` | 独立版本清单，不跟随办公包更新；另含 `ds-harness-remote` 和 Remote Enhanced `0.1.20`。 |
 
 **先打开 Desktop 一次，等主界面加载完，再从右下角托盘彻底退出。** 可先查看[安装脚本](docs/install-plugins.ps1)和[共用脚本](docs/desktop-deploy-common.ps1)。不克隆仓库，直接在 Windows 自带的 **Windows PowerShell 5.1** 粘贴运行：
@@ -113,6 +113,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 只装 Harness Enhanced 时，从 [Releases](https://github.com/Leo19990721/dsh-harness-enhanced/releases) 下载对应版本的 `local-dsh-harness-enhanced-<版本>.tgz`，核对同名 `.sha256` 后在「插件 → 添加插件」粘贴包的绝对路径。
 
 [办公版规则](docs/office-AGENTS.md)按需采用，用[更新脚本](docs/update-office-rules.ps1)管理公共区块。个人写作习惯、称呼和本机专属要求放在区块外，后续升级原样保留。
+
+发布维护：`pwsh -NoProfile -File ./pack-office.ps1 -CheckUpdates` 分别比对六个上游来源，输出 JSON；0 表示已对齐，2 表示有更新，1 表示存在检查失败（仍保留其他结果）。按实测结果更新介质，发独立的 `office-…` 标签，附 ZIP、同名 `.sha256` 和机读 `.json`，保留增强插件的 latest 标签。已安装新版的用户只核对实际运行，按项处理失败。
 
 ## 轻量显示
 

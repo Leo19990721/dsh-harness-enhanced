@@ -66,6 +66,16 @@ test('terminal actions preserve the exact native round and the block floor', () 
   }
 });
 
+test('delivery checks follow actual authority; a handoff cannot invite closing or clearing',()=>{
+  for(const lane of ['none','other','handoff','owner','round']){
+    const prompt=formatGoalAwarenessContext(goal,{lane,canClear:true});
+    assert.equal(prompt.includes('clear_goal'),lane==='owner');
+    assert.equal(prompt.includes('update_goal complete'),['owner','round'].includes(lane));
+    if(['none','other','handoff'].includes(lane))assert.doesNotMatch(prompt,/call update_goal/);
+  }
+  assert.doesNotMatch(formatGoalAwarenessContext({...goal,phase:'paused'},{lane:'owner',canClear:true}),/clear_goal|update_goal complete/);
+});
+
 test('goal context preserves the data and describes allowed controls', () => {
   const { text, setGoal, hideUpdate } = harness();
   const active = text();

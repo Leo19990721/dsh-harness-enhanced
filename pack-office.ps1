@@ -109,7 +109,7 @@ try {
     $recovery = Join-Path $stage 'recovery'
     [void][IO.Directory]::CreateDirectory($recovery)
     $previous = [regex]::Matches($source, "(?m)^    '((?:local-dsh-harness-enhanced|dsh-toolbox-enhanced|dsh-windows-mcp|dsh-subscriptions-enhanced|dsh-toolbox-ui|dshmarket)-[0-9.]+\.tgz)' = @\((\d+), '([0-9a-f]{64})'\)")
-    if ($previous.Count -ne 23) { throw 'Recheck the approved office recovery list.' }
+    if ($previous.Count -ne 24) { throw 'Recheck the approved office recovery list.' }
     foreach ($m in $previous) {
         $asset = $m.Groups[1].Value
         $file = Join-Path $recovery $asset

@@ -286,6 +286,18 @@ test('goal checks use admitted input and real plan closure without changing stat
   }
 });
 
+test('delivery review after last running item even with independent pending work; never close just from a list',async()=>{
+  const goal={phase:'blocked',activation:'disarmed'};
+  const h=fixture({services:{goals:{get:()=>goal,complete:assert.fail,clear:assert.fail}}});
+  h.start();await h.prepare(input());h.write(open('main'),open('later','pending'));
+  h.write(open('main','completed'),open('later','pending'));
+  const notice=await h.prepare();assert.match(notice,/use update_goal complete/);assert.match(notice,/required step is deferred/);
+  assert.equal(await h.prepare(),'');h.write(open('main','completed'),open('later','pending'));
+  assert.doesNotMatch(await h.prepare(),/use update_goal complete/);
+  h.write(open('later'));h.write(open('later','pending'));assert.doesNotMatch(await h.prepare(),/use update_goal complete/);
+  h.answer();h.stop();assert.deepEqual(h.agent.inbox.nextStep,[]);
+});
+
 test('cleared work, a foreign sender or a manual stop do not revive stale lanes',async()=>{
   const h=fixture();h.start();h.message(input());h.write(open('A'),open('B'));
   h.message(input({kind:'agent-message',senderSessionId:'a'}));h.write();

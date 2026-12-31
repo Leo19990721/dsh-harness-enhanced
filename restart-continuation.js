@@ -786,6 +786,9 @@ export function restartContinuation({ get, on, ledger, shared, freezeMessage, si
 
     const preservedById = new Map((store.checkpoint?.id === id ? (store.checkpoint.preservedInboxes ?? []) : []).map(item => [item.id, { ...item }]));
     const trackedTurns = new Map();
+    // Absence of an armed candidate does not imply absence of a goal. Keep
+    // stopped identities too, and never adopt an unknown row after recovery.
+    const beforeSave = new WeakMap();
     const queueIdSet = agent => new Set([...(agent.inbox?.nextTurn ?? []), ...(agent.inbox?.nextStep ?? [])].map(m => m?.id).filter(Boolean));
 
     async function persistRows() {
@@ -870,6 +873,7 @@ export function restartContinuation({ get, on, ledger, shared, freezeMessage, si
             goalCandidate: { id: goal.id, beforeRevision: goal.revision, nextRound: goal.roundsStarted + 1, wasGoalRound: isActiveGoalTurn(agent) },
           }),
         });
+        beforeSave.set(rowsById.get(agent.id),goal?.id);
         dirty = true;
       }
       if (dirty) await persistRows();
@@ -1135,6 +1139,19 @@ export function restartContinuation({ get, on, ledger, shared, freezeMessage, si
               if (wake.preparing) { deferredForPrepare = true; continue; }
             }
             if (row && !Number.isSafeInteger(row.stopSeq)) {
+              // A voluntary wait can disarm without a goal/change event while
+              // persistRows is in flight. Only capture a loss caused by our cancel.
+              if (!row.goal && beforeSave.has(row)) {
+                const live = get('goals')?.get?.(agent);
+                const original = beforeSave.get(row);
+                beforeSave.delete(row);
+                // The owner can create, edit or resume while the first save is
+                // pending. Never transfer the original checkpoint to another id.
+                if (live?.activation === 'armed' && live.phase === 'active' && (original === undefined || original === live.id)) {
+                  row.goalCandidate = {id:live.id, beforeRevision:live.revision, nextRound:live.roundsStarted+1,
+                    wasGoalRound:isActiveGoalTurn(agent)};
+                } else delete row.goalCandidate;
+              }
               // Re-sample any next-step steering claimed while ledger.save()
               // awaited disk I/O, synchronously right before cancel().
               const freshClaims = collectClaimedNextStepIds(agent.session);

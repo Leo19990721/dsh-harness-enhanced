@@ -13,18 +13,18 @@
 **给本机助手**（仅在本人明确委托时执行）：
 
 1. 只读核对 Windows Desktop 的插件管理能力、办公规则标记、插件来源、启用和运行状态、未完成的安装批次。独立同步环境用原有维护方式；有在途安装先查回执。已有办公规则或增强插件的，按[办公版更新指引](https://raw.githubusercontent.com/Leo19990721/dsh-harness-enhanced/main/docs/office-update.md)逐项检查，保留个人定制。主程序或市场版本不同不能作为整批停办的理由。不要读取或展示凭据。
-2. 首装先下载第 2 节的 ZIP 和 `.sha256`，从 `https://api.github.com/repos/Leo19990721/dsh-harness-enhanced/releases/tags/office-0.1.62-r2` 核对同名正式发布资产。文件名、字节数、实算 SHA-256、Release 的 `digest` 和校验文件内容必须一致，否则停止使用这份介质。完整解压到当前工作区新建的独立目录，确认脚本和 `bundles` 齐全，保留目录。不要让用户手动拼命令，不改权限或包源。
+2. 首装先下载第 2 节的 ZIP 和 `.sha256`，从 `https://api.github.com/repos/Leo19990721/dsh-harness-enhanced/releases/tags/office-0.1.64-r1` 核对同名正式发布资产。文件名、字节数、实算 SHA-256、Release 的 `digest` 和校验文件内容必须一致，否则停止使用这份介质。完整解压到当前工作区新建的独立目录，确认脚本和 `bundles` 齐全，保留目录。不要让用户手动拼命令，不改权限或包源。
 3. 给出可点击的**本机文件夹和 `setup-office.cmd` 绝对路径链接**，提示按上面顺序退出、双击、重开；不要代为退出或在 DSH 运行中执行安装。用户回来后按第 5 节逐项验收，区分已生效、待处理和按原意保留的项目。
 
 ## 2. 解压后双击安装
 
-手动安装：下载 [DSH 办公装机包](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/office-0.1.62-r2/dsh-office-0.1.62-r2.zip) 和[校验文件](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/office-0.1.62-r2/dsh-office-0.1.62-r2.zip.sha256)。在下载目录打开 PowerShell，运行 `Get-FileHash .\dsh-office-0.1.62-r2.zip`，确认结果与校验文件中的 SHA-256 一致再**完整解压到本机新目录**。从托盘退出 DSH，双击 `setup-office.cmd`。不需要管理员权限、Git 或全局 Node。请勿从压缩包内直接运行，也不要把旧电脑的账号、浏览器目录或 `.dsh` 整份复制过来。
+手动安装：下载 [DSH 办公装机包](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/office-0.1.64-r1/dsh-office-0.1.64-r1.zip) 和[校验文件](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/office-0.1.64-r1/dsh-office-0.1.64-r1.zip.sha256)。在下载目录打开 PowerShell，运行 `Get-FileHash .\dsh-office-0.1.64-r1.zip`，确认结果与校验文件中的 SHA-256 一致再**完整解压到本机新目录**。从托盘退出 DSH，双击 `setup-office.cmd`。不需要管理员权限、Git 或全局 Node。请勿从压缩包内直接运行，也不要把旧电脑的账号、浏览器目录或 `.dsh` 整份复制过来。
 
 一次处理四个项目：
 
 - **模型清单**：只隐藏 [office-models.json](office-models.json) 中按服务商列出的具体 ID，新模型随本机账号可用目录出现。内网服务、默认模型、权限和登录不变。手选或停用时保留原配置并提示；手选不自动纳入新型号。
 
-- **办公插件**：Harness Enhanced `0.1.62`、Toolbox Enhanced `0.1.16`、Windows MCP `0.2.24`、Subscriptions Enhanced `0.4.56`、`dsh-toolbox-ui 2.4.3`、`dshmarket 1.89.3`。若本机原生检查拒绝工具箱新版，首装或更早版本可改用通过检查的 `2.4.2`，已装较新版本不降级。工具箱首装且无原有设置时使用推荐的按需加载模式。保留已有开关和自定义分组。办公包不含手机远程插件。
+- **办公插件**：Harness Enhanced `0.1.64`、Toolbox Enhanced `0.1.16`、Windows MCP `0.2.24`、Subscriptions Enhanced `0.4.56`、`dsh-toolbox-ui 2.4.3`、`dshmarket 1.89.3`。若本机原生检查拒绝工具箱新版，首装或更早版本可改用通过检查的 `2.4.2`，已装较新版本不降级。工具箱首装且无原有设置时使用推荐的按需加载模式。保留已有开关和自定义分组。办公包不含手机远程插件。
 - **浏览器工具**：首次安装使用已验证的 Playwright MCP `0.0.87`，不替换现有可用版本。优先已有 Chrome，其次 Edge。默认无头运行，使用独立的办公浏览器目录，不读取日常 Chrome 登录态。尊重自行配置及停用选择。
 - **办公规则**：安装[基础规则](office-AGENTS.md)，个人习惯写在托管区块外。脚本检查区块，原文件有变化时先备份；发现历史手改、其他同步源或区块异常时保留原件。
 

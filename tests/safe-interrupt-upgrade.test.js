@@ -1640,6 +1640,48 @@ test('P0-2: first-turn preStep race on Antigravity (owner claimed, not yet appen
   assert.equal(codexFirst.received[0].id, codexPrompt.id);
 });
 
+for (const operation of ['create','resume','edit','replace-paused','replace-disarmed','replace-active']) test(`upgrade checks a same-turn goal ${operation} during first save`,async t=>{
+  const replaced=operation.startsWith('replace-');
+  const next={id:'g-io',phase:'active',activation:'armed',revision:operation==='create'?1:2,roundsStarted:0,maxGoalRounds:8};
+  let changed=false;
+  const hooks={beforeLedgerWrite(data){
+    if(changed||!data.checkpoint?.rows.some(r=>r.id==='update-during-io'))return;
+    changed=true;h.goalsMap.set(peer.id,next);
+    if(replaced)peer.log.push({type:'goal/change',data:{operation:'clear'}});
+    peer.log.push({type:'goal/change',data:{operation:replaced?'create':operation,goal:next}});
+  }};
+  const h=await setup(t,{hooks});
+  const peer=h.register(makeAgent('update-during-io',{status:'running',onCancel(a){
+    h.goalsMap.set(a.id,{...h.goalsMap.get(a.id),activation:'disarmed'});
+  }}));
+  peer.log.push({type:'step/start',data:{turn:1,step:1}},{type:'user/message',surfaceOp:'append',data:ownerMsg('review')});
+  if(operation!=='create')h.goalsMap.set(peer.id,{...next,revision:1,id:replaced?'prior':next.id,
+    phase:operation==='replace-paused'?'paused':'active',activation:operation==='resume'||replaced&&operation!=='replace-active'?'disarmed':'armed'});
+  const batch=await h.queue([await h.pack('io-'+operation)]);
+  assert.equal((await h.settled(batch.id)).status,'completed');await h.current.settled();
+  assert.ok(changed);
+  if(replaced){assert.deepEqual(h.goalResumes,[]);return;}
+  assert.equal(h.goalsMap.get(peer.id).activation,'armed');
+  assert.deepEqual(h.goalResumes,[{sessionId:peer.id,goalId:next.id,revision:next.revision+1}]);
+});
+
+test('voluntary goal wait during checkpoint I/O is not an upgrade-owned disarm',async t=>{
+  let held=false;
+  const hooks={beforeLedgerWrite(data){
+    if(held||!JSON.stringify(data).includes('g-wait'))return;
+    held=true;
+    h.goalsMap.set(peer.id,{...h.goalsMap.get(peer.id),activation:'disarmed'});
+  }};
+  const h=await setup(t,{hooks});
+  const peer=h.register(makeAgent('wait-before-cancel',{status:'running'}));
+  peer.log.push({type:'step/start',data:{turn:1,step:1}},{type:'user/message',surfaceOp:'append',data:ownerMsg('review')});
+  h.goalsMap.set(peer.id,{id:'g-wait',phase:'active',activation:'armed',revision:1,roundsStarted:1,maxGoalRounds:5});
+  const batch=await h.queue([await h.pack('wait-race')]);
+  assert.equal((await h.settled(batch.id)).status,'completed');await h.current.settled();
+  assert.equal(held,true);assert.equal(h.goalsMap.get(peer.id).activation,'disarmed');
+  assert.equal(h.goalsMap.get(peer.id).revision,1);
+});
+
 test('P0-3: ordinary-turn disarmed /goal never swallows user explicit pause during stop; user new turn between parkAll #1 and #2 triggers takeover yield without re-cancelling', async t => {
   // Part A: ordinary user turn with armed goal -> hook disarms (rev 7) -> user explicitly pauses (rev 8) while slowPeer is still stopping
   {

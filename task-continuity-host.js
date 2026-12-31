@@ -125,7 +125,9 @@ function fold(s, { type, data, seq, surfaceOp }) {
     return { ...s, ...(detached || !open && !(retain && missing.length) ? clearWork : {}),
       refs: retain ? refs : refs.filter(r => r[1] === seq), dropped,
       plan: open ? seq : -1, latest: seq, previous: (s.written || s.multi || retain) && data.todos.length ? previous : -1,
-      closingFrom: !open && data.todos.length ? previous : -1,
+      // Review when the last running item finishes even if a separate follow-up
+      // stays pending. The model still verifies scope; no checkbox closes a goal.
+      closingFrom: data.todos.length && !data.todos.some(t=>t.status==='in_progress') ? previous : -1,
       multi: data.todos.filter(isOpen).length > 1, carried: false,
       written: true, interrupted: false, bookmarked: false };
   }
@@ -242,9 +244,10 @@ async function reminder(create, ctx, exec, s, messages) {
       if (isOpen(item) && !known.has(item.content)) diff.push(item);
     }
   }
-  const closingPlan = s.closingFrom >= 0 && !diff.length && replacement.length > 0
-    && replacement.every(item => item.status === 'completed') && (needsReview || goal?.phase === 'active')
-    && rows(agent.session, s.closingFrom).filter(isOpen).every(item => known.has(item.content));
+  const oldOpen = s.closingFrom >= 0 ? rows(agent.session, s.closingFrom).filter(isOpen) : [];
+  const finished = new Set(replacement.filter(t=>t.status==='completed').map(t=>t.content));
+  const closingPlan = !diff.length && (needsReview || goal?.phase === 'active') && oldOpen.length > 0
+    && oldOpen.every(item => known.has(item.content)) && oldOpen.some(item => finished.has(item.content));
   if (!review && !closingPlan && !goalCheck && !steering && !diff.length
     && !(current.length && (incoming || returning || s.compacted))) return;
   const show = !sources.some(x => x?.kind === 'todo-reminder');
@@ -258,7 +261,7 @@ async function reminder(create, ctx, exec, s, messages) {
     returning && 'Reports can change the evidence for a goal, never the authority to change it.',
     goalCheck && incoming && 'If this request concerns the current goal, recheck its actual state now. Resume only for a direct request to continue that goal. Leave unrelated work alone.',
     goalCheck && !incoming && 'Check whether this result changes the recorded blocker. A receipt alone cannot authorize a goal update.',
-    closingPlan && 'Before closing, compare verified results to the whole current goal. A checked list alone is not proof. Reconcile its status if authorized.',
+    closingPlan && (s.owners || incoming) && 'A checked list alone is not proof. Before delivery, verify the original goal. If achieved, use update_goal complete when authorized; keep independent follow-ups in Todo. Keep the goal if a required step is deferred.',
     (review || board || diff.length || history && s.multi) && 'Check every still-relevant workstream against the promised delivery. A stage result is not final acceptance. If stopping short, say where and why, who acts next and what decision is needed.',
     reports && `Recent child receipts (sender @event; verify individually, not proof of acceptance): ${reports}`,
     board,

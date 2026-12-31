@@ -40,11 +40,11 @@ $requiredCommunity = @()
 $bundles = @(
     @{
         Repo = 'dsh-harness-enhanced'
-        Version = '0.1.62'
-        Asset = 'local-dsh-harness-enhanced-0.1.62.tgz'
+        Version = '0.1.64'
+        Asset = 'local-dsh-harness-enhanced-0.1.64.tgz'
         Name = '@local/dsh-harness-enhanced'
-        ExpectedSize = 255164
-        ExpectedHash = '4e64f817090061581b27c119395b233d8ce53b8e81852e65ab2fffc2b9c7f0e6'
+        ExpectedSize = 262914
+        ExpectedHash = '7ec48646069617a3982a3422fe6c1e0425ab6f96a17bbfbc048f4d2dfdef110e'
     }
     @{
         Repo = 'dsh-toolbox-enhanced'
@@ -88,6 +88,7 @@ $stage = Join-Path $dshHome 'plugin-packages'
 $owner = 'Leo19990721'
 # Independently checked GitHub Release hashes for recent office media, not inferred from the profile.
 $knownReleases = @{
+    'local-dsh-harness-enhanced-0.1.62.tgz' = @(255164, '4e64f817090061581b27c119395b233d8ce53b8e81852e65ab2fffc2b9c7f0e6')
     'dsh-toolbox-ui-2.4.2.tgz' = @(1127714, '65b6eb7d3c19b6e42966144979468f9fcfd9aab893f0fdff0e43077b8d55f324')
     'local-dsh-harness-enhanced-0.1.35.tgz' = @(185492, 'c094ef5a557f0a1df01479305698a63dd99aa274814962ed19e855f674d7fe4c')
     'dsh-toolbox-enhanced-0.1.11.tgz' = @(39303, 'fc1a6e357f577c6f1cea38ae97a78aa8ae62a8318ddb23506dad29079397146c')

@@ -53,7 +53,7 @@ class DriverInput extends llm.LlmAdapter {
   }
 }
 
-async function host(t, { guarded = true } = {}) {
+async function host(t, { guarded = true, questions = false, continuity = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'dsh-goal-policy-'));
   const ctx = new cordis.Context();
   ctx.baseUrl = anchor;
@@ -85,9 +85,12 @@ async function host(t, { guarded = true } = {}) {
   await controller;
   assert.ok(ctx.sessionController, `native controller ${controller.state}; missing ${SessionController.inject.filter(key => !ctx.get(key)).join(', ')}`);
   await ctx.plugin(presets.default, { default: 'fixture' });
+  if(questions)await ctx.plugin((await native('dsh-user-questions')).default);
   await ctx.agentPresets.register({ id: 'fixture', plugins: [
     { id: 'tool-goal', name: guarded ? policyUrl : '@deepseek-ai/dsh-tool-goal', config },
     ...entries('@deepseek-ai/dsh-command-goal'),
+    ...(questions?[{id:'ask',name:'@deepseek-ai/dsh-tool-ask-user',config:{mode:'legacy'}}]:[]),
+    ...(continuity?[{id:'todo',name:'@deepseek-ai/dsh-tool-todo',config:{allowParallelInProgress:true}}]:[]),
   ] });
   await ctx.agentPresets.register({ id: 'ptc', plugins: [
     { id: 'tool-goal', name: policyUrl, config },
@@ -97,6 +100,7 @@ async function host(t, { guarded = true } = {}) {
   const off = ctx.llm.registerAdapter(['fixture'], adapter);
   ctx.effect(() => off);
   if (guarded) await ctx.plugin(awareness);
+  if (continuity) await ctx.plugin(await import('../../task-continuity-host.js'));
   await ctx.plugin(loop.default, modern ? {} : { agents: [] });
   const workspace = await ctx.workspaceRegistry.create(root, 'Isolated goal policy');
   function create(preset = 'fixture') {
@@ -114,6 +118,98 @@ async function host(t, { guarded = true } = {}) {
 }
 
 const events = (agent, type) => agent.session.snapshotEvents().filter(event => event.type === type);
+
+const mark=(g,extra={})=>['goal_checkpoint',{goal_id:g.id,revision:g.revision,verified:'Unit checks passed',next:'Validate input',...extra}];
+const lastResult=a=>JSON.parse(events(a,'tool/result').at(-1).data.message.content[0].text);
+async function goalContext(h,a){
+  const context={scope:a,agent:a,signal:h.signal};
+  if(modern)context.toolStep=(await native('dsh-tools/pipeline')).ToolStep.capture(h.ctx.tools,a);
+  else context.toolSet=await h.ctx.tools.resolve({agent:a,modelSelection:a.model.current(),signal:h.signal});
+  try {return (await h.ctx.systemPrompt.assemble(context)).contexts.find(r=>r.name==='harness-enhanced:goal-awareness')?.text??'';}
+  finally {context.toolSet?.dispose();}
+}
+
+test('first automatic round can wait for owner input, survive handoffs, then resume and close exactly once', {timeout:10000},async t=>{
+  const h=await host(t), {ctx,adapter}=h;
+  await ctx.plugin(goalDriver);
+  const a=await h.create();
+  assert.ok(ctx.tools.get('goal_checkpoint',a));
+  const asked=Promise.withResolvers();
+  adapter.next.set(a.id,()=>{
+    const g=ctx.goals.get(a);
+    assert.equal(g.roundsStarted,1);
+    adapter.next.set(a.id,()=>{asked.resolve();});
+    return mark(g,{wait_for:'Provide the workbook'});
+  });
+  const first=ctx.goals.create(a,{objective:'Check totals',maxGoalRounds:4});
+  await asked.promise;await a.whenIdle();await ctx.sessions.flush(a.session);
+  assert.equal(lastResult(a).ok,true,JSON.stringify(lastResult(a)));
+  const held=ctx.goals.get(a);
+  assert.deepEqual([held.phase,held.activation,held.revision,held.roundsStarted],['active','disarmed',first.revision,1]);
+  assert.match(await goalContext(h,a),/Provide the workbook/);
+  for(const kind of ['plugin:harness-restart','subagent-settled']){
+    a.followup(llm.createUserMessage({source:{kind,senderSessionId:'child'},content:text('receipt')}));
+    await a.whenIdle();assert.deepEqual(ctx.goals.get(a),held);
+  }
+  assert.deepEqual(events(a,'goal/change').map(e=>e.data.operation),['create']);
+  const finished=Promise.withResolvers();
+  adapter.next.set(a.id,()=>{
+    adapter.next.set(a.id,()=>{adapter.next.set(a.id,()=>{
+      const g=ctx.goals.get(a);assert.equal(g.roundsStarted,2);return ['update_goal',action('complete',g)];
+    });});
+    return ['update_goal',action('resume',held)];
+  });
+  ctx.on('goal/changed',({agent,change})=>{if(agent===a&&change.operation==='complete')finished.resolve()});
+  await h.send(a,randomUUID(),'Workbook ready; continue checking totals');
+  await finished.promise;await a.whenIdle();
+  assert.deepEqual(events(a,'goal/change').map(e=>e.data.operation),['create','resume','complete']);
+  assert.equal(await goalContext(h,a),'');
+});
+
+test('checkpoint replay follows the exact commissioned goal, not peers, stale references or a replacement',async t=>{
+  const h=await host(t),a=await h.create(),{goals}=h.ctx;
+  const call=async(tool,id=randomUUID())=>{h.adapter.next.set(a.id,()=>tool);await h.send(a,id,'Continue commissioned checks');await a.whenIdle();return lastResult(a)};
+  const {goal:g}=await call(['create_goal',{objective:'Check installation'}]);
+  assert.equal((await call(mark(g))).ok,true);
+  assert.match(await goalContext(h,a),/Unit checks passed/);
+  assert.equal((await call(mark(g,{wait_for:'Fake'}),'local-op:'+randomUUID())).ok,false);
+  assert.equal((await call(mark(g,{revision:g.revision+1,wait_for:'Fake'}))).ok,false);
+  assert.equal(goals.get(a).activation,'armed');
+  const {goal:edited}=await call(['update_goal',action('edit',g,{objective:'Revised check'})]);
+  const revised=await goalContext(h,a);assert.match(revised,/Revised check/);assert.doesNotMatch(revised,/Unit checks passed/);
+  assert.match(revised,/requestSeq/);
+  goals.pause(a,edited);assert.equal((await call(mark(goals.get(a)))).ok,false);
+  assert.equal(goals.get(a).phase,'paused');
+  goals.clear(a,goals.get(a));goals.create(a,{objective:'Independent work'});
+  assert.doesNotMatch(await goalContext(h,a),/Unit checks passed|Revised check|requestSeq/);
+});
+
+test('native legacy answer during restart is cross-linked, never impersonated as an owner message',async t=>{
+  const h=await host(t,{questions:true}),a=await h.create();
+  const goal=h.ctx.goals.create(a,{objective:'Reconcile scope'});
+  h.ctx.on('user-questions/request',async()=>({answers:[{id:'scope',selected:['both']}]}),{global:true,prepend:true});
+  h.adapter.next.set(a.id,()=>['ask_user_question',{questions:[{id:'scope',question:'Which?',options:[{label:'one'},{label:'both'}]}]}]);
+  a.followup(llm.createUserMessage({source:{kind:'plugin:harness-restart'},content:text('handoff')}));
+  await a.whenIdle();
+  const context=await goalContext(h,a);
+  assert.match(context,/"options":\[2\]/);assert.doesNotMatch(context,/Which\?|both/);
+  assert.deepEqual(h.ctx.goals.get(a),goal);
+  assert.equal(events(a,'user/message').some(e=>e.data.source.kind==='user'),false);
+});
+
+test('installed PTC checkpoint obeys the same binding restrictions as native',async t=>{
+  if(!modern)return t.skip();
+  const h=await host(t),a=await h.create('ptc');
+  const g=h.ctx.goals.create(a,{objective:'PTC check'});
+  async function send(){
+    h.adapter.next.set(a.id,()=>['run_code',{code:`console.log(JSON.stringify(await tools.goal_checkpoint(${JSON.stringify(mark(g)[1])})))`,description:'Track progress'}]);
+    await h.send(a,randomUUID(),'Review progress');await a.whenIdle();
+    return events(a,'tool/result').at(-1).data.message.content[0].text;
+  }
+  assert.match(await send(),/"ok"\s*:\s*true/);assert.match(await goalContext(h,a),/Unit checks passed/);
+  const allow=a.ctx.tools.restrict({deny:['update_goal']});
+  try{assert.match(await send(),/"ok"\s*:\s*false/)}finally{allow()}
+});
 
 test('upgrade handoff survives native goal rejection after cancellation of an owner turn', { timeout: 15_000 }, async t => {
   const h = await host(t);
@@ -342,6 +438,93 @@ test('installed Native: local steering cannot change goals; direct mixed input c
   }
 });
 
+test('blocked original delivery with an independent pending follow-up gets one in-turn review; completion frees the slot',async t=>{
+  const h=await host(t,{continuity:true}),a=await h.create(),{goals}=h.ctx;
+  const g=goals.create(a,{objective:'Verify two installations'});
+  goals.block(a,g,{code:'model-reported',message:'Further sidebar checks deferred'});
+  const plan=status=>['todo_write',{todos:[{content:'Verify two installations',status},{content:'Sidebar check',status:'pending'}]}];
+  let reviews=0;
+  h.adapter.next.set(a.id,()=>{
+    h.adapter.next.set(a.id,()=>{
+      h.adapter.next.set(a.id,req=>{
+        reviews=req.messages.filter(m=>m.content?.some?.(b=>b.text?.includes('A checked list alone is not proof'))).length;
+        if(reviews!==1)return;
+        h.adapter.next.set(a.id,()=>['update_goal',action('complete',lastResult(a).goal)]);
+        return ['get_goal',{}];
+      });return plan('completed');
+    });return plan('in_progress');
+  });
+  await h.send(a,randomUUID(),'Both installation checks passed. The separate sidebar check remains deferred.');await a.whenIdle();
+  assert.equal(reviews,1);assert.equal(events(a,'turn/start').length,1);
+  assert.deepEqual(events(a,'goal/change').map(e=>e.data.operation),['create','block','complete']);
+  assert.equal(events(a,'todo/write').at(-1).data.todos[1].status,'pending');
+  assert.equal(await goalContext(h,a),'');
+  h.adapter.next.set(a.id,()=>['create_goal',{objective:'Next commission'}]);
+  await h.send(a,randomUUID(),'Start a new ongoing assignment');await a.whenIdle();
+  assert.equal(goals.get(a).objective,'Next commission');
+});
+
+test('owner cancellation clears the exact read goal, never reports success or re-arms; the next goal can start',async t=>{
+  const h=await host(t),{goals}=h.ctx;
+  for(const preset of ['fixture','ptc']){
+    const a=await h.create(preset),request='取消这个目标。';
+    const g=goals.create(a,{objective:'Original outcome'});
+    const held=goals.block(a,g,{code:'model-reported',message:'waiting'});
+    const args={goal_id:g.id,revision:held.revision,request};
+    if(preset==='ptc')h.adapter.next.set(a.id,()=>['run_code',{description:'Clear cancelled goal',code:`await tools.get_goal({}); console.log(JSON.stringify(await tools.clear_goal(${JSON.stringify(args)})))`}]);
+    else h.adapter.next.set(a.id,()=>{h.adapter.next.set(a.id,()=>['clear_goal',args]);return ['get_goal',{}]});
+    await h.send(a,randomUUID(),request);await a.whenIdle();
+    assert.equal(goals.get(a),undefined,`${preset}: ${JSON.stringify(events(a,'tool/result').at(-1).data.message.content)}`);
+    assert.deepEqual(events(a,'goal/change').map(e=>e.data.operation),['create','block','clear']);
+    assert.equal(await goalContext(h,a),'');
+    assert.notEqual(goals.create(a,{objective:'New work'}).id,g.id);
+  }
+});
+
+test('clear removes an active goal, but cannot consume a new goal or a subsequent owner correction',async t=>{
+  const h=await host(t),a=await h.create(),{goals}=h.ctx;
+  const request='Clear the current goal.',g=goals.create(a,{objective:'Old commission'});
+  const call=['clear_goal',{goal_id:g.id,revision:g.revision,request}];
+  const ask=async()=>{await h.send(a,randomUUID(),request);await a.whenIdle()};
+  h.adapter.next.set(a.id,()=>{
+    h.adapter.next.set(a.id,async()=>{await h.send(a,randomUUID(),'Keep the goal instead');h.adapter.next.set(a.id,()=>call);});
+    return ['get_goal',{}];
+  });
+  await ask();assert.deepEqual(goals.get(a),g);
+  assert.ok(events(a,'tool/result').some(e=>e.data.message.content[0]?.text?.includes('"ok":false')));
+  h.adapter.next.set(a.id,()=>{h.adapter.next.set(a.id,()=>call);return ['get_goal',{}]});
+  await ask();assert.equal(goals.get(a),undefined);
+  const fresh=goals.create(a,{objective:'Replacement'});
+  h.adapter.next.set(a.id,()=>{h.adapter.next.set(a.id,()=>call);return ['get_goal',{}]});
+  await ask();assert.deepEqual(goals.get(a),fresh);assert.equal(lastResult(a).reason,'recheck_goal');
+});
+
+test('no cancellation inferred from an unrelated turn, quoted request, stale read, receipt or denied native tool',async t=>{
+  const h=await host(t),a=await h.create(),{goals}=h.ctx;
+  const g=goals.create(a,{objective:'Keep this goal'}),request='取消这项目标';
+  const clear=['clear_goal',{goal_id:g.id,revision:g.revision,request}];
+  async function attempt(message,{id=randomUUID(),read=true,call=clear}={}){
+    h.adapter.next.set(a.id,()=>{if(!read)return call;h.adapter.next.set(a.id,()=>call);return ['get_goal',{}]});
+    await h.send(a,id,message);await a.whenIdle();assert.deepEqual(goals.get(a),g);assert.equal(lastResult(a).ok,false);
+  }
+  await attempt('帮我看下一件事');await attempt('先等等，别重启');await attempt('> '+request+'\n这行什么意思？');
+  await attempt(`同事原话：\n${request}\n我不同意，保留原目标`);
+  await attempt('```\n'+request+'\n```');
+  for(const quote of [`> ${request}`,`「${request}」`,`‘${request}’`,`'${request}'`,'```\n'+request+'\n```'])await attempt(quote,{call:['clear_goal',{...clear[1],request:quote}]});
+  await attempt(request,{read:false});await attempt(request,{id:'local-op:'+randomUUID()});
+  await attempt(request,{call:['clear_goal',{...clear[1],revision:2}]});
+  const allow=a.ctx.tools.restrict({deny:['update_goal']});try{await attempt(request)}finally{allow()}
+  goals.pause(a,g);const paused=goals.get(a);
+  for(const message of ['暂时别动，等通知','不要取消这个目标']){
+    h.adapter.next.set(a.id,()=>{h.adapter.next.set(a.id,()=>['clear_goal',{...clear[1],request:message,revision:paused.revision}]);return ['get_goal',{}]});
+    await h.send(a,randomUUID(),message);await a.whenIdle();assert.deepEqual(goals.get(a),paused);
+    assert.equal(lastResult(a).reason,'paused_owner_control_only');
+  }
+  h.adapter.next.set(a.id,()=>{h.adapter.next.set(a.id,()=>['clear_goal',{...clear[1],revision:paused.revision}]);return ['get_goal',{}]});
+  a.followup(llm.createUserMessage({source:{kind:'agent-message',form:'relay',senderSessionId:'other'},content:text(request)}));
+  await a.whenIdle();assert.deepEqual(goals.get(a),paused);
+});
+
 test('a child report cannot change a blocked goal; a verified owner close skips redundant resume', async t => {
   const h = await host(t), target = await h.create(), { goals } = h.ctx;
   const original = goals.create(target, {objective:'Verify both installations'});
@@ -356,6 +539,8 @@ test('a child report cannot change a blocked goal; a verified owner close skips 
   await target.whenIdle();
   assert.equal(goals.get(target).phase,'complete');
   assert.deepEqual(events(target,'goal/change').map(e=>e.data.operation),['create','block','complete']);
+  assert.equal(await goalContext(h,target),'');
+  assert.notEqual(goals.create(target,{objective:'Next commission'}).id,original.id);
 });
 
 test('owner continuation of a blocked objective re-arms it without a second request', async t => {

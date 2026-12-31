@@ -55,10 +55,30 @@ try {
         if ($selection -notmatch 'mode: all-resident') { throw 'Missing prior toolbox settings' }
         [IO.File]::WriteAllText($patch, $selection)
         $before = [IO.File]::ReadAllText($manifest) | ConvertFrom-Json
+        # Derive the expected upgrade from the actual two kits, independently of the installer.
+        $changed = @{}
+        $restore = @{}
+        foreach ($archive in Get-ChildItem -LiteralPath "$PreviousKit\bundles" -Filter '*.tgz') {
+            $old = (& tar.exe -xOzf $archive.FullName package/package.json | Out-String) | ConvertFrom-Json
+            if ($LASTEXITCODE -or -not $old.name) { throw "Invalid prior bundle: $archive" }
+            $nextArchive = @(Get-ChildItem -LiteralPath "$Kit\bundles" -Filter '*.tgz' | Where-Object {
+                ($_.Name -replace '-[0-9.]+\.tgz$','') -ceq ($archive.Name -replace '-[0-9.]+\.tgz$','')
+            })
+            if ($nextArchive.Count -ne 1) { throw "Missing or duplicate replacement for $($old.name)" }
+            if ($nextArchive[0].Name -ceq $archive.Name) {
+                if ((Get-FileHash -LiteralPath $archive.FullName).Hash -cne (Get-FileHash -LiteralPath $nextArchive[0].FullName).Hash) { throw "Repacked archive: $archive" }
+                continue
+            }
+            if ((Get-FileHash -LiteralPath $archive.FullName).Hash -cne (Get-FileHash -LiteralPath "$Kit\recovery\$($archive.Name)").Hash) { throw "Missing or changed recovery archive: $archive" }
+            $changed[$old.name] = Join-Path "$root\plugin-packages" $nextArchive[0].Name
+            $restore[$old.name] = $archive
+        }
+        if (-not $changed.Count) { throw 'Expected distinct kits for upgrade validation' }
         $stamp = Snapshot
         $output = @(& "$Kit\install-plugins.ps1" -PlanOnline -DesktopInstallDir $DesktopInstallDir)
         $plan = ($output | Where-Object { $_ -like 'OFFICE_PLAN=*' }).Substring(12) | ConvertFrom-Json
-        if ($LASTEXITCODE -or $plan.paths.Count -ne 1 -or (Split-Path $plan.paths[0] -Leaf) -cne 'dsh-toolbox-ui-2.4.3.tgz' -or (Snapshot) -cne $stamp) { throw 'Unexpected r1 upgrade plan' }
+        if ($LASTEXITCODE -or $plan.paths.Count -ne $changed.Count -or (Compare-Object @($changed.Values) $plan.paths) -or
+            $plan.enabled -ne $false -or $plan.blockedBy.Count -or $plan.repair.Count -or $plan.preserved.Count -or (Snapshot) -cne $stamp) { throw "Unexpected upgrade plan: $output" }
     } elseif ($Upgrade) {
         $stage = Join-Path $root 'plugin-packages'
         [void][IO.Directory]::CreateDirectory($stage)
@@ -94,10 +114,10 @@ try {
     $config = [IO.File]::ReadAllText($patch)
     if ($PreviousKit) {
         foreach ($dep in $before.dependencies.PSObject.Properties) {
-            if ($dep.Name -ne 'dsh-toolbox-ui' -and $doc.dependencies.($dep.Name) -cne $dep.Value) { throw "Unrelated dependency changed: $($dep.Name)" }
+            if (-not $changed.ContainsKey($dep.Name) -and $doc.dependencies.($dep.Name) -cne $dep.Value) { throw "Unrelated dependency changed: $($dep.Name)" }
         }
         if ((Compare-Object $before.dsh.profile.bundles $doc.dsh.profile.bundles) -or $config -cne $selection) { throw 'Prior choices changed' }
-        Write-Host 'PASS: r1 -> r2 changes only Toolbox UI, original selection and patch retained'
+        Write-Host "PASS: upgrade changes only $($changed.Keys -join ', '), recovery archives, original selection and patch retained"
     } elseif ($Upgrade) {
         if ($config -cne $selection) { throw 'Toolbox user selection changed' }
     } elseif ($config -notmatch 'mode: recommended' -or $config -notmatch 'knowledge: resident') { throw 'Toolbox defaults missing' }
@@ -108,6 +128,28 @@ try {
     & "$Kit\update-office-models.ps1" -DesktopInstallDir $DesktopInstallDir -Check
     if ($LASTEXITCODE -or [IO.File]::ReadAllText($patch) -notmatch 'hiddenModels') { throw 'Model patch missing' }
     Write-Host "PASS: native CLI (upgrade=$Upgrade), tool loading, aligned rerun, model visibility"
+    if ($PreviousKit) {
+        # Roll back just the changed packages in the disposable profile. Retain post-upgrade edits.
+        $edited = (Get-FileHash -LiteralPath $patch).Hash
+        foreach ($name in $restore.Keys) {
+            $archive = $restore[$name]
+            $file = Join-Path "$root\plugin-packages" $archive.Name
+            if ($env:DSH_HOME -cne $root -or $env:DSH_PROFILE_DIR -cne $dir) { throw 'Fixture escaped' }
+            [IO.File]::Copy("$Kit\recovery\$($archive.Name)", $file, $true)
+            if ((Get-FileHash -LiteralPath $file).Hash -cne (Get-FileHash -LiteralPath $archive.FullName).Hash) { throw 'Rollback archive mismatch' }
+            & "$DesktopInstallDir\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add --ignore-scripts $file
+            if ($LASTEXITCODE) { throw "Native rollback failed: $name" }
+            $pkg = [IO.File]::ReadAllText("$dir\node_modules\$name\package.json") | ConvertFrom-Json
+            if ($pkg.name -cne $name -or -not $archive.Name.EndsWith("-$($pkg.version).tgz")) { throw "Wrong restored version: $name" }
+            Write-Host "PASS: native rollback to $name@$($pkg.version)"
+        }
+        $restored = [IO.File]::ReadAllText($manifest) | ConvertFrom-Json
+        foreach ($dep in $before.dependencies.PSObject.Properties) {
+            if ($restored.dependencies.($dep.Name) -cne $dep.Value) { throw "Rollback dependency mismatch: $($dep.Name)" }
+        }
+        if ((Compare-Object $before.dsh.profile.bundles $restored.dsh.profile.bundles) -or (Get-FileHash -LiteralPath $patch).Hash -cne $edited) { throw 'Rollback changed user selections' }
+        Write-Host 'PASS: rollback retained prior dependencies, selection and subsequent settings'
+    }
     if ($LiveBrowser) {
         & "$Kit\setup-playwright-office.ps1" -DesktopInstallDir $DesktopInstallDir
         if ($LASTEXITCODE) { throw 'Browser setup failed' }

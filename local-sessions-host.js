@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isReportTurn } from './safe-idle-upgrade-runtime.js';
 import { isForeignSource, localCollaborationRequestId } from './turn-source.js';
+import { isOfficeProfile } from './profile-policy.js';
 
 export const name = 'harness-enhanced-local-sessions';
 
@@ -365,6 +366,7 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
     ? options.unknownLedgerTtlMs
     : DEFAULT_UNKNOWN_LEDGER_TTL_MS;
   const nowFn = typeof options.now === 'function' ? options.now : () => Date.now();
+  const office = isOfficeProfile(get('profileContext')?.dir);
 
   function ledger() {
     const profileDir = options.profileDir ?? get('profileContext')?.dir;
@@ -408,9 +410,11 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
       if (isUpgradeReceiptTurn(agent.session) || (rootAgent !== agent && isUpgradeReceiptTurn(rootAgent.session))) {
         fail('UPGRADE_RECEIPT_TURN_FORBIDDEN', 'Mutating local session tools are forbidden during a safe-idle-upgrade receipt turn.');
       }
-      if (findForeignTurnSource(agent.session) || (rootAgent !== agent && findForeignTurnSource(rootAgent.session))) {
-        fail('FOREIGN_SOURCE_FORBIDDEN', 'Mutating local session tools are forbidden when a non-owner principal is present in the current turn.');
-      }
+    }
+    if ((requireRoot || office) && (findForeignTurnSource(agent.session) || (rootAgent !== agent && findForeignTurnSource(rootAgent.session)))) {
+      fail('FOREIGN_SOURCE_FORBIDDEN', 'Local session access is forbidden when a non-owner principal is present in the current turn.');
+    }
+    if (requireRoot) {
       const automatedKind = findAutomatedTurnSource(agent.session, { allowGoal })
         ?? (rootAgent !== agent ? findAutomatedTurnSource(rootAgent.session, { allowGoal }) : undefined);
       if (automatedKind) {
@@ -423,6 +427,31 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
 
   function mainDirectory(ws) {
     return ws.path ?? get('workspaceRegistry')?.environments?.mainDirectory(ws.defaultEnvironmentId) ?? '';
+  }
+
+  // Directory names and child cwd are display hints, not workspace authority.
+  // Recheck registration after asynchronous reads and immediately before writes.
+  function officeWorkspace(caller, workspaceId, sessionId, listing = false) {
+    if (!office) return;
+    const registry = get('workspaceRegistry');
+    const workspaces = registry?.list?.() ?? [];
+    const contains = (ws, id) => Array.isArray(ws.sessionIds) && ws.sessionIds.includes(id);
+    const roots = workspaces.filter(ws => contains(ws, caller.callerRootId));
+    const ws = roots[0];
+    if (roots.length !== 1 || !ws.id || (workspaceId !== undefined && workspaceId !== ws.id)
+        || (caller.isSubagent && caller.agent === caller.rootAgent)
+        || registry.archivedSessionIds?.includes(caller.callerRootId)
+        || get('agents').get(caller.callerRootId) !== caller.rootAgent
+        || get('agents').get(caller.agent.id) !== caller.agent
+        || (sessionId && (!contains(ws, sessionId) || registry.archivedSessionIds?.includes(sessionId)))
+        || workspaces.some(other => other !== ws && (contains(other, caller.agent.id) || (sessionId && contains(other, sessionId))))) {
+      fail('WORKSPACE_SCOPE_DENIED', 'Office session tools require the current registered workspace. Open the target workspace to work there.');
+    }
+    if (!listing) return ws;
+    // Malformed or migrating registrations must not surface another workspace's
+    // title in a count or list, even though a direct read would already fail.
+    const others = new Set(workspaces.filter(other => other !== ws).flatMap(other => other.sessionIds ?? []));
+    return { ...ws, sessionIds: ws.sessionIds.filter(id => !others.has(id)) };
   }
 
   function findCallerWorkspaceId(workspaces, caller) {
@@ -487,6 +516,7 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
     signal,
     summaryById,
   }) {
+    officeWorkspace(caller, workspaceId, sessionId);
     if (forbidSelf && (sessionId === caller.agent.id || sessionId === caller.callerRootId)) {
       fail('SELF_SESSION_FORBIDDEN', `Cannot target the current session or its root session ("${sessionId}").`);
     }
@@ -496,7 +526,7 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
     }
 
     const workspaceRegistry = get('workspaceRegistry');
-    const workspace = typeof workspaceRegistry?.get === 'function' ? workspaceRegistry.get(workspaceId) : undefined;
+    const workspace = officeWorkspace(caller, workspaceId, sessionId) ?? workspaceRegistry?.get?.(workspaceId);
     if (!workspace) {
       fail('WORKSPACE_NOT_FOUND', `Workspace "${workspaceId}" was not found.`);
     }
@@ -543,6 +573,7 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
   }
 
   async function runIdempotentMutation({
+    caller,
     toolName,
     workspaceId,
     sessionId,
@@ -551,11 +582,13 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
     preflight,
     dispatch,
   }) {
+    officeWorkspace(caller, workspaceId, sessionId);
     const store = ledger();
     const fingerprint = computeFingerprint(toolName, workspaceId, sessionId, payload);
     const existing = store.get(operationId);
 
     if (existing) {
+      officeWorkspace(caller, existing.workspaceId, existing.sessionId);
       if (existing.fingerprint !== fingerprint) {
         fail('OPERATION_ID_CONFLICT', `operationId "${operationId}" was already used with different parameters.`);
       }
@@ -596,6 +629,7 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
 
     try {
       const prepared = await preflight();
+      officeWorkspace(caller, workspaceId, sessionId);
       entry.dispatched = true;
       const result = await dispatch(prepared);
       entry.status = 'completed';
@@ -615,13 +649,14 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
     }
   }
 
-  async function fetchSummariesMap(signal) {
+  async function fetchSummariesMap(signal, workspace) {
     const controller = get('sessionController');
     const summaryById = new Map();
+    const allowed = workspace && new Set(workspace.sessionIds);
     if (typeof controller?.list === 'function') {
       const listed = await controller.list({}, signal);
       for (const item of listed?.items ?? []) {
-        if (item?.sessionId) summaryById.set(item.sessionId, item);
+        if (item?.sessionId && (!allowed || allowed.has(item.sessionId))) summaryById.set(item.sessionId, item);
       }
     }
     return summaryById;
@@ -648,9 +683,11 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
     const caller = resolveCaller(exec);
     const signal = activeSignalOf(exec);
     const workspaceRegistry = get('workspaceRegistry');
-    const workspaces = typeof workspaceRegistry?.list === 'function' ? workspaceRegistry.list() : [];
+    const allowed = officeWorkspace(caller, workspaceId, undefined, true);
+    const summaryById = await fetchSummariesMap(signal, allowed);
+    const current = officeWorkspace(caller, allowed?.id, undefined, true);
+    const workspaces = current ? [current] : workspaceRegistry?.list?.() ?? [];
     const archivedSet = new Set(workspaceRegistry?.archivedSessionIds ?? []);
-    const summaryById = await fetchSummariesMap(signal);
     const callerWorkspaceId = findCallerWorkspaceId(workspaces, caller);
 
     if (workspaceId === undefined) {
@@ -678,7 +715,7 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
       };
     }
 
-    const ws = typeof workspaceRegistry?.get === 'function' ? workspaceRegistry.get(workspaceId) : undefined;
+    const ws = current ?? workspaceRegistry?.get?.(workspaceId);
     if (!ws) fail('WORKSPACE_NOT_FOUND', `Workspace "${workspaceId}" was not found.`);
 
     const agents = get('agents');
@@ -736,6 +773,7 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
     const signal = activeSignalOf(exec);
     await validateTargetRootSession({ workspaceId, sessionId, caller, forbidSelf: false, signal });
 
+    officeWorkspace(caller, workspaceId, sessionId);
     const controller = get('sessionController');
     const pageReq = {
       address: { kind: 'session', sessionId },
@@ -746,6 +784,7 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
       controller.events(pageReq, signal),
       controller.state({ sessionId }, signal),
     ]);
+    officeWorkspace(caller, workspaceId, sessionId);
 
     const rawRecords = Array.isArray(page?.records) ? page.records : [];
     // Work backwards: large discarded tool payloads never need to be stringified.
@@ -789,10 +828,11 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
     const caller = resolveCaller(exec, { requireRoot: true });
     const signal = activeSignalOf(exec);
     const workspaceRegistry = get('workspaceRegistry');
-    const workspace = typeof workspaceRegistry?.get === 'function' ? workspaceRegistry.get(workspaceId) : undefined;
+    const workspace = officeWorkspace(caller, workspaceId) ?? workspaceRegistry?.get?.(workspaceId);
     if (!workspace) fail('WORKSPACE_NOT_FOUND', `Workspace "${workspaceId}" was not found.`);
 
     return runIdempotentMutation({
+      caller,
       toolName: 'local_create_session',
       workspaceId,
       sessionId: null,
@@ -864,6 +904,7 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
     });
 
     return runIdempotentMutation({
+      caller,
       toolName: 'local_send_message',
       workspaceId,
       sessionId,
@@ -941,6 +982,7 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
     const waitRecordsBySession = new Map();
 
     async function snapshotAll(readSignal) {
+      for (const target of targets) officeWorkspace(caller, target.workspaceId, target.sessionId);
       const archivedBefore = new Set(get('workspaceRegistry')?.archivedSessionIds ?? []);
       const settled = await Promise.allSettled(
         targets.map(async target => {
@@ -1002,6 +1044,7 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
           ...(safeErrorCode(res.reason) ? { errorCode: safeErrorCode(res.reason) } : {}),
         };
       }));
+      for (const target of targets) officeWorkspace(caller, target.workspaceId, target.sessionId);
       return rows;
     }
 
@@ -1019,6 +1062,7 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
 
     const waiters = targets.map(target => Promise.resolve().then(async () => {
       try {
+        officeWorkspace(caller, target.workspaceId, target.sessionId);
         const value = await controller.wait({ sessionId: target.sessionId, timeoutMs }, waitSignal);
         if (Array.isArray(value?.output?.records)) {
           waitRecordsBySession.set(target.sessionId, value.output.records);
@@ -1105,6 +1149,7 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
     });
 
     return runIdempotentMutation({
+      caller,
       toolName: 'local_interrupt_session',
       workspaceId,
       sessionId,
@@ -1145,9 +1190,10 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
   async function executeGetOperation(rawArgs, exec) {
     assertOnlyKeys(rawArgs, ['operationId'], 'local_get_operation');
     const operationId = assertOperationId(rawArgs.operationId);
-    resolveCaller(exec);
+    const caller = resolveCaller(exec);
 
     const entry = ledger().get(operationId);
+    officeWorkspace(caller, entry?.workspaceId, entry?.sessionId);
     if (!entry) {
       return {
         operationId,
@@ -1177,11 +1223,11 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
   const tools = [
     {
       name: 'local_list_sessions',
-      description: `List local workspaces on this host, or list unarchived root sessions inside a specific workspace. ${UNTRUSTED_DATA_NOTICE}`,
+      description: `List ${office ? 'the current workspace only' : 'local workspaces on this host'}, or list unarchived root sessions inside a permitted workspace. ${UNTRUSTED_DATA_NOTICE}`,
       parameters: {
         type: 'object',
         properties: {
-          workspaceId: { type: 'string', description: 'Optional workspace ID. Omit to list all local workspaces; supply to list unarchived root sessions in that workspace.' },
+          workspaceId: { type: 'string', description: 'Optional workspace ID. Omit to list permitted workspaces; supply to list unarchived root sessions in that workspace.' },
           includeBlank: { type: 'boolean', description: 'Include blank sessions with no turns yet (default false).', default: false },
           offset: { type: 'integer', description: 'Pagination offset (>= 0, default 0).', default: 0 },
           limit: { type: 'integer', description: 'Maximum rows to return (1..100, default 30).', default: DEFAULT_LIST_LIMIT },
@@ -1313,6 +1359,9 @@ export function createLocalSessionsRuntime(ctx, options = {}) {
     },
   ];
 
+  if (office) {
+    for (const tool of tools) tool.description += ' Office: current workspace only, including subagent reads.';
+  }
   return {
     tools,
     ledger,

@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   boundRecordForBudget,
   createLocalSessionsRuntime,
@@ -228,6 +231,91 @@ function createHarness(options = {}) {
 
 const OP1 = 'op_test_000000000001';
 const OP2 = 'op_test_000000000002';
+
+async function officeHarness(t) {
+  const profileDir = await mkdtemp(join(tmpdir(), 'harness-scoped-'));
+  t.after(() => rm(profileDir, { recursive:true, force:true }));
+  await writeFile(join(profileDir, 'office-profile.json'), '{"office":true}');
+  const h = createHarness({ profileDir });
+  const root = h.addAgent(makeAgent('root',{sandboxMode:'danger-full-access'}));
+  const child = h.addAgent(makeAgent('child',{origin:'subagent', parentSession:root.id,cwd:'D:\\b'}));
+  const a = h.addWorkspace('A','D:\\a','A',['root','peer']);
+  const b = h.addWorkspace('B','D:\\b','B',['other']);
+  h.addAgent(makeAgent('peer',{status:'running'}));
+  h.addAgent(makeAgent('other',{status:'running'}));
+  return {...h,root,child,a,b};
+}
+test('office bounds all seven session tools to the live root workspace, including child reads and old receipts', async t => {
+  const {runtime,root,child,eventsBySession,prompts,cancels,creates}=await officeHarness(t);
+  const denied={code:'WORKSPACE_SCOPE_DENIED'};
+  const away={workspaceId:'B',sessionId:'other'}, here={workspaceId:'A',sessionId:'peer'};
+  eventsBySession.set('other',assert.fail);
+  runtime.ledger().set(OP1,{workspaceId:'B',sessionId:'other',result:{text:'private'}});
+  for(const agent of [root,child]) {
+    const exec={agent};
+    const result=await runtime.executeListSessions({},exec);
+    assert.equal(result.total,1);assert.equal(result.workspaces[0].workspaceId,'A');
+    assert.equal((await runtime.executeListSessions({workspaceId:'A'},exec)).total,2);
+    assert.equal((await runtime.executeReadSession(here,exec)).status,'running');
+    assert.equal((await runtime.executeWaitSessions({targets:[here],timeoutMs:0},exec)).targets[0].sessionId,'peer');
+    await assert.rejects(runtime.executeListSessions({workspaceId:'B'},exec),denied);
+    await assert.rejects(runtime.executeReadSession(away,exec),denied);
+    await assert.rejects(runtime.executeReadSession({...away,workspaceId:'A'},exec),denied);
+    await assert.rejects(runtime.executeWaitSessions({targets:[here,away],timeoutMs:0},exec),denied);
+    await assert.rejects(runtime.executeGetOperation({operationId:OP1},exec),denied);
+    const mutation = agent===root ? denied : {code:'ROOT_SESSION_REQUIRED'};
+    await assert.rejects(runtime.executeCreateSession({workspaceId:'B',operationId:OP2},exec),mutation);
+    await assert.rejects(runtime.executeSendMessage({...away,operationId:OP2,message:'test'},exec),mutation);
+    await assert.rejects(runtime.executeInterruptSession({...away,operationId:OP2},exec),mutation);
+  }
+  assert.deepEqual([prompts,cancels,creates],[[],[],[]]);
+  const sent=await runtime.executeSendMessage({...here,operationId:OP2,message:'test'},{agent:root});
+  assert.equal(sent.status,'accepted');
+  assert.equal((await runtime.executeGetOperation({operationId:OP2},{agent:root})).result.status,'accepted');
+});
+test('office excludes archived or ambiguous targets from discovery, history, waits, changes and receipts',async t=>{
+  const {runtime,root,child,b,archivedSessionIds,waitHandlers}=await officeHarness(t);
+  const denied={code:'WORKSPACE_SCOPE_DENIED'},here={workspaceId:'A',sessionId:'peer'};
+  runtime.ledger().set(OP1,{...here,result:{text:'private'}});
+  for(const list of [b.sessionIds,archivedSessionIds]) {
+    list.push(here.sessionId);
+    for(const agent of [root,child]) {
+      const [workspace]=(await runtime.executeListSessions({},{agent})).workspaces;
+      assert.equal(workspace.sessionCount,1);
+      assert.equal((await runtime.executeListSessions({workspaceId:'A'},{agent})).total,1);
+      await assert.rejects(runtime.executeGetOperation({operationId:OP1},{agent}),denied);
+      await assert.rejects(runtime.executeReadSession(here,{agent}),denied);
+      await assert.rejects(runtime.executeWaitSessions({targets:[here]},{agent}),denied);
+    }
+    await assert.rejects(runtime.executeSendMessage({...here,operationId:OP2,message:'test'},{agent:root}),denied);
+    list.pop();
+  }
+  waitHandlers.set('peer',()=>{archivedSessionIds.push('peer');return {reason:'idle'};});
+  await assert.rejects(runtime.executeWaitSessions({targets:[here]},{agent:child}),denied);
+  archivedSessionIds.push(root.id);
+  await assert.rejects(runtime.executeListSessions({},{agent:child}),denied);
+});
+test('office refuses ambiguous ownership, guest reads, and workspace changes while reading or awaiting approval',async t=>{
+  const {runtime,root,child,a,b,addAgent,prompts,eventsBySession}=await officeHarness(t);
+  const denied={code:'WORKSPACE_SCOPE_DENIED'},here={workspaceId:'A',sessionId:'peer'};
+  b.sessionIds.push(root.id);
+  await assert.rejects(runtime.executeListSessions({},{agent:child}),denied);
+  b.sessionIds.pop();a.sessionIds.shift();a.path=root.session.header.cwd;
+  await assert.rejects(runtime.executeListSessions({},{agent:root}),denied);
+  a.sessionIds.push(root.id);
+  root.session.append('turn/start',{});
+  root.session.append('user/message',{source:{kind:'user',principal:{kind:'guest'}}});
+  await assert.rejects(runtime.executeReadSession(here,{agent:child}),{code:'FOREIGN_SOURCE_FORBIDDEN'});
+  root.session.append('turn/end',{});
+  const move=()=>{a.sessionIds.splice(a.sessionIds.indexOf('peer'),1);b.sessionIds.push('peer');};
+  eventsBySession.set('peer',()=>{move();return {records:[{text:'do not return'}]};});
+  await assert.rejects(runtime.executeReadSession(here,{agent:child}),denied);
+  b.sessionIds.pop();a.sessionIds.push('peer','approver');
+  const agent=addAgent(makeAgent('approver',{approvalOutcome:()=>{move();return 'allowed-once'}}));
+  await assert.rejects(runtime.executeSendMessage({...here,operationId:OP1,message:'test'},{agent}),denied);
+  assert.equal(agent.approvalRequests.length,1); assert.equal(prompts.length,0);
+  assert.equal(runtime.ledger().has(OP1),false);
+});
 
 test('registers all 7 tools with strict schemas, untrusted-data notice, and JSON render', () => {
   const h = createHarness();

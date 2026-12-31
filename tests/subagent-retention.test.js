@@ -146,6 +146,17 @@ test('preview makes no changes, recycle gets the original, second pass is idempo
   rows[1].sizeBytes=bytes.length;
   assert.equal((await collectNow()).rewritten,0);
 });
+test('office archival remains byte-for-byte lossless beyond thirty days, even after an unmarked preview',async t=>{
+  const {child,collectNow,services,store}=await fixture(t);
+  services.profileContext={dir:store.root};
+  assert.equal((await collectNow({preview:true})).summarized,1);
+  await writeFile(join(store.root,'office-profile.json'),'{"office":true}');
+  const report=await collectNow();
+  assert.equal(report.rewritten,1);
+  assert.equal(report.summarized,0);
+  assert.equal(report.removedBlocks,0);
+  assert.deepEqual(unpack(await readFile(child.path)),unpack(child.bytes));
+});
 test('seven-day archive is lossless and a failed recycle leaves recoverable originals',async t=>{
   const {child,collectNow}=await fixture(t);
   const age=new Date(now-8*day); await utimes(child.path,age,age);

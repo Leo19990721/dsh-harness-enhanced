@@ -1,6 +1,7 @@
 // Run via tests/run-installed-routes.ps1. Only completions and adapter metadata are scripted.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { createRequire, registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -64,10 +65,15 @@ class Driver extends LlmAdapter {
   }
 }
 
-async function host(t, { allowedModels, deferPolicy = false } = {}) {
+async function host(t, { allowedModels, deferPolicy = false, office = false } = {}) {
   const root = join(tmpdir(), randomUUID());
   const ctx = new Context();
   ctx.baseUrl = anchor.href;
+  if (office) {
+    await mkdir(root);
+    await writeFile(join(root,'office-profile.json'),'{"office":true}');
+    ctx.provide('profileContext', {dir:root});
+  }
   let handle;
   t.after(async () => {
     try {
@@ -127,6 +133,17 @@ async function host(t, { allowedModels, deferPolicy = false } = {}) {
 
 const spec = name => ({ name, description: 'Check sum', prompt: 'Verify the sum.' });
 const assignment = owner => ({ owner, create: true, subject: 'Check sum', description: 'Verify the sum.' });
+test('Office: native authorization stays parent-only when disabled, and exact when manually selected',async t=>{
+  for(const allowedModels of [undefined,[current]]) {
+    const {ctx,call,expectRoute}=await host(t,{office:true,allowedModels});
+    assert.deepEqual(ctx.subagentModelSelection.allowedRoutes(),allowedModels);
+    assert.deepEqual(ctx.subagentModelSelection.defaultRoute(),blocked);
+    const denied=await call('subagent',{...spec('denied'),...alternate},true);
+    assert.match(JSON.stringify(denied),/not allowed|MODEL_ROUTE_NOT_ALLOWED/);
+    await call('subagent',{...spec('permitted'),...current});
+    expectRoute('permitted',current,'medium');
+  }
+});
 for (const tool of ['subagent', 'subagent_fork', 'team_assign']) {
   test(`Desktop ${manifest.version}: ${tool} uses the current parent model at High despite a stale default`, async t => {
     const { ctx, lead, call, expectRoute } = await host(t);

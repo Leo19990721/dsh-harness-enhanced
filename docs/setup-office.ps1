@@ -13,12 +13,12 @@ function Invoke-OfficeSteps {
     $preserved = @()
     $steps = @(
         @{ Name = '办公插件'; File = 'install-plugins.ps1'; Options = @('-Profile', 'office', '-Install', '-DesktopInstallDir', $desktop) },
-        @{ Name = '模型清单'; File = 'update-office-models.ps1'; Options = @('-DesktopInstallDir', $desktop) },
         @{ Name = '隔离浏览器'; File = 'setup-playwright-office.ps1'; Options = @('-DesktopInstallDir', $desktop) },
         @{ Name = '办公规则'; File = 'update-office-rules.ps1'; Options = @() }
+        @{ Name = '文件和启用状态自检'; File = 'check-office.ps1'; Options = @('-DesktopInstallDir', $desktop) }
     )
     foreach ($step in $steps) {
-        # Each step checks its own prerequisites, including the model visibility provider.
+        # Each step checks its own prerequisites. Leave the model catalog to its owner.
         Assert-DesktopClosed
         $options = $step.Options
         $file = Join-Path $PSScriptRoot $step.File

@@ -1,3 +1,7 @@
+import { isDeepStrictEqual } from 'node:util';
+import legacyOfficeModels from './docs/office-models.json' with { type: 'json' };
+import { isOfficeProfile } from './profile-policy.js';
+
 export const name = 'harness-enhanced-model-visibility';
 export const inject = ['llm'];
 
@@ -126,7 +130,12 @@ function notifyProvidersUpdated(ctx, providerIds) {
 
 export function apply(ctx, config = {}) {
   const setup = () => {
-    const hiddenMap = normalizeHiddenModels(readHiddenModelsConfig(config));
+    const configured = unwrapVolatile(readHiddenModelsConfig(config));
+    // listModels is global. It cannot prove a model isn't the default, selected
+    // in a cold session, or the user's only choice. Retire only the exact old
+    // office template, never a customized denylist or the provider's own filter.
+    if (isOfficeProfile(ctx.get?.('profileContext')?.dir) && isDeepStrictEqual(configured, legacyOfficeModels)) return;
+    const hiddenMap = normalizeHiddenModels(configured);
     if (hiddenMap.size === 0) return undefined;
 
     const llm = ctx?.get?.('llm') ?? ctx?.llm;

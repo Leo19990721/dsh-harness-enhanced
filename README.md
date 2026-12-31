@@ -86,26 +86,29 @@ Codex 同路由摘要沿用仍可用的推理档位，并在纯新增工具历�
 
 > 请按 https://raw.githubusercontent.com/Leo19990721/dsh-harness-enhanced/main/docs/office-setup.md 帮我安装或更新本机办公版并验收，保留账号、个人设置和权限，不升级主程序。
 
-首次安装时，助手从[办公安装手册](docs/office-setup.md)获取当前办公包和校验文件，核对、解压后发回本机链接。先打开文件夹，保存工作，从托盘退出 Desktop，再双击 `setup-office.cmd`。完成后重开 Desktop，回到原会话继续验收。包内含六个插件和旧版回退介质，间接依赖和浏览器工具仍可能需要联网。
+首次安装时，助手从[办公安装手册](docs/office-setup.md)获取当前办公包和校验文件，核对、解压后发回本机链接。先打开文件夹，保存工作，从托盘退出 Desktop，再双击 `setup-office.cmd`。完成后重开 Desktop，回到原会话继续验收。包内含七个插件和旧版回退介质，间接依赖和浏览器工具仍可能需要联网。旧版若内置增强压缩，先验收独立组件再升级主包。
 
-已有办公环境优先[在线增量更新](docs/office-update.md)，无需重新安装。模型菜单只按服务商隐藏指定旧 ID，新模型随本机目录出现。若有手选、停用或定制，保留并提示。模型默认值、内网服务和子任务权限不改。
+已有办公环境优先[在线增量更新](docs/office-update.md)。首次切入办公策略须在升级前写入标记，结清批次后正常重开 Desktop 确认生效。只安装单独的主包并不会自动切换到办公模式。
+
+### 办公模式（0.1.65 起）
+
+办公版沿用同一套插件。`set-office-policy.ps1` 只为当前 Desktop 配置目录创建 `office-profile.json`（`{"office":true}`）；按标记启用保护，不从用户名、电脑名、工作区或模型名猜测。首次安装在加载插件前完成；在线迁移先检查并写入，再提交已核验的升级计划。标记不代替用户授权，也不会改动账号或沙箱。已有部门规则、上级策略及个人设置保留；有冲突逐项报告。
+
+- 主包的本地会话工具限当前工作区，子代理选模沿用原生授权。历史维护仅做无损整理，用户另行启用的到期策略另计。模型目录不再套用历次办公安装器写入的固定模板；精确匹配旧模板时保留文件原文，其他显式定制仍有效。`docs/office-models.json` 是旧模板识别基线，不是新装默认值。
+- 通过市场原生策略关闭使用统计和赞助；不改公共目录与正常检索。该策略只影响本机 DSH 主目录下使用同一市场策略的配置，不控制第三方备份。单位另有策略时优先遵守，不改已有策略文件。订阅、桌控和工具箱边界见[安装手册](docs/office-setup.md)。
+- 下文其他章节若描述通用默认值，以这里的办公差异为准。回退到旧版插件会丢失旧版不认识的保护；恢复前先说明影响。自用工具箱若依赖额外限制，先迁移私有策略并验证，不得仅按新版号替换。
 
 以下是**只装插件**的维护入口：
 
 | 用途 | 参数 | 安装内容 |
 | --- | --- | --- |
-| **办公/领导推荐** | `-Profile office`（默认） | 工具箱、插件市场、Harness Enhanced、Toolbox Enhanced、Windows MCP 增强版、Subscriptions Enhanced。具体版本见[办公版清单](docs/office-setup.md#2-解压后双击安装)。不安装手机远程。 |
+| **办公/领导推荐** | `-Profile office`（默认） | 工具箱、插件市场、Harness Enhanced、Harness Compaction、Toolbox Enhanced、Windows MCP 增强版、Subscriptions Enhanced。具体版本见[办公版清单](docs/office-setup.md#2-解压后双击安装)。不安装手机远程。 |
 | **个人全量** | `-Profile full` | 独立版本清单，不跟随办公包更新；另含 `ds-harness-remote` 和 Remote Enhanced `0.1.20`。 |
 
-**先打开 Desktop 一次，等主界面加载完，再从右下角托盘彻底退出。** 可先查看[安装脚本](docs/install-plugins.ps1)和[共用脚本](docs/desktop-deploy-common.ps1)。不克隆仓库，直接在 Windows 自带的 **Windows PowerShell 5.1** 粘贴运行：
+**先打开 Desktop 一次，等主界面加载完，再从右下角托盘彻底退出。** 仅安装插件时，在[核验并完整解压](docs/office-setup.md#2-解压后双击安装)的办公包目录中运行。个人全量入口只保留在源仓库，不包含在办公介质中。
 
 ```powershell
-$ErrorActionPreference = 'Stop'
-$setup = Join-Path $env:TEMP ('dsh-office-' + [Guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $setup | Out-Null
-Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/Leo19990721/dsh-harness-enhanced/main/docs/install-plugins.ps1' -OutFile (Join-Path $setup 'install-plugins.ps1')
-Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/Leo19990721/dsh-harness-enhanced/main/docs/desktop-deploy-common.ps1' -OutFile (Join-Path $setup 'desktop-deploy-common.ps1')
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'install-plugins.ps1') -Install -Profile office
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install-plugins.ps1 -Install -Profile office
 ```
 
 `-ExecutionPolicy Bypass` 只作用于这次子进程，便于运行刚下载的脚本，不改系统策略。去掉 `-Install` 只下载并校验 `.tgz`；包存放在 `%USERPROFILE%\.dsh\plugin-packages`，安装后请保留。浏览器配置、桌控初始化和验收见[办公部署手册](docs/office-setup.md)；已有办公环境请用[增量更新指南](docs/office-update.md)，避免降级。
@@ -114,7 +117,17 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $setup 'insta
 
 [办公版规则](docs/office-AGENTS.md)按需采用，用[更新脚本](docs/update-office-rules.ps1)管理公共区块。个人写作习惯、称呼和本机专属要求放在区块外，后续升级原样保留。
 
-发布维护：`pwsh -NoProfile -File ./pack-office.ps1 -CheckUpdates` 分别比对六个上游来源，输出 JSON；0 表示已对齐，2 表示有更新，1 表示存在检查失败（仍保留其他结果）。按实测结果更新介质，发独立的 `office-…` 标签，附 ZIP、同名 `.sha256` 和机读 `.json`，保留增强插件的 latest 标签。已安装新版的用户只核对实际运行，按项处理失败。
+发布维护：`pwsh -NoProfile -File ./pack-office.ps1 -CheckUpdates` 按七项资产独立比对上游，输出 JSON；0 表示已对齐，2 表示有更新，1 表示存在检查失败（仍保留其他结果）。打包后核验 ZIP 摘要，在可信解压目录上运行 `node tests/office-parity.mjs <Kit>`，用 `tests/office-native.ps1` 对比首装、上版升级、内嵌压缩迁移和回退。订阅仓另跑带原生静态服务的客户端测试，覆盖无 Remote 的本机界面。发独立的 `office-…` 标签，附 ZIP、同名 `.sha256` 和机读 `.json`，保留增强插件的 latest 标签。
+
+办公电脑上用解压目录的 `check-office.ps1 -Json` 只读核对实装文件、配置及被停用的功能行；它不访问账号，`live: not-tested` 提醒助手按[现场验收](docs/office-setup.md#5-现场验收)单独确认运行结果。只有安装计划为空或包已选中，不代表所有功能都已生效。
+
+维护者在 Windows Desktop 环境中可用以下命令复测。`$kit` 和 `$previous` 为已验真解压目录，`$desktop` 为 Desktop 程序目录。队列测试用实际归档和临时安装适配器，独立于原生 CLI 安装测试；不会向当前用户的升级队列提交任务。
+
+```powershell
+powershell.exe -NoProfile -File tests/office-health.ps1 -Kit $kit -PreviousKit $previous -DesktopInstallDir $desktop
+$env:OFFICE_VERIFIED_KIT = (Resolve-Path $kit).Path
+try { node --test --test-name-pattern='office stages' tests/safe-idle-upgrade.test.js } finally { Remove-Item Env:OFFICE_VERIFIED_KIT }
+```
 
 ## 轻量显示
 

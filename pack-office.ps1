@@ -8,11 +8,20 @@ param(
 $ErrorActionPreference = 'Stop'
 $docs = Join-Path $PSScriptRoot 'docs'
 $source = [IO.File]::ReadAllText((Join-Path $docs 'install-plugins.ps1'))
+# The source also serves a separate personal install. Strip its one explicit section,
+# not matching lines inside arbitrary code; the distributed installer accepts only office.
+$personal = [regex]::Matches($source, '(?ms)^#region PersonalProfile\r?\n.*?^#endregion PersonalProfile\r?\n')
+if ($personal.Count -ne 1) { throw 'Expected exactly one personal profile section.' }
+$source = $source.Remove($personal[0].Index,$personal[0].Length).Replace("[ValidateSet('office', 'full')]", "[ValidateSet('office')]")
+if ($source -match "'full'|ds-harness-remote|dsh-remote-enhanced|PersonalProfile" -or -not $source.Contains("[ValidateSet('office')]")) { throw 'Office profile not isolated.' }
+$parseErrors = $null
+$null = [Management.Automation.Language.Parser]::ParseInput($source, [ref]$null, [ref]$parseErrors)
+if ($parseErrors.Count) { throw 'Invalid office-only installer.' }
 # Read only the data rows for the office profile, never run the installer while packing.
 $office = [regex]::Match($source, '(?ms)^\$bundles = @\(\r?\n(.*?)^\)\r?$')
 $rows = [regex]::Matches($office.Groups[1].Value, '(?s)@\{([^{}]+)\}')
-if ($rows.Count -ne 4) { throw 'Expected four office release declarations.' }
-$names = @('@local/dsh-harness-enhanced','@local/dsh-toolbox-enhanced','dsh-windows-mcp','dsh-subscriptions-enhanced')
+if ($rows.Count -ne 5) { throw 'Expected five office release declarations.' }
+$names = @('@local/dsh-harness-enhanced','@local/dsh-harness-compaction','@local/dsh-toolbox-enhanced','dsh-windows-mcp','dsh-subscriptions-enhanced')
 $pins = foreach ($row in $rows) {
     $fields = @{}
     foreach ($m in [regex]::Matches($row.Groups[1].Value, "(\w+)\s*=\s*(?:'([^']+)'|(\d+))")) { $fields[$m.Groups[1].Value] = $m.Groups[2].Value + $m.Groups[3].Value }
@@ -39,12 +48,19 @@ $npm = foreach ($name in 'dsh-toolbox-ui','dshmarket') {
 }
 if ($CheckUpdates) {
     # Read-only upstream discovery. A newer tag is a review candidate, never an install instruction.
-    $updates = @(); $errors = @()
+    $updates = @(); $errors = @(); $releases = @{}
     foreach ($pin in ($pins + $npm)) {
         try {
             if ($pin.Repo) {
-                $list = Invoke-RestMethod "https://api.github.com/repos/Leo19990721/$($pin.Repo)/releases?per_page=30" -TimeoutSec 25
-                $latest = $list | Where-Object { -not $_.draft -and -not $_.prerelease -and $_.tag_name -cmatch '^v\d+\.\d+\.\d+$' } |
+                if (-not $releases.ContainsKey($pin.Repo)) {
+                    $releases[$pin.Repo] = Invoke-RestMethod "https://api.github.com/repos/Leo19990721/$($pin.Repo)/releases?per_page=100" -TimeoutSec 25
+                }
+                # Harness and Compaction ship independently under the same repository's version tags.
+                $prefix = $pin.Asset.Substring(0, $pin.Asset.Length - $pin.Version.Length - 4)
+                $latest = $releases[$pin.Repo] | Where-Object {
+                    -not $_.draft -and -not $_.prerelease -and $_.tag_name -cmatch '^v\d+\.\d+\.\d+$' -and
+                    ($prefix + $_.tag_name.Substring(1) + '.tgz') -cin $_.assets.name
+                } |
                     ForEach-Object { $_.tag_name.Substring(1) } | Sort-Object { [version]$_ } -Descending | Select-Object -First 1
             } else {
                 $latest = (Invoke-RestMethod "https://registry.npmjs.org/$($pin.Name)/latest" -TimeoutSec 25).version
@@ -79,7 +95,8 @@ $stage = Join-Path $output ('kit-' + [guid]::NewGuid().ToString('N'))
 $media = Join-Path $stage 'bundles'
 [void][IO.Directory]::CreateDirectory($media)
 try {
-    $files = 'setup-office.cmd','setup-office.ps1','install-plugins.ps1','desktop-deploy-common.ps1','setup-playwright-office.ps1','update-office-rules.ps1','office-AGENTS.md','office-setup.md','office-update.md','office-models.json','update-office-models.ps1'
+    [IO.File]::WriteAllText((Join-Path $stage 'install-plugins.ps1'),$source,[Text.UTF8Encoding]::new($true))
+    $files = 'setup-office.cmd','setup-office.ps1','set-office-policy.ps1','check-office.ps1','desktop-deploy-common.ps1','setup-playwright-office.ps1','update-office-rules.ps1','office-AGENTS.md','office-setup.md','office-update.md','office-models.json','update-office-models.ps1'
     foreach ($file in $files) {
         $path = Join-Path $docs $file
         if ($file.EndsWith('.ps1') -and [BitConverter]::ToString([IO.File]::ReadAllBytes($path), 0, 3) -ne 'EF-BB-BF') { throw "Windows PowerShell requires UTF-8 BOM for this kit: $file" }
@@ -108,8 +125,10 @@ try {
     }
     $recovery = Join-Path $stage 'recovery'
     [void][IO.Directory]::CreateDirectory($recovery)
-    $previous = [regex]::Matches($source, "(?m)^    '((?:local-dsh-harness-enhanced|dsh-toolbox-enhanced|dsh-windows-mcp|dsh-subscriptions-enhanced|dsh-toolbox-ui|dshmarket)-[0-9.]+\.tgz)' = @\((\d+), '([0-9a-f]{64})'\)")
-    if ($previous.Count -ne 24) { throw 'Recheck the approved office recovery list.' }
+    # Older Toolbox Enhanced, Subscriptions and Windows MCP contain retired behavior.
+    # Support original references by exact pin, but never redistribute those old binaries.
+    $previous = [regex]::Matches($source, "(?m)^    '((?:local-dsh-harness-enhanced|local-dsh-harness-compaction|dsh-toolbox-ui|dshmarket)-[0-9.]+\.tgz)' = @\((\d+), '([0-9a-f]{64})'\)")
+    if ($previous.Count -ne 15) { throw 'Recheck the approved office recovery list.' }
     foreach ($m in $previous) {
         $asset = $m.Groups[1].Value
         $file = Join-Path $recovery $asset
@@ -117,16 +136,17 @@ try {
         if ((Get-Item -LiteralPath $file).Length -ne [long]$m.Groups[2].Value -or (Get-FileHash -LiteralPath $file).Hash -ine $m.Groups[3].Value) { throw "Recovery media mismatch: $asset" }
         $pkg = (& tar.exe -xOzf $file 'package/package.json' | Out-String) | ConvertFrom-Json
         $prefix = $pkg.name.Replace('@local/', '')
-        if ($pkg.name -ceq '@local/dsh-harness-enhanced') { $prefix = 'local-' + $prefix }
+        if ($pkg.name -cin '@local/dsh-harness-enhanced','@local/dsh-harness-compaction') { $prefix = 'local-' + $prefix }
         if ($LASTEXITCODE -or -not $pkg.dsh.bundle.patch -or $asset -cne "$prefix-$($pkg.version).tgz") { throw "Invalid rollback package: $asset" }
     }
+    $plugins = foreach ($pin in ($pins + $npm)) {
+        [ordered]@{name=$pin.Name;version=$pin.Version;sha256=$pin.ExpectedHash;asset=$pin.Asset}
+    }
+    $manifest = [ordered]@{tag=$tag;asset=$assetName;plugins=$plugins} | ConvertTo-Json -Depth 4
+    [IO.File]::WriteAllText((Join-Path $stage 'office-manifest.json'), "$manifest`n")
     Compress-Archive -LiteralPath @(Get-ChildItem -LiteralPath $stage | ForEach-Object FullName) -DestinationPath $zip
     $hash = (Get-FileHash -LiteralPath $zip).Hash.ToLowerInvariant()
     [IO.File]::WriteAllText("$zip.sha256", "$hash  $([IO.Path]::GetFileName($zip))`n")
-    $plugins = foreach ($pin in ($pins + $npm)) {
-        [ordered]@{name=$pin.Name;version=$pin.Version;sha256=$pin.ExpectedHash}
-    }
-    $manifest = [ordered]@{tag=$tag;asset=$assetName;plugins=$plugins} | ConvertTo-Json -Depth 4
     [IO.File]::WriteAllText($lock, "$manifest`n")
     Write-Output "$zip $hash"
 } finally {

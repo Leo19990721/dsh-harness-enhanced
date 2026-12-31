@@ -8,6 +8,7 @@ import { constants, createZstdDecompress, zstdCompress, zstdDecompress } from 'n
 import { createInterface } from 'node:readline';
 import { execFile } from 'node:child_process';
 import { setTimeout as wait } from 'node:timers/promises';
+import { isOfficeProfile } from './profile-policy.js';
 
 const DAY = 86400000;
 const ID = /^(?:session-)?[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
@@ -215,6 +216,7 @@ async function publish({ store, row, file, original, output, recovery, guarded, 
 // One scan at a time. Parent IDs come from the native listing and are read only.
 // Keep just the file identity and policy stage so the next scan ignores unchanged work.
 export async function collect({ get, dir, signal, now = Date.now(), preview = false, trash = recycle, pause = 20 }) {
+  const losslessOnly = isOfficeProfile(get('profileContext')?.dir);
   const store = get('sessionPersistence');
   const root = await realpath(store.root);
   const index = join(dir, 'archive.json');
@@ -242,7 +244,7 @@ export async function collect({ get, dir, signal, now = Date.now(), preview = fa
     try {
       const file = await checkedPath(root, row);
       if (!file || file.stat.mtimeMs > now - 7 * DAY || schedule.includes(h.id) || protectedNow(get, h.id, h.parentSession)) continue;
-      const trim = file.stat.mtimeMs <= now - 30 * DAY;
+      const trim = !losslessOnly && file.stat.mtimeMs <= now - 30 * DAY;
       const old = previous[h.id];
       if (old && old.size === file.stat.size && old.modified === file.stat.mtimeMs && old.trim === trim
         && old.ino === String(file.stat.ino)) { archived[h.id] = old; continue; }

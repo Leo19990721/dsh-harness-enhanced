@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { DEFAULT_HEALTH_COOLDOWN_MS, isProviderHardFailing } from './subagent-diagnostics-host.js';
 import { isModelHidden } from './model-visibility-host.js';
+import { isOfficeProfile } from './profile-policy.js';
 
 const DEFAULT_TIMEOUT_MS = 12_000;
 const POLICY_EVENT_TYPE = 'subagent/model-selection-policy';
@@ -236,6 +237,8 @@ function installChildPolicy(ctx, selection, llm, policy, nativeRoutes, latest, g
 }
 
 export function apply(ctx, config = {}) {
+  // Leave both the live allowlist and legacy first-grant events to the Host.
+  if (isOfficeProfile(ctx.get?.('profileContext')?.dir)) return;
   const selection = ctx.get?.('subagentModelSelection');
   if (!selection || config.enabled === false) return;
   const modern = typeof selection.allowedRoutes === 'function';

@@ -38,6 +38,8 @@ if ($before.Contains('<!-- dsh-office:')) {
         @{ Lines=21; Digest='4157a66db896becd394a7007cc7c478a604cd540ab2ffd204f15e013052b85e1' },
         @{ Lines=23; Digest='723202cd60087bdc14a43088a08568b425a641b0bed456bf966d1cab17ff0929' },
         @{ Lines=22; Digest='8363f304db9696dafd2dabb17d96848638ced5f5f9f1fc51b295e50c1329a46f' },
+        @{ Lines=26; Digest='2a6bbb090fcb55bcda6658488b042d1c0a0f859e3e2216b09127004afe4713d4' },
+        @{ Lines=27; Digest='909557fcade7f3ecc85802579f2c8ff7cbd8165fa2c38c75936ced47d9fb4741' },
         @{ Lines=($template -split "`n").Count; Digest=(Get-RuleDigest $template) }
     )) {
         $prefix = [regex]::Match($before, ('\A(?:[^\r\n]*\r?\n){' + ($release.Lines - 1) + '}[^\r\n]*'))
@@ -45,10 +47,11 @@ if ($before.Contains('<!-- dsh-office:')) {
     }
     if ($legacy) {
         $after = $block + $before.Substring($legacy.Length)
-    } elseif ($before -match '(?m)^# (?:.*\(AGENTS\.md\)|办公助手)\s*$') {
-        throw 'Existing legacy or synchronized rules need a scoped merge. No changes made.'
+    } elseif (-not [string]::IsNullOrWhiteSpace($before)) {
+        Write-Warning '保留已有的非托管规则，未插入办公模板。需要时请本人确认后按段合并。'
+        exit 2
     } else {
-        $after = $block + $nl + $nl + $before
+        $after = $block + $nl
     }
 }
 if ($after -ceq $before) { Write-Output 'Office rules already aligned.'; return }

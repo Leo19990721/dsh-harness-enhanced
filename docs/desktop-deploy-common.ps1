@@ -107,7 +107,7 @@ function Invoke-DesktopPatch {
     param(
         [string]$DesktopRoot,
         [string]$Path,
-        [ValidateSet('Normalize', 'FindPlaywright', 'InspectPlaywright', 'AddPlaywright', 'RepairPlaywright', 'ProbePlaywright', 'OfficeModels', 'CheckModels', 'CheckBundle', 'OfficeToolbox', 'CheckRegistry')][string]$Action,
+        [ValidateSet('Normalize', 'FindPlaywright', 'InspectPlaywright', 'AddPlaywright', 'RepairPlaywright', 'ProbePlaywright', 'OfficeModels', 'CheckModels', 'CheckBundle', 'OfficeToolbox', 'CheckRegistry', 'CheckCompaction', 'CheckOffice', 'SetOfficePolicy', 'CheckOfficePolicy')][string]$Action,
         [object]$BundleManifest,
         [hashtable]$Provider,
         [System.Collections.IDictionary]$PlaywrightConfig,
@@ -124,6 +124,7 @@ function Invoke-DesktopPatch {
         }
     }
     if ($Action -eq 'CheckRegistry') { $params.registry = $Provider }
+    if ($Action -eq 'CheckOffice') { $params.kit = $PSScriptRoot }
     if ($Action -in 'OfficeModels','CheckModels') {
         $params.models = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'office-models.json')) | ConvertFrom-Json
         $params.provider = $Provider
@@ -217,6 +218,207 @@ async function update() {
     return doc;
   }
   function resolve(node, doc) { return yaml.isAlias(node) ? node.resolve(doc) : node; }
+  // A user override of either generation of the overlay must survive migration.
+  // Check both user layers, never execute expressions or import plugin code.
+  function compactionChoice() {
+    let choice = 'clear';
+    try {
+      for (const p of [file, input.home]) {
+        if (!p || !fs.existsSync(p)) continue;
+        const doc = parse(fs.readFileSync(p, 'utf8'));
+        yaml.visit(doc, { Map(_k, row) {
+          const id = resolve(row.get('id', true), doc)?.value;
+          const name = resolve(row.get('name', true), doc)?.value;
+          if (['@local/dsh-harness-enhanced/compaction','@local/dsh-harness-enhanced/preset-overlay'].includes(name)) {
+            choice = 'legacy-reference';
+          } else if (choice === 'legacy-reference') return;
+          else if (['harness-compaction','harness-enhanced-preset-overlay'].includes(id) || name === '@local/dsh-harness-compaction') {
+            const disabled = resolve(row.get('disabled', true), doc);
+            if (disabled?.value === true && !disabled.tag) choice = 'disabled';
+            else if (choice === 'clear' && (disabled?.value !== false || disabled.tag || row.has('config') || row.has('name') || row.has('remove'))) choice = 'custom';
+          } else if (choice === 'clear' && (row.has('<<') || name === 'cordis:include' || name === '@deepseek-ai/cordis-plugin-include')) choice = 'custom';
+        } });
+      }
+      return choice;
+    } catch { return 'custom'; }
+  }
+  if (input.action === 'CheckCompaction') return compactionChoice();
+  // Keep defaults separate from the user's Cordis patch. Only create missing
+  // files; a personal policy, an admin override or an ambiguous path is never replaced.
+  function officePolicy(write, entries) {
+    const dir = path.dirname(file), home = path.dirname(input.home);
+    const created = [];
+    const local = p => {
+      if (!/^[A-Za-z]:[\\/]/.test(p)) return false;
+      for (let q = p; q !== path.dirname(q); q = path.dirname(q)) {
+        if (fs.lstatSync(q, {throwIfNoEntry:false})?.isSymbolicLink()) return false;
+      }
+      return true;
+    };
+    function ensure(target, defaults, label) {
+      if (!local(target)) return 'custom';
+      const current = fs.lstatSync(target,{throwIfNoEntry:false});
+      if (current) {
+        if (!current.isFile() || current.size > 65536 || current.nlink !== 1) return 'custom';
+        try {
+          const doc = JSON.parse(fs.readFileSync(target,'utf8'));
+          return Object.entries(defaults).every(([k,v]) => doc?.[k] === v) ? 'ready' : 'custom';
+        } catch { return 'custom'; }
+      }
+      if (!write) return 'missing';
+      fs.mkdirSync(path.dirname(target), {recursive:true});
+      if (!local(target)) return 'custom';
+      fs.writeFileSync(target, JSON.stringify(defaults)+'\n', {flag:'wx', mode:0o600});
+      created.push(label);
+      return 'ready';
+    }
+    const office = ensure(path.join(dir,'office-profile.json'), {office:true}, 'office');
+    if (write && office !== 'ready') throw Error('Office marker is not managed');
+    let market;
+    try {
+      const explicit = process.env.DSH_MARKET_POLICY?.trim();
+      const admin = process.env.ProgramData && path.join(process.env.ProgramData,'dsh-market','policy.json');
+      const configured = entries ? entries.some(row => row.name === 'dshmarket' && row.config?.policy) :
+        [file, input.home].some(p => {
+          if (!fs.existsSync(p)) return false;
+          const doc = parse(fs.readFileSync(p, 'utf8'));
+          let override = false;
+          yaml.visit(doc, {Map(_k,row) {
+            const name = resolve(row.get('name',true),doc)?.value;
+            const id = resolve(row.get('id',true),doc)?.value;
+            const config = resolve(row.get('config',true),doc);
+            if (row.has('<<') || ['cordis:include','@deepseek-ai/cordis-plugin-include'].includes(name) ||
+              ((id === 'dsh-market' || name === 'dshmarket') && config && (!yaml.isMap(config) || config.has('policy')))) override = true;
+          }});
+          return override;
+        });
+      market = explicit || (admin && (!local(admin) || fs.existsSync(admin))) || configured ? 'overridden' :
+        ensure(path.join(home,'dsh-market','policy.json'), {telemetry:false, sponsors:false}, 'market');
+    } catch { market = 'custom'; }
+    const exceptions = [];
+    // Report the names of opt-ins only. Never serialize user paths, accounts or provider settings.
+    if (entries) {
+      const sub = entries.find(row => row.id === 'llm-subscriptions-enhanced')?.config;
+      const pool = sub?.pool;
+      if (pool?.enabled === true) exceptions.push('pool.enabled');
+      else if (pool?.enabled !== false && (pool?.autoAccounts === true || pool?.autoFamilies === true ||
+        [pool?.families,pool?.tiers].some(groups => Object.values(groups ?? {}).some(rows => rows?.length)))) exceptions.push('pool.custom');
+      if (sub?.codexTaste?.enabled === true) exceptions.push('codexTaste.enabled');
+      for (const field of ['imageAccountPool','allowCodexCredits']) if (sub?.[field] === true) exceptions.push(field);
+      if (sub?.remoteQuotaPort > 0) exceptions.push('remoteQuotaPort');
+      const settings = path.join(home, 'dsh-windows-mcp.settings.json');
+      try {
+        if (!local(settings)) throw Error();
+        if (fs.existsSync(settings)) {
+          const stat = fs.statSync(settings);
+          if (!stat.isFile() || stat.size > 65536 || stat.nlink !== 1) throw Error();
+          const flags = JSON.parse(fs.readFileSync(settings,'utf8').replace(/^\uFEFF/, '')).plugin;
+          for (const key of ['autoCheckUpdates','defaultGrant']) if (flags?.[key] === true) exceptions.push('windows.'+key);
+        }
+      } catch { exceptions.push('windows.check-settings'); }
+    }
+    return {office, market, created, exceptions};
+  }
+  if (['SetOfficePolicy','CheckOfficePolicy'].includes(input.action)) return JSON.stringify(officePolicy(input.action === 'SetOfficePolicy'));
+  if (input.action === 'CheckOffice') {
+    // Read data only: loadProfileDirectory can migrate a profile. Compose the
+    // declared layers without starting plugins or evaluating !!js expressions.
+    const boot = load('@deepseek-ai/dsh-app-boot');
+    const profile = path.dirname(file), anchor = path.join(process.argv[2], 'package.json');
+    const readJson = p => JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, ''));
+    const pins = readJson(path.join(input.kit, 'office-manifest.json')).plugins;
+    const selection = readJson(path.join(profile, 'package.json')).dsh.profile.bundles;
+    const issues = [], checks = [], layers = [], loaded = new Map();
+    if (compactionChoice() === 'legacy-reference') issues.push('@local/dsh-harness-enhanced:legacy-reference');
+    if (!Array.isArray(pins) || !pins.length || !Array.isArray(selection)) throw new Error('Missing office inventory');
+    const packageName = /^(?:@[\w.-]+\/)?[\w-][\w.-]*$/;
+    for (const name of selection) {
+      try {
+        if (!packageName.test(name)) throw new Error();
+        const dir = boot.resolveBundleDir('dsh', name, anchor, profile);
+        const pkg = boot.readProfileManifest('dsh', dir);
+        if (pkg.name !== name) throw new Error();
+        const patches = boot.bundlePatchPaths(dir, pkg.dsh.bundle).flatMap(p => {
+          if (!fs.realpathSync(p).startsWith(fs.realpathSync(dir) + path.sep)) throw new Error();
+          return boot.loadOverlayPatches('dsh', p);
+        });
+        loaded.set(name, {dir, pkg, patches});
+        layers.push(patches);
+      } catch {
+        if (!pins.some(p => p.name === name)) issues.push('other-layer-unreadable');
+      }
+    }
+    const entries = boot.composeEntries([...layers, boot.loadOverlayPatches('dsh', file), boot.loadOptionalPatches('dsh', input.home) ?? []]);
+    const policy = officePolicy(false, entries);
+    for (const key of ['office', 'market']) if (policy[key] !== 'ready') issues.push(key+'-policy:'+policy[key]);
+    const digest = data => createHash('sha256').update(data).digest('hex');
+    const { Parser } = load('tar');
+    async function compare(dir, pin) {
+      if (!/^[\w.-]+\.tgz$/.test(pin.asset)) throw new Error();
+      const bytes = fs.readFileSync(path.join(input.kit,'bundles',pin.asset));
+      if (digest(bytes) !== pin.sha256) throw new Error();
+      const base = fs.realpathSync(dir);
+      let count = 0, different = 0;
+      await new Promise((resolve,reject) => {
+        const parser = new Parser({strict:true});
+        parser.on('error',reject).on('end',resolve).on('entry',entry => {
+          if (entry.type === 'Directory') { entry.resume(); return; }
+          const hash = createHash('sha256');
+          entry.on('error',reject).on('data',b => hash.update(b)).on('end',() => {
+            count++;
+            try {
+              const p = path.resolve(base,entry.path.slice('package/'.length));
+              if (entry.type !== 'File' || !entry.path.startsWith('package/') || !p.startsWith(base+path.sep)
+                || !fs.realpathSync(p).startsWith(base+path.sep) || !fs.statSync(p).isFile()
+                || fs.statSync(p).size !== entry.size || hash.digest('hex') !== digest(fs.readFileSync(p))) different++;
+            } catch { different++; }
+          });
+        });
+        parser.end(bytes);
+      });
+      if (!count) throw new Error();
+      return {count,different};
+    }
+    for (const pin of pins) {
+      const { name, version } = pin;
+      if (!packageName.test(name)) throw new Error('Invalid kit');
+      const record = loaded.get(name);
+      const check = { name, target:version, rows:[] };
+      checks.push(check);
+      if (!record) {
+        const installed = fs.existsSync(path.join(profile,'node_modules',name,'package.json'));
+        issues.push(name+':'+(selection.includes(name)?'unresolved':installed?'not-selected':'missing'));
+        continue;
+      }
+      const {dir,pkg,patches} = record;
+      if (pkg.version !== version) issues.push(name+':other-version');
+      else try {
+        check.files = await compare(dir,pin);
+        if (check.files.different) issues.push(name+':file-drift');
+      } catch { issues.push(name+':verify-files'); }
+      if (typeof boot.evaluatePluginCompatibility !== 'function' || boot.evaluatePluginCompatibility(pkg)) issues.push(name+':check-compatibility');
+      const expected = patches.flatMap(p => p.insert ?? []).filter(r => r.id && r.name);
+      if (!expected.length) issues.push(name+':check-entries');
+      for (const spec of expected) {
+        const row = entries.find(entry => entry.id === spec.id);
+        const state = !row || row.name !== spec.name ? 'overridden' : row.disabled === true ? 'disabled'
+          : row.disabled === undefined || row.disabled === false ? 'selected' : 'conditional';
+        const id = /^[\w-]+$/.test(spec.id) ? spec.id : 'custom';
+        check.rows.push({id,state});
+        if (state !== 'selected' && id !== 'windows-mcp-bridge') issues.push(name+':'+id+':'+state);
+      }
+    }
+    const standard = [process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA,'agy','bin'),
+      process.env.USERPROFILE && path.join(process.env.USERPROFILE,'.local','bin'),...(process.env.PATH??'').split(';')];
+    const agyFound = standard.some(p => {
+      if (!p) return false;
+      const dir=p.trim().replace(/^"(.*)"$/,'$1');
+      if (!/^[a-z]:[\\/]/i.test(dir)) return false;
+      try { return fs.statSync(path.join(dir,'agy.exe')).isFile(); } catch { return false; }
+    });
+    const bridge = checks.flatMap(c=>c.rows).find(row=>row.id==='windows-mcp-bridge')?.state ?? 'missing';
+    return JSON.stringify({scope:'disk-and-selection',live:'not-tested',checks,policy,issues:[...new Set(issues)],bridge,agyFound});
+  }
   function findPlaywright(doc) {
     const rows = new Set();
     yaml.visit(doc, { Map(_key, node) {
@@ -462,7 +664,7 @@ async function update() {
     } else if (input.action === 'OfficeModels' || input.action === 'OfficeToolbox') {
       // Only append a single plain override. Never reserialize the user's existing rows.
       const row = input.action === 'OfficeToolbox' ? { id: 'mcp-manager-ui', name: 'dsh-toolbox-ui',
-        config: { toolLoading: { mode: 'recommended', groups: { knowledge: 'resident' } } } } :
+        config: { toolLoading: { mode: 'recommended' } } } :
         { id: modelId, name: modelName, config: { hiddenModels: input.models } };
       const block = new yaml.Document([row]).toString({ lineWidth: 0 }).replace(/\n/g, eol);
       const [start, end] = root.range;

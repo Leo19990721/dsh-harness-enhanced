@@ -237,7 +237,7 @@ export function watchNativeUpdates({ on, get, shared, dispatch, signal, managed,
 }
 
 export async function waitForDesktop({ desktop, activity, continuation, get, id, rootId, signal, valid, diagnostic,
-  commit, invoked, idleQuietMs, pollMs, force = true, stopTimeoutMs = 15_000 }) {
+  commit, invoked, idleQuietMs, pollMs, force = true, stopTimeoutMs = 15_000, outcome: releaseOutcome = 'restart-required', recheck }) {
   let quietFrom, ticket, rows = [], finalStatus;
   function outcome(result, acknowledged) {
     if (result?.status === 'quit_unavailable') {
@@ -249,6 +249,7 @@ export async function waitForDesktop({ desktop, activity, continuation, get, id,
   const current = () => !signal.aborted && valid() && activity.restartIdle(ticket)
     && continuation.stopped(rows);
   const check = async () => {
+    if (recheck && !await recheck()) return false;
     if (!current() || !await scheduleClear(get, rows) || !await desktop.ready(id, signal)) return false;
     const latest = await activity.sample(signal);
     return latest.ticket === ticket && current();
@@ -302,6 +303,7 @@ export async function waitForDesktop({ desktop, activity, continuation, get, id,
       };
       const forceCheck = async () => {
         if (signal.aborted || !valid()) return false;
+        if (recheck && !await recheck()) return false;
         const latest = await activity.sample(signal, { force: true });
         if (latest.active.length || latest.ticket === undefined || !activity.restartIdle(latest.ticket, { force: true })) return false;
         if (latest.ticket !== exitTicket || stateChanged()) {
@@ -340,6 +342,7 @@ export async function waitForDesktop({ desktop, activity, continuation, get, id,
           await invoked?.(); acknowledged = true;
         }, async () => {
           if (!acknowledged || signal.aborted || !valid() || stateChanged()) return false;
+          if (recheck && !await recheck()) return false;
           const latest = await activity.sample(signal, { force: true });
           return valid() && !signal.aborted && latest.ticket === exitTicket && !latest.active.length
             && activity.restartIdle(exitTicket, { force: true }) && !stateChanged();
@@ -405,6 +408,6 @@ export async function waitForDesktop({ desktop, activity, continuation, get, id,
   } finally {
     activity.releaseSteps(id);
     // The install is already saved even when Quit failed or was cancelled.
-    if (finalStatus !== 'requested') await continuation.release(id, { outcome: 'restart-required', restarted: false });
+    if (finalStatus !== 'requested') await continuation.release(id, { outcome: releaseOutcome, restarted: false });
   }
 }

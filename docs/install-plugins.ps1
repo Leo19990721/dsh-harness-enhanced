@@ -43,11 +43,11 @@ $requiredCommunity = @()
 $bundles = @(
     @{
         Repo = 'dsh-harness-enhanced'
-        Version = '0.1.66'
-        Asset = 'local-dsh-harness-enhanced-0.1.66.tgz'
+        Version = '0.1.67'
+        Asset = 'local-dsh-harness-enhanced-0.1.67.tgz'
         Name = '@local/dsh-harness-enhanced'
-        ExpectedSize = 265968
-        ExpectedHash = '8688f57508a86ba6bd9a949eb7e3ca3e6d5dde0a5b5eb94b975461f7dd133473'
+        ExpectedSize = 270597
+        ExpectedHash = '99989bee7689fe51e0a7962dfe6e3ebd3a918778132f4f998c3df11fe207e36d'
     }
     @{
         Repo = 'dsh-toolbox-enhanced'
@@ -100,6 +100,7 @@ $owner = 'Leo19990721'
 # Known prior media, not inferred from the profile. Old Toolbox Enhanced, Windows MCP and subscription
 # archives are identified by digest for in-place upgrades but never redistributed.
 $knownReleases = @{
+    'local-dsh-harness-enhanced-0.1.66.tgz' = @(265968, '8688f57508a86ba6bd9a949eb7e3ca3e6d5dde0a5b5eb94b975461f7dd133473')
     'local-dsh-harness-enhanced-0.1.65.tgz' = @(265543, 'd68e023fd63313137c3674c2bcca8029b4a07addce18d21ba7de6838dce4649a')
     'local-dsh-harness-enhanced-0.1.64.tgz' = @(262914, '7ec48646069617a3982a3422fe6c1e0425ab6f96a17bbfbc048f4d2dfdef110e')
     'dsh-toolbox-enhanced-0.1.16.tgz' = @(48281, '4e42ca520258767980f01859c6ea0192e644d026c6d188b1e317a53e0eb43428')

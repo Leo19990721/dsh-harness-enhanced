@@ -96,7 +96,11 @@ async function setup(t, { install, previous = [], root = agent('root'), quiet = 
       on(name, fn) { const off = on(name, fn); owned.push(off); return off; },
       desktop: desktop && { preflight: async () => true, async notify(id, text) { notices.push({ id, text }); return true; }, ...desktop }, idleQuietMs: quiet, installWaitMs,
       nativeForceRestart, stopGraceMs: 0,
-      approveEscalation: async ({ effectiveMode }) => { assert.equal(effectiveMode, 'danger-full-access'); return effectiveMode; },
+      approveEscalation: async (request, context) => {
+        if (hooks.approveEscalation) return hooks.approveEscalation(request, context);
+        assert.equal(request.effectiveMode, 'danger-full-access');
+        return request.effectiveMode;
+      },
       freezeMessage: message => Object.freeze(structuredClone(message)),
       async writeFileAtomic(file, data) {
         const temporary = `${file}.tmp`;
@@ -164,6 +168,124 @@ async function setup(t, { install, previous = [], root = agent('root'), quiet = 
   return { dir, dataDir, current, mount, root, live, bundles, calls, services, emit, pack, exec, queue, status, settled,
     jobs, pending, providers, archived, flushed, notices, hooks, locks, watching, waitForWorker, lookup, registry, step };
 }
+
+function restartOwner(id = 'owner') {
+  const root = agent(id);
+  root.status = 'running';
+  root.log[0].data = { turn: 1 };
+  root.log[1] = { type: 'user/message', surfaceOp: 'append', data: { ...trigger, source: { kind: 'user', rpcId: 'owner-rpc' } } };
+  return root;
+}
+
+test('restart_desktop requires direct owner input in this root turn, native approval, and no install arguments', async t => {
+  let probes = 0;
+  const root = restartOwner();
+  const h = await setup(t, { root, desktop: { async preflight() { probes++; return false; }, restart: assert.fail } });
+  const restart = (args, caller = root) => h.current.execute({ action: 'restart_desktop', ...args }, h.exec(caller));
+  for (const args of [{ paths: [] }, { paths: [await h.pack('not-installed')] }, { enabled: false }, { enabled: true }]) {
+    await assert.rejects(restart(args), /paths|enabled|install/i);
+  }
+  const child = agent('child', { header: { origin: 'subagent', parentSession: root.id } });
+  child.status = 'running';
+  child.log.splice(0, child.log.length, ...structuredClone(root.log));
+  h.live.push(child);
+  await assert.rejects(restart({}, child));
+  root.ctx = { get: () => undefined };
+  await assert.rejects(restart(), /approval|policy/i);
+  delete root.ctx;
+  const policy = h.services.sandboxPolicy;
+  h.services.sandboxPolicy = { resolve: () => ({ mode: 'read-only' }) };
+  h.services.approval = { request: assert.fail };
+  const approvals = [];
+  h.hooks.approveEscalation = async (request, context) => {
+    approvals.push({ request, context });
+    return 'read-only';
+  };
+  await assert.rejects(restart(), /approval|grant|denied/i);
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0].context.approver, h.services.approval);
+  assert.equal(approvals[0].request.requestedMode, 'danger-full-access');
+  assert.equal(approvals[0].request.effectiveMode, 'read-only');
+  assert.match(approvals[0].request.justification, /restart|重开/i);
+  delete h.hooks.approveEscalation;
+  h.services.sandboxPolicy = policy;
+  // A direct owner message in a previous turn cannot authorize a later wake-up.
+  root.log.push({ type: 'turn/end', data: { turn: 1 } }, { type: 'turn/start', data: { turn: 2 } });
+  await assert.rejects(restart());
+  for (const source of [
+    { kind: 'user', rpcId: 'other', principal: { kind: 'guest' } }, { kind: 'user' },
+    { kind: 'user', rpcId: 'local-op:forwarded' }, { kind: 'goal' }, { kind: 'schedule' }, { kind: 'webhook' },
+    { kind: 'plugin:harness-enhanced' }, { kind: 'plugin:harness-restart' }, { kind: 'plugin:maintenance-observer' },
+  ]) {
+    root.log.push({ type: 'user/message', surfaceOp: 'append', data: { ...trigger, source } });
+    await assert.rejects(restart(), JSON.stringify(source));
+    root.log.pop();
+  }
+  assert.equal((await h.status()).status, 'not_found');
+  assert.deepEqual(h.calls, []);
+  assert.equal(probes, 0);
+});
+
+test('restart_desktop passively waiting for idle blocks duplicates; only its root can cancel', async t => {
+  const probes = [];
+  let attempts = 0;
+  const h = await setup(t, { root: restartOwner(), desktop: {
+    async preflight(_signal, force) { probes.push(force); return true; },
+    ready: async () => false,
+    async restart() { attempts++; return 'cancelled'; },
+  } });
+  const args = { action: 'restart_desktop', interrupt: false, waitTimeoutMs: 10_000 };
+  const { id } = await h.current.execute(args, h.exec());
+  const waiting = await h.settled(id);
+  assert.equal(waiting.restart.status, 'waiting');
+  assert.deepEqual(probes, [false]);
+  assert.equal(waiting.desktopNoticeConfirmed, true);
+  assert.equal(h.root.status, 'running');
+  const other = restartOwner('other');
+  h.live.push(other);
+  await assert.rejects(h.current.execute(args, h.exec(other)), /active|pending|waiting|progress/i);
+  assert.equal((await h.status(id, h.current, other)).status, 'not_found');
+  const cancel = { action: 'cancel', id };
+  assert.equal((await h.current.execute(cancel, h.exec(other))).status, 'not_found');
+  assert.equal((await h.current.execute(cancel, h.exec())).status, 'restart_cancelled');
+  await h.current.settled();
+  assert.equal((await h.status(id)).restart.status, 'cancelled');
+  await assert.rejects(h.current.execute(args, { ...h.exec(), callId: 'same-turn-retry' }));
+  h.current.stop();
+  const cold = h.mount('1.0.0', 'new-process');
+  await cold.settled();
+  assert.notEqual((await h.status(id, cold)).restart.status, 'verified');
+  assert.equal(attempts, 0);
+  assert.deepEqual(h.calls, []);
+  assert.deepEqual(h.root.received, []);
+  assert.deepEqual(probes, [false]);
+});
+
+test('restart_desktop never verifies a same-process remount or retries its acknowledged Quit', async t => {
+  let attempts = 0;
+  const h = await setup(t, { root: restartOwner(), desktop: {
+    ready: async () => true,
+    async restart(check, _signal, invoked) {
+      attempts++;
+      if (!await check()) return 'interrupted';
+      await invoked();
+      return 'requested';
+    },
+  } });
+  h.services.schedule = { list: async () => ({ total: 0, items: [] }) };
+  const { id } = await h.current.execute({ action: 'restart_desktop', interrupt: false, waitTimeoutMs: 5000 }, h.exec());
+  h.root.log.push({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+  h.root.status = 'idle';
+  await h.current.settled();
+  assert.equal((await h.status(id)).restart.status, 'requested');
+  h.current.stop();
+  const hot = h.mount('2.0.0', 'first-process');
+  await hot.settled();
+  assert.equal((await h.status(id, hot)).restart.status, 'requested');
+  assert.equal(attempts, 1);
+  assert.deepEqual(h.calls, []);
+  assert.deepEqual(h.root.received, []);
+});
 
 test('checks the whole archive batch, reserves one batch during validation, and installs self last', async t => {
   const h = await setup(t);
@@ -856,6 +978,32 @@ test('a legacy model receipt cannot authorize quit during remount', async t => {
   assert.equal(h.root.received.length, 0);
 });
 
+test('activationIssues projects and deduplicates multiline import errors without leaking native diagnostics', async t => {
+  const issue = "dsh-market (dshmarket): failed to import: Error: ENOENT: no such file or directory, open 'C:\\private\\bundle.js'";
+  const warnings = ['free-form warning', `private warning header\r\n${issue}\r\n    at privateStack (secret.js:1:2)`];
+  const error = { code: 'operation-error', diagnostic: `private error header\nsecond line\n${issue}\n    at privateStack (secret.js:1:2)` };
+  const h = await setup(t, { desktop: {}, install: (_, { expected }) => ({
+    application: 'failed', ...({ warning: { warnings }, diagnostic: { error }, both: { warnings, error },
+      freeform: { warnings: ['free-form warning'], error: { code: 'operation-error', diagnostic: 'private error header' } },
+    })[expected.name],
+  }) });
+  const paths = [];
+  for (const name of ['warning', 'diagnostic', 'both', 'freeform']) paths.push(await h.pack(name));
+  const { id } = await h.queue(paths);
+  const result = await h.settled(id);
+  for (const item of result.items.slice(0, 3)) {
+    assert.deepEqual(item.result.activationIssues, [{ entry: 'dsh-market', reason: 'import_missing' }], item.name);
+  }
+  assert.equal(result.items[3].result.activationIssues, undefined);
+  assert.equal(result.items[2].result.warningCount, 2);
+  assert.deepEqual(result.items[2].result.error, { code: 'operation-error' });
+  assert.equal(h.notices.length, 1);
+  assert.doesNotMatch(JSON.stringify([result, h.notices]), /private|secret\.js|free-form|second line|dshmarket|failed to import|ENOENT/);
+  const stored = JSON.parse(await readFile(join(h.dataDir, 'ledger.json'), 'utf8')).batches[id].items[2].result;
+  assert.deepEqual(stored.warnings, warnings);
+  assert.deepEqual(stored.error, error);
+});
+
 test('missing or isolated policy denies queue; foreign status/cancel see no batch or native logs', async t => {
   const h = await setup(t, { install: () => ({ changed: false, application: 'failed', stage: 'install', target: 'private-target',
     error: { code: 'operation-error', diagnostic: 'private-diagnostic' },
@@ -1191,4 +1339,81 @@ test('archival and continued questions keep their meaning without a usable model
   questions.length = 0;
   assert.deepEqual((await h.settled(two.id)).report, { status: 'unavailable', reason: 'desktop_unavailable' });
   assert.equal(h.root.received.length, 0);
+});
+
+test('a new owner turn or manual stop during restart preflight cancels before parking', async t => {
+  for (const takeover of ['stop', 'new-turn']) {
+    const root = restartOwner();
+    const h = await setup(t, { root, desktop: { preflight() {
+      root.log.push({ type: 'turn/end', data: { reason: { kind: 'aborted', reason: { kind: 'user' } } } });
+      if (takeover === 'new-turn') root.log.push({ type: 'turn/start', data: { turn: 2 } });
+      else root.status = 'idle';
+      return true;
+    }, restart: assert.fail } });
+    const { id } = await h.current.execute({ action: 'restart_desktop' }, h.exec());
+    await h.current.settled();
+    assert.deepEqual((await h.status(id)).restart, { status: 'cancelled', reason: 'user_takeover' });
+  }
+});
+
+test('recover a hoisted import once, verifying the collateral entry separately from the install receipt', async t => {
+  for (const scenario of ['applied', 'failed', 'multiple', 'wrong-version', 'nested', 'disabled', 'healthy', 'recovered', 'unrelated', 'spoof', 'linked', 'cancelled']) {
+    const entry = { entryId: 'include:catalog', moduleName: 'catalog', enabled: scenario !== 'disabled', fiberPhase: scenario === 'healthy' ? 'active' : null };
+    let attempts = 0, original;
+    const h = await setup(t, { quiet: 5, desktop: {
+      ready: async () => true,
+      async notify() { if (scenario === 'recovered') entry.fiberPhase = 'active'; return true; },
+      async restart(check, _signal, invoked) { attempts++; assert.ok(await check()); await invoked(); return 'requested'; },
+    }, install() {
+      const warning = `catalog (catalog): failed to import: Error: ENOENT: no such file or directory, open '${original}'`;
+      const warnings = scenario === 'multiple' ? [warning, warning.replace('catalog (', 'catalog2 (')]
+        : [scenario === 'spoof' ? `${warning}, open '${original}'` : warning];
+      return { bundle: 'other', version: '1.0.0', changed: true, stage: 'enable', packageResult: { exitCode: 0 }, ...(scenario === 'failed'
+        ? { application: 'failed', error: { code: 'operation-error', diagnostic: `one failed\n${warning}` } }
+        : { application: scenario === 'cancelled' ? 'cancelled' : 'applied', warnings }) };
+    } });
+    h.services.schedule = { list: async () => ({ total: 0, items: [] }) };
+    const target = { entryId: 'include:other', moduleName: 'other', enabled: true, fiberPhase: 'active' };
+    const second = { ...entry, entryId: 'include:catalog2' };
+    h.services.pluginManager.listPlugins = async () => [entry, target, second];
+    for (const row of [entry, target]) h.bundles.push({ name: row.moduleName, availability: 'profile', installed: true,
+      enabled: true, version: '1.0.0', rows: [{ ...row, rowId: row.moduleName }] });
+    h.bundles[0].rows.push({ ...second, rowId: 'catalog2' });
+    const modules = join(h.dir, 'node_modules');
+    const old = join(modules, 'catalog', 'node_modules', 'dep');
+    original = join(old, scenario === 'unrelated' ? 'missing.js' : 'index.js');
+    if (scenario === 'nested') await mkdir(old, { recursive: true });
+    for (const pkg of [{ name: 'catalog', version: '1.0.0', dependencies: { dep: '^2.0.0' } },
+      { name: 'dep', version: scenario === 'wrong-version' ? '1.0.0' : '2.0.0', main: 'index.js' }]) {
+      const dir = join(modules, pkg.name);
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, 'package.json'), JSON.stringify(pkg));
+      await writeFile(join(dir, 'index.js'), 'throw new Error("must never import")');
+    }
+    if (scenario === 'linked') await symlink(h.dataDir, join(modules, 'catalog', 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
+    const { id } = await h.queue([await h.pack('other')]);
+    await h.current.settled();
+    const before = await h.status(id);
+    const expected = ['failed', 'applied', 'multiple'].includes(scenario);
+    assert.equal(attempts, Number(expected), scenario);
+    assert.equal(before.installationStatus, ['cancelled', 'failed'].includes(scenario) ? 'failed' : 'completed');
+    if (!expected) continue;
+    assert.equal(before.restart.status, 'requested');
+    assert.equal(before.dependencyRecovery[0].status, 'unverified');
+    h.current.stop();
+    const cold = h.mount('1.0.1', 'cold');
+    await cold.settled();
+    assert.equal((await h.status(id, cold)).restart.status, 'needs_review');
+    entry.fiberPhase = 'active';
+    if (scenario === 'multiple') {
+      assert.equal((await h.status(id, cold)).restart.status, 'needs_review');
+      second.fiberPhase = 'active';
+    }
+    const result = await h.status(id, cold);
+    assert.equal(result.restart.status, scenario === 'failed' ? 'needs_review' : 'verified');
+    assert.deepEqual(result.dependencyRecovery[0], { entry: 'catalog', status: 'active' });
+    assert.equal(result.dependencyRecovery.length, scenario === 'multiple' ? 2 : 1);
+    assert.equal(result.items[0].result.application, scenario === 'failed' ? 'failed' : 'applied');
+    assert.equal(attempts, 1);
+  }
 });

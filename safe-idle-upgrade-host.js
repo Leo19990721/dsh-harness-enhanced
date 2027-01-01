@@ -7,10 +7,15 @@ import { setTimeout as delay } from 'node:timers/promises';
 import manifest from './package.json' with { type: 'json' };
 import { attachDesktop, waitForDesktop, watchNativeUpdates } from './desktop-restart.js';
 import { restartContinuation } from './restart-continuation.js';
+import { isDirectOwnerInput, isForeignSource } from './turn-source.js';
 import { isReportTurn, observeUntil, rootOf, safeCode, upgradeActivity } from './safe-idle-upgrade-runtime.js';
-import { cleanUpgradeArchives, inspectUpgradeArchive, prepareUpgradeDirectory, readInstallWitness, stageUpgradeArchive, upgradeLedger } from './safe-idle-upgrade-storage.js';
+import { cleanUpgradeArchives, hoistedDependency, inspectUpgradeArchive, prepareUpgradeDirectory, readInstallWitness, stageUpgradeArchive, upgradeLedger } from './safe-idle-upgrade-storage.js';
 
 const NAME = 'safe_idle_plugin_upgrade';
+const RESTART = 'restart_desktop';
+const standalone = batch => batch?.action === RESTART;
+const resumeOutcome = batch => batch?.movedImport ? 'dependency_check' : batch?.action ?? batch?.status;
+const MANUAL_RESTART = '自动重开未完成。请核对原因，保存工作后正常退出并重新打开 DeepSeek Harness。';
 const IDLE_QUIET_MS = 2_000;
 const INTERRUPT_QUIET_MS = 100;
 const STOP_GRACE_MS = 1_500;
@@ -52,12 +57,64 @@ function installFacts(row) {
   return { version: row?.version ?? null, installed: row?.installed === true, enabled: row?.enabled === true };
 }
 
+// A scheduled wake, another agent, a receipt or an inherited user message
+// cannot authorize closing Desktop. Bind the approval to this open root turn.
+function restartTurn(agent, rootId) {
+  const { session } = agent;
+  if (agent.id !== rootId || session.header.origin === 'subagent' || agent.status === 'idle') return;
+  let owner = false;
+  for (let i = session.seq - 1; i >= session.inheritedEventCount; i--) {
+    const ev = session.eventAt(i);
+    if (ev.type === 'turn/end') return;
+    if (ev.type === 'turn/start') return owner ? i : undefined;
+    if (ev.type !== 'user/message' || ev.surfaceOp !== 'append') continue;
+    const source = ev.data.source;
+    if (isForeignSource(source)) return;
+    if (source.kind === 'user') {
+      if (ev.sourceEventSeqs || ev.ignorable || !isDirectOwnerInput(source) || source.form !== undefined) return;
+      owner = true;
+    } else if (['schedule', 'webhook', 'goal'].includes(source.kind)
+      || (source.kind.startsWith('plugin:') && source.form !== 'instructions')) return;
+  }
+}
+
+function ownerTookOver(batch, agent) {
+  const session = agent?.session;
+  if (!session || session.eventAt(batch.ownerTurn)?.type !== 'turn/start') return true;
+  for (let i = session.seq - 1; i > batch.ownerTurn; i--) {
+    const ev = session.eventAt(i);
+    if (ev.type === 'turn/start' || (ev.type === 'turn/end' && ev.data?.reason?.reason?.kind === 'user')) return true;
+  }
+  return false;
+}
+
+// Diagnostics may contain paths, credentials or plugin-controlled prose. Never
+// include free text from a warning/error in the tool or Desktop projection.
+function activationIssues(result) {
+  const issues = new Map();
+  const warnings = Array.isArray(result?.warnings) ? result.warnings.slice(0, 100) : [];
+  for (const text of [...warnings, result?.error?.diagnostic]) {
+    if (typeof text !== 'string') continue;
+    for (const line of text.slice(0, 16384).split(/\r?\n/u)) {
+      const match = /^([a-z0-9][\w.-]{0,95}) \(((?:@[\w.-]+\/)?[\w.-]{1,160})\): (failed to import|failed|pending)(?=:| |$)/iu.exec(line);
+      if (!match) continue;
+      const [, entry, name, kind] = match;
+      const reason = kind === 'pending' ? 'pending' : kind === 'failed' ? 'activation_failed'
+        : /: failed to import: Error: ENOENT: /u.test(line) ? 'import_missing' : 'import_failed';
+      issues.set(entry, { entry, name, reason, line });
+      if (issues.size >= 16) return [...issues.values()];
+    }
+  }
+  return [...issues.values()];
+}
+
 function projectResult(result) {
   const application = result?.application;
   if (!APPLICATIONS.has(application)) return;
   const error = safeCode(result.error?.code), restartReason = safeCode(result.restartReason);
   const { exitCode, timedOut, kind } = result.packageResult ?? {};
   const failureKind = safeCode(kind);
+  const issues = activationIssues(result).map(({ entry, reason }) => ({ entry, reason }));
   return {
     application,
     ...(typeof result.changed === 'boolean' && { changed: result.changed }),
@@ -65,15 +122,60 @@ function projectResult(result) {
     ...(restartReason && { restartReason }),
     ...(error && { error: { code: error } }),
     ...(result.warnings?.length && { warningCount: result.warnings.length }),
+    ...(issues.length && { activationIssues: issues }),
     ...(Number.isSafeInteger(exitCode) && { packageResult: { exitCode,
       ...(timedOut === true && { timedOut: true }), ...(failureKind && { kind: failureKind }) } }),
   };
 }
 
+function affectedEntry(bundles, entries, { entry, name, version }) {
+  const bundle = bundles?.find(row => row.name === name && row.installed && row.enabled && !row.error
+    && row.availability === 'profile' && row.version && (!version || row.version === version));
+  const target = bundle?.rows?.find(row => row.rowId === entry && row.moduleName === name && row.entryId);
+  const plugin = target && entries?.find(row => row.entryId === target.entryId && row.moduleName === name && row.enabled);
+  if (plugin) return { version: bundle.version, phase: plugin.fiberPhase };
+}
+
+async function movedImports(batch, manager, profileDir, signal) {
+  const issues = [];
+  for (const { name, version, result } of batch.items) {
+    if (!result || result.stage !== 'enable' || result.bundle !== name || result.version !== version
+        || result.packageResult?.exitCode !== 0 || result.packageResult.timedOut || result.packageResult.unmet || result.packageResult.incompatible) return;
+    const failed = result.application === 'failed' && result.error?.code === 'operation-error';
+    if (!['applied', 'restart-required'].includes(result.application) && !failed) return;
+    const candidates = activationIssues(failed ? { error: result.error } : result).filter(issue => issue.reason === 'import_missing');
+    if (failed && !candidates.length) return;
+    if (result.changed === true) issues.push(...candidates);
+  }
+  if (!issues.length) return;
+  const [bundles, entries] = await Promise.all([manager.listBundles(), manager.listPlugins()]);
+  const found = new Map();
+  for (const issue of issues) {
+    signal.throwIfAborted();
+    const { entry, name } = issue;
+    const target = affectedEntry(bundles, entries, issue);
+    if (target?.phase !== null || found.has(entry) || !await hoistedDependency(profileDir, issue, target.version, signal)) continue;
+    found.set(entry, { entry, name, version: target.version });
+  }
+  if (found.size) return [...found.values()];
+}
+
 // Inventory and receipts are different evidence. Only a later Host can turn a
 // restart-required receipt into a verified activation, never a same-process HMR.
 async function activated(batch, manager, self, runId, filename) {
-  if (active(batch) || !batch.items.some(item => ['restart-required', 'applied'].includes(item.status))) return batch;
+  if (standalone(batch)) {
+    const previousStatus = batch.restart?.status;
+    if (batch.runId && batch.runId !== runId && previousStatus === 'requested') {
+      return { ...batch, status: 'completed', restart: { status: 'verified', previousStatus } };
+    }
+    if (previousStatus === 'cancelled') return { ...batch, status: 'cancelled' };
+    if (batch.runId !== runId || !['waiting', 'starting', 'requested'].includes(previousStatus)) {
+      return { ...batch, status: 'needs_review', restart: ['waiting', 'starting'].includes(previousStatus)
+        ? { status: 'needs_review', previousStatus } : batch.restart };
+    }
+    return batch;
+  }
+  if (active(batch) || (!batch.movedImport && !batch.items.some(item => ['restart-required', 'applied'].includes(item.status)))) return batch;
   const view = { ...batch, items: batch.items.map(item => ({ ...item })) };
   // The queue deadline is not the installation time. A pre-runId receipt is
   // cold only when the saved ledger itself predates this Host, not just HMR.
@@ -84,8 +186,9 @@ async function activated(batch, manager, self, runId, filename) {
     try { return await observeUntil(read(), timeout); }
     catch { return undefined; }
   };
+  const names = [...new Set([...batch.items, ...batch.movedImport ?? []].map(item => item.name))];
   const [bundles, entries] = await Promise.all([
-    inventory(() => manager.listBundles({ names: batch.items.map(item => item.name) })),
+    inventory(() => manager.listBundles({ names })),
     inventory(() => manager.listPlugins()),
   ]);
   for (const item of view.items) {
@@ -108,6 +211,16 @@ async function activated(batch, manager, self, runId, filename) {
   if (verify || (sameProcess && batch.status === 'partial')) finish(view);
   if (verify) view.restart = { ...batch.restart, status: view.items.every(item => item.status === 'applied') ? 'verified' : 'needs_review',
     previousStatus: safeCode(batch.restart?.status) };
+  if (batch.movedImport) {
+    view.dependencyRecovery = batch.movedImport.map(target => ({ entry: target.entry,
+      status: affectedEntry(bundles, entries, target)?.phase === 'active' ? 'active' : 'unverified' }));
+    const restored = view.dependencyRecovery.every(target => target.status === 'active');
+    if (!sameProcess && batch.restart?.status === 'requested') {
+      view.restart = { status: restored && view.items.every(i => i.runtime?.status === 'active' || i.runtime?.status === 'not-selected')
+        ? 'verified' : 'needs_review', previousStatus: 'requested' };
+    }
+    if (view.status === 'completed' && (!restored || view.restart?.status === 'needs_review')) view.status = sameProcess ? 'restart-required' : 'needs_review';
+  }
   return view;
 }
 
@@ -117,14 +230,16 @@ function archiveFacts({ name, version, path, size, sha256 }) {
 
 function projectBatch(batch, redact) {
   const { id, status, deadline, enabled, reportMessageId, report, blockers, items } = batch;
-  return { id, status, deadline, enabled, reportMessageId, desktopNoticeConfirmed: shownOnDesktop(report), report: {
+  return { id, status, deadline, ...(standalone(batch) ? { action: RESTART } : { enabled }), ...(batch.dependencyRecovery && { dependencyRecovery: batch.dependencyRecovery }),
+    reportMessageId, desktopNoticeConfirmed: shownOnDesktop(report), report: {
     status: report.status, ...(safeCode(report.reason) && { reason: report.reason }), ...(safeCode(report.code) && { code: report.code }),
   }, ...(batch.restart && { restart: { status: safeCode(batch.restart.status),
     ...(safeCode(batch.restart.previousStatus) && { previousStatus: batch.restart.previousStatus }),
     ...(safeCode(batch.restart.reason) && { reason: batch.restart.reason }),
     ...(typeof batch.restart.manualNoticeConfirmed === 'boolean' && { manualNoticeConfirmed: batch.restart.manualNoticeConfirmed }),
   } }),
-  ...(status === 'restart-required' && !['waiting', 'starting', 'requested'].includes(batch.restart?.status)
+  ...(standalone(batch) && (batch.restart?.status === 'manual_required' || helperUnavailable(batch.restart?.status)) && { nextStep: MANUAL_RESTART }),
+  ...(!standalone(batch) && (status === 'restart-required' || batch.movedImport && batch.restart?.status === 'manual_required') && !['waiting', 'starting', 'requested'].includes(batch.restart?.status)
     && !reportPending(report) && { nextStep: MANUAL_REOPEN }),
   ...(batch.continuation && { continuation: { persisted: batch.continuation.persisted, needsReview: batch.continuation.needsReview,
     ...(batch.continuation.goals && { goals: { expected: batch.continuation.goals.expected, armed: batch.continuation.goals.armed } }),
@@ -249,10 +364,12 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
       } finally { nativeRestart = undefined; }
     },
   });
+  function nativeRequired(batch) {
+    return batch.status === 'restart-required' && batch.items.some(item => item.status === 'restart-required' && item.result?.changed === true
+      && (batch.enabled || item.previous?.enabled));
+  }
   function shouldRestart(batch) {
-    return batch?.runId === runId && batch.status === 'restart-required'
-      && batch.items.some(item => item.status === 'restart-required' && item.result?.changed === true
-        && (batch.enabled || item.previous?.enabled)) && Date.now() < batch.deadline;
+    return batch?.runId === runId && Date.now() < batch.deadline && (standalone(batch) || batch.movedImport || nativeRequired(batch));
   }
   function batchWillRestart(batch) {
     if (!shouldRestart(batch)) return false;
@@ -266,14 +383,14 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
     const batch = store.batches[cp.id];
     if (batch) {
       if (batch.runId && batch.runId !== runId) return true;
-      if (active(batch) || batchWillRestart(batch)) return false;
+      if (active(batch) || batchWillRestart(batch) || needsReport(batch)) return false;
     }
     return !shared.parking || shared.parking.signal.aborted;
   }
 
   async function manualNotice(batch) {
     if (archived(batch.rootId)) return;
-    const confirmed = await showNotice(batch.id, `插件批次 ${batch.id.slice(0, 8)} 自动重开未完成。${MANUAL_REOPEN}`);
+    const confirmed = await showNotice(batch.id, standalone(batch) ? MANUAL_RESTART : `插件批次 ${batch.id.slice(0, 8)} 自动重开未完成。${MANUAL_REOPEN}`);
     await update(batch.id, async (live, save) => {
       live.restart.manualNoticeConfirmed = confirmed;
       await save();
@@ -303,24 +420,41 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
   async function restartAfterNotice(batch) {
     const force = isInterrupt(batch);
     const valid = () => !signal.aborted && cancelledRestart !== batch.id && !archived(batch.rootId) && Date.now() < batch.deadline;
+    if (standalone(batch) && force && stopGraceMs > 0) {
+      // Give the initiating tool result time to reach the session before parkAll.
+      await sleep(Math.min(stopGraceMs, Math.max(0, batch.deadline - Date.now())));
+    }
     if (!await prepareRestart(batch)) {
       if (batch.restart.status === 'manual_required' && desktop) await manualNotice(batch);
       return;
     }
     let status, reason;
     try {
+      const takeover = standalone(batch) && force && ownerTookOver(batch, get('agents').get(batch.rootId));
+      const recheck = batch.movedImport && !nativeRequired(batch) ? () => stillMissing(batch) : undefined;
+      if (takeover || (recheck && !await recheck())) {
+        await update(batch.id, async (live, save) => {
+          if (live.restart.status !== 'waiting') return;
+          live.restart = { status: 'cancelled', reason: takeover ? 'user_takeover' : 'dependency_recheck' };
+          await save();
+        });
+        return;
+      }
       status = await waitForDesktop({ desktop, activity, continuation, get, id: batch.id, rootId: batch.rootId, signal, valid, idleQuietMs, pollMs,
         diagnostic: code => { reason = safeCode(code); },
-        force, stopTimeoutMs,
-        commit: () => ledger.change(async (store, save) => {
-          const live = store.batches[batch.id];
-          if (!valid() || store.latestId !== batch.id || live.restart?.status !== 'waiting'
-              || (!force && !shownOnDesktop(live.report)) || !shouldRestart(live)) return false;
-          // The one-shot intent is not evidence that Quit actually ran.
-          live.restart.status = 'starting';
-          await save();
-          return true;
-        }, signal),
+        force, stopTimeoutMs, recheck, outcome: batch.movedImport || standalone(batch) ? resumeOutcome(batch) : 'restart-required',
+        commit: async () => {
+          if (recheck && !await recheck()) return false;
+          return ledger.change(async (store, save) => {
+            const live = store.batches[batch.id];
+            if (!valid() || store.latestId !== batch.id || live.restart?.status !== 'waiting'
+                || (!force && !shownOnDesktop(live.report)) || !shouldRestart(live)) return false;
+            // The one-shot intent is not evidence that Quit actually ran.
+            live.restart.status = 'starting';
+            await save();
+            return true;
+          }, signal);
+        },
         invoked: () => update(batch.id, async (live, save) => {
           if (live.restart.status !== 'starting') return;
           live.restart.status = 'requested';
@@ -365,6 +499,13 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
   }
 
   async function queue(args, exec, { agent, rootId }) {
+    const restartOnly = standalone(args);
+    const ownerTurn = restartOnly ? restartTurn(agent, rootId) : undefined;
+    if (restartOnly) {
+      if (ownerTurn === undefined || archived(rootId)) throw new Error('Desktop restart requires a direct owner request in the current root turn.');
+      if (args.paths !== undefined || args.enabled !== undefined || args.id !== undefined) throw new Error('Do not pass paths, enabled or id for a Desktop restart.');
+      if (typeof desktop?.restart !== 'function') throw new Error('Desktop restart is unavailable in this Host.');
+    }
     const root = agent.id === rootId ? agent : get('agents').get(rootId);
     if (isReportTurn(agent.session) || (root && root !== agent && isReportTurn(root.session))) {
       throw new Error('This turn was started by an upgrade receipt; only status and cancel are allowed.');
@@ -374,12 +515,16 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
     if (typeof policy?.resolve !== 'function' || typeof approveEscalation !== 'function') throw new Error('Native plugin management approval is unavailable');
     const { mode } = policy.resolve({ session: agent.session });
     if (mode !== 'danger-full-access' && typeof approver?.request !== 'function') throw new Error('Native plugin management approval is unavailable');
-    if (!Array.isArray(args.paths) || !args.paths.length) throw new Error('paths must contain at least one absolute .tgz path');
+    if (!restartOnly && (!Array.isArray(args.paths) || !args.paths.length)) throw new Error('paths must contain at least one absolute .tgz path');
     if (args.interrupt !== undefined && typeof args.interrupt !== 'boolean') throw new Error('interrupt must be a boolean');
     const timeout = waitTimeout(args.waitTimeoutMs), enabled = args.enabled ?? true, interrupt = args.interrupt ?? true;
     const callSignal = exec.signal ? AbortSignal.any([exec.signal, signal]) : signal;
     const available = store => {
       const latest = store.batches[store.latestId];
+      if (restartOnly && (restartTurn(agent, rootId) !== ownerTurn || archived(rootId)
+          || Object.values(store.batches).some(b => standalone(b) && b.rootId === rootId && b.ownerTurn === ownerTurn))) {
+        throw new Error('Desktop restart requires a fresh owner turn; check the previous batch status.');
+      }
       if (active(latest) || batchWillRestart(latest) || needsReport(latest)
           || Boolean(store.checkpoint) || Boolean(shared.parking && !shared.parking.signal.aborted)) {
         throw new Error('An upgrade batch is already active in this profile');
@@ -391,14 +536,15 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
     try {
       available(await ledger.read());
       const items = [];
-      for (const path of args.paths) items.push(await inspectUpgradeArchive(path, callSignal));
+      for (const path of args.paths ?? []) items.push(await inspectUpgradeArchive(path, callSignal));
       if (new Set(items.map(item => item.name)).size !== items.length) throw new Error('Each bundle name must be unique within the batch');
       items.sort((a, b) => Number(a.name === self.name) - Number(b.name === self.name));
       const modeNote = interrupt
         ? 'Active chats, subagents and background jobs will be stopped immediately, then eligible root sessions and interrupted continuable children will automatically resume after the upgrade or restart.'
         : 'All chats including this one can pause between steps. If needed, Windows Desktop requests one restart after the Desktop notice is rendered and drafts are clear. Eligible tasks resume in their original sessions via a plugin follow-up after restart or cancellation.';
       const granted = await approveEscalation({ requestedMode: 'danger-full-access', effectiveMode: policy.resolve({ session: agent.session }).mode, subject: 'plugin management operation',
-        justification: `${NAME} ${JSON.stringify({ action: 'install_bundle', enabled, interrupt, items })}. ${modeNote} Profile changes persist across sessions; installed Host code runs outside the workspace sandbox.`,
+        justification: restartOnly ? `${NAME} restart_desktop (interrupt: ${interrupt}). Quit and relaunch DeepSeek Harness Desktop once without installing software. ${modeNote} Save unsent work; attachments may be lost.`
+          : `${NAME} ${JSON.stringify({ action: 'install_bundle', enabled, interrupt, items })}. ${modeNote} Profile changes persist across sessions; installed Host code runs outside the workspace sandbox.`,
       }, { approver, agent, callId: exec.callId, toolName: NAME, signal: callSignal });
       if (granted !== 'danger-full-access') throw new Error('Native plugin management approval was not granted');
       const { active: blockers } = await activity.sample(callSignal);
@@ -406,21 +552,22 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
         available(store);
         callSignal.throwIfAborted();
         const id = randomUUID(), deadline = Date.now() + timeout;
-        store.batches[id] = { id, runId, status: 'queued', rootId, callerId: agent.id, deadline, enabled, interrupt,
+        store.batches[id] = { id, runId, rootId, callerId: agent.id, deadline, interrupt,
+          ...(restartOnly ? { action: RESTART, ownerTurn, status: 'restart-required', restart: { status: 'waiting' } } : { status: 'queued', enabled }),
           reportMessageId: randomUUID(), report: { status: 'pending' }, items: items.map(item => ({ ...item, status: 'queued' })) };
         store.latestId = id;
         await save();
         return { id, deadline };
       }, callSignal);
       start();
-      return { id, status: 'queued', deadline, items, activeSummary: visibleActivity(blockers, rootId) };
+      return { id, status: 'queued', ...(restartOnly && { action: RESTART }), deadline, items, activeSummary: visibleActivity(blockers, rootId) };
     } finally { shared.enqueuing = false; }
   }
 
   async function execute(args, exec) {
     signal.throwIfAborted();
     const owner = caller(exec);
-    if (args.action === 'install_bundle') return queue(args, exec, owner);
+    if (args.action === 'install_bundle' || standalone(args)) return queue(args, exec, owner);
     if (args.action === 'status') {
       const store = await ledger.read();
       const visible = batch => batch?.rootId === owner.rootId && (owner.agent.id === owner.rootId || batch.callerId === owner.agent.id);
@@ -429,7 +576,7 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
       if (!batch) return { ...(args.id !== undefined && { id: args.id }), status: 'not_found' };
       const redact = rows => visibleActivity(rows, owner.rootId);
       const effective = await activated(batch, get('pluginManager'), self, runId, filename);
-      return { ...projectBatch(effective, redact), installationStatus: batch.status,
+      return { ...projectBatch(effective, redact), installationStatus: standalone(batch) ? 'not_applicable' : batch.status,
         ...(args.includeActive && { active: redact(activity.active()) }) };
     }
     if (args.action !== 'cancel' || !args.id) throw new Error('cancel requires a batch id');
@@ -778,8 +925,11 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
     await mark({ status: 'sending', channel: 'desktop' });
     const label = { completed: '已完成', 'restart-required': '已保存', partial: '部分已完成', failed: '失败',
       cancelled: '已取消', timed_out: '已超时', needs_review: '待核对' }[batch.status];
-    const summary = `插件升级${label}（批次 ${batch.id.slice(0, 8)}）。`;
-    const detail = batch.restart?.status === 'manual_required' ? `自动重开不可用。${MANUAL_REOPEN}`
+    const issues = batch.items.flatMap(item => activationIssues(item.result));
+    const summary = standalone(batch) ? `Desktop 重开请求（批次 ${batch.id.slice(0, 8)}）。`
+      : batch.movedImport ? `插件依赖位置已变，原宿主仍在加载旧路径（批次 ${batch.id.slice(0, 8)}）。`
+      : `插件升级${label}（批次 ${batch.id.slice(0, 8)}）。` + (issues.length ? '存在插件激活警告，请核对相关功能。' : '');
+    const detail = batch.restart?.status === 'manual_required' ? (standalone(batch) ? MANUAL_RESTART : `自动重开不可用。${MANUAL_REOPEN}`)
       : batch.restart?.status === 'waiting'
       ? (isInterrupt(batch)
         ? '准备重开 DeepSeek Harness，重开后将尝试续跑此前暂停的会话。'
@@ -795,6 +945,16 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
   async function sweep() {
     try { await cleanUpgradeArchives(profileDir, archives, withFileLock, signal); }
     catch (error) { if (!signal.aborted) warn('safe idle upgrade: archive cleanup deferred', error); }
+  }
+
+  async function detectMovedImport(batch) {
+    const guard = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
+    try { return await observeUntil(movedImports(batch, get('pluginManager'), profileDir, guard), guard); }
+    catch { signal.throwIfAborted(); }
+  }
+  async function stillMissing(batch) {
+    const now = await detectMovedImport(batch);
+    return now?.some(row => batch.movedImport.some(old => row.entry === old.entry && row.name === old.name && row.version === old.version));
   }
 
   async function drain() {
@@ -827,6 +987,18 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
             return;
           }
           if (unsent) {
+            // Only the current, just-settled installation can request recovery.
+            // Never revisit historical warnings or convert a failed install to success.
+            if (unsent === batch && !batch.restart && batch.runId === runId && batch.report.status === 'pending'
+                && ['completed', 'partial', 'failed', 'restart-required'].includes(batch.status) && Date.now() < batch.deadline && !archived(batch.rootId)) {
+              const moved = await detectMovedImport(batch);
+              if (moved) await update(batch.id, async (live, save) => {
+                if (live.restart || live.report.status !== 'pending') return;
+                live.movedImport = batch.movedImport = moved;
+                live.restart = batch.restart = { status: 'waiting' };
+                await save();
+              });
+            }
             if (unsent === batch && (!batch.restart || batch.restart.status === 'waiting')
                 && batch.report.status === 'pending' && shouldRestart(batch)) {
               await prepareRestart(batch);
@@ -846,7 +1018,7 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
             if (latestBatch && !active(latestBatch) && !batchWillRestart(latestBatch)) {
               // Always release parking (even when 0 checkpoint rows were persisted).
               await continuation.release(latestBatch.id, {
-                outcome: latestBatch.status,
+                outcome: resumeOutcome(latestBatch),
                 restarted: Boolean(latestBatch.runId && latestBatch.runId !== runId),
               });
             }
@@ -856,12 +1028,12 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
               const orphanedNative = !cpBatch && !nativeRestart && (!shared.parking || shared.parking.signal.aborted);
               if (ownBatchDone || orphanedNative) {
                 await continuation.release(latestStore.checkpoint.id, {
-                  outcome: cpBatch?.status,
+                  outcome: resumeOutcome(cpBatch),
                   restarted: Boolean(cpBatch?.runId && cpBatch.runId !== runId),
                 });
               }
             }
-            await sweep();
+            if (!standalone(latestBatch)) await sweep();
             if (!wake) return;
           }
         }
@@ -891,7 +1063,7 @@ export function createSafeIdleUpgrade({ get, on, profileDir, dataDir, self, free
         if (canRecoverCheckpoint(store)) {
           const cpBatch = store.batches[store.checkpoint.id];
           await continuation.recover(store.checkpoint, {
-            outcome: cpBatch?.status,
+            outcome: resumeOutcome(cpBatch),
             restarted: !cpBatch || Boolean(cpBatch.runId && cpBatch.runId !== runId),
           });
         }
@@ -928,9 +1100,9 @@ export function registerSafeIdleUpgradeHost(ctx, timing) {
     scope.effect(() => () => engine.dispose(), 'harness-enhanced: stop safe idle upgrade worker');
     scope.tools.register(defineTool({
       name: NAME,
-      description: 'Queue local plugin upgrades. By default (interrupt: true), immediately stops active chats, subagents and jobs, installs bundles, then resumes eligible roots and interrupted continuable children after upgrade or restart. Pass interrupt: false only when asked to wait for idle. If automatic restart is unavailable, reopen normally; do not reinstall. Check installationStatus, items[].runtime, restart, desktopNoticeConfirmed, continuation.children and continuation.goals separately. Only the root can cancel a queued batch or waiting restart.',
+      description: 'Upgrade local plugins or restart Desktop without installing. Use restart_desktop once only for a direct owner restart request in this root turn, never on an automated wake. Default: stop running chats, children and jobs; try to resume eligible sessions. Unsent attachments may be lost. Check status first; never reinstall to restart. Verify restart, runtime, activationIssues and continuation separately. Only the root can cancel a queued batch or waiting restart.',
       parameters: {
-        action: { type: 'string', required: true, enum: ['install_bundle', 'status', 'cancel'] },
+        action: { type: 'string', required: true, enum: ['install_bundle', 'restart_desktop', 'status', 'cancel'] },
         paths: { type: 'array', items: { type: 'string' }, description: 'Absolute paths to already-downloaded local .tgz files; required for install_bundle.' },
         waitTimeoutMs: { type: 'integer', description: 'Maximum milliseconds to wait for idle/settlement; 1 to 86,400,000, defaults to 1,800,000.' },
         enabled: { type: 'boolean', description: 'Select installed bundles for activation; false preserves the existing selection. Defaults to true.' },

@@ -1343,6 +1343,12 @@ export function restartContinuation({ get, on, ledger, shared, freezeMessage, si
   }
 
   function buildContinuationText(row, { outcome, restarted }) {
+    if (outcome === 'dependency_check') {
+      return `${restarted ? '宿主已重新启动' : '原进程已恢复，重开尚未确认'}。升级时发现插件依赖路径变化，请核对原批次的安装记录和受影响条目的实际运行状态，继续原任务。勿重复安装或重开。`;
+    }
+    if (outcome === 'restart_desktop') {
+      return `${restarted ? '宿主已重新启动' : '自动重开未完成，已在原进程恢复'}。请先核对原批次和实际功能，继续此前未完成的工作。不要重复重开或重放已执行的操作。原有授权范围不变。`;
+    }
     if (row.mode !== 'interrupt') {
       return `插件升级时，原任务已暂停在第 ${row.turn} 轮第 ${row.step} 步之后。请根据原会话中已保存的工具结果，从下一步继续未完成的工作。不要重放已完成的操作或重复执行定时提醒；结果不明的操作先核实。原有授权范围不变。`;
     }
@@ -1557,7 +1563,7 @@ export function restartContinuation({ get, on, ledger, shared, freezeMessage, si
         // Native send verifies the immutable creation ancestry and capacity,
         // including when the original child has been unloaded by Desktop.
         const messageId = await get('subagents').sendMessage(agent, child.id, [{ type: 'text',
-          text: '插件升级中断了你的工作。请在原授权范围内从已有结果继续，先核对执行状态，避免重复操作。已完成、已取消或暂停的工作不要重做。' }], { signal: guard });
+          text: '宿主维护中断了你的工作。请在原授权范围内从已有结果继续，先核对执行状态，避免重复操作。已完成、已取消或暂停的工作不要重做。' }], { signal: guard });
         if (messageId) resumed++;
       } catch (error) {
         signal.throwIfAborted();

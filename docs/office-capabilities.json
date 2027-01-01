@@ -37,7 +37,7 @@
     },
     {
       "name": "@local/dsh-harness-enhanced",
-      "version": "0.1.66",
+      "version": "0.1.67",
       "features": [
         "会话统计与 Token 用量",
         "目标接续",

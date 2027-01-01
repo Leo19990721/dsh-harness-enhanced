@@ -1739,7 +1739,7 @@ test('the installed Host saves upgrade status across remount without adding a mo
   const binding = await h.mount();
   assert.ok(agent.session instanceof sessions.Session);
   assert.equal(agent.session.cursor, undefined);
-  assert.deepEqual(h.def().parameters.properties.action.enum, ['install_bundle', 'status', 'cancel']);
+  assert.deepEqual(h.def().parameters.properties.action.enum, ['install_bundle', 'restart_desktop', 'status', 'cancel']);
   assert.equal(Object.hasOwn(h.def().parameters.properties, 'idleQuietMs'), false);
   h.answer('rejected');
   await assert.rejects(h.queue(agent), /the user rejected/);
@@ -1773,6 +1773,69 @@ test('the installed Host saves upgrade status across remount without adding a mo
   assert.equal(second.status, 'queued');
   assert.equal((await h.call(agent, { action: 'cancel', id: second.id })).status, 'cancelled');
   assert.equal(h.installs.length, 1);
+});
+
+test('installed Host: restart_desktop returns the batch id to the owner turn before interrupting it', async t => {
+  const { ctx, adapter, ws, approvalAsks } = await collabFixture(t);
+  await ctx.plugin((await fromDsh('dsh-jobs-local')).default);
+  ctx.provide('terminalController', { list: () => [] });
+  ctx.provide('subagents', { waitForTreeWork: async () => false });
+  const installs = [], notices = [], probes = [];
+  ctx.provide('pluginManager', {
+    async listBundles() { return []; },
+    async installBundle(...args) { installs.push(args); throw new Error('unexpected installation'); },
+  });
+  const { registerSafeIdleUpgradeHost } = await import('../../safe-idle-upgrade-host.js');
+  const handoff = Promise.withResolvers(), release = Promise.withResolvers();
+  const binding = registerSafeIdleUpgradeHost(ctx, { pollMs: 10, desktop: {
+    async preflight(_signal, force) { probes.push(force); return true; },
+    async notify(id) { notices.push(id); return true; },
+    async restart(check, _signal, invoked) {
+      const ready = await check();
+      if (ready) await invoked();
+      handoff.resolve(ready);
+      return ready ? 'requested' : 'interrupted';
+    },
+  } });
+  await binding;
+  const { sessionId } = await ctx.sessionController.create({ workspaceId: ws.id, agentPreset: 'fixture' });
+  const agent = ctx.agents.get(sessionId), requestId = randomUUID();
+  adapter.toolSteps = 1;
+  adapter.toolCall = { name: 'safe_idle_plugin_upgrade', arguments: JSON.stringify({ action: 'restart_desktop', waitTimeoutMs: 10_000 }) };
+  // Keep the next step running so only the real restart hook can end turn 1.
+  adapter.onOrdinary = async request => {
+    if (adapter.ordinary.length !== 2) return;
+    request.signal.addEventListener('abort', release.resolve, { once: true });
+    await release.promise;
+  };
+  try {
+    await ctx.sessionController.prompt({ sessionId, requestId, mode: 'steer', content: text('Restart the isolated Desktop once.') }, new AbortController().signal);
+    const receipt = await eventually(() => events(agent.session, 'tool/result')[0], Boolean);
+    const input = events(agent.session, 'user/message').find(e => e.data.source.kind === 'user');
+    assert.equal(input.surfaceOp, 'append');
+    assert.equal(input.data.source.rpcId, requestId);
+    assert.equal(input.data.source.form, undefined);
+    assert.ok(!receipt.data.message.isError, visible(receipt.data.message));
+    const batch = JSON.parse(visible(receipt.data.message));
+    assert.ok(batch.id);
+    assert.equal(batch.action, 'restart_desktop');
+    assert.equal(batch.status, 'queued');
+    assert.equal(approvalAsks.length, 1);
+    assert.equal(await within(handoff.promise, 8_000), true);
+    await within(agent.whenIdle());
+    const end = events(agent.session, 'turn/end')[0];
+    assert.ok(receipt.seq < end.seq);
+    assert.equal(end.data.reason.kind, 'aborted');
+    assert.equal(end.data.reason.reason.kind, 'hook');
+    assert.deepEqual(probes, [true]);
+    assert.deepEqual(notices, [batch.id]);
+    assert.deepEqual(installs, []);
+    const status = await ctx.tools.get('safe_idle_plugin_upgrade').execute({ action: 'status', id: batch.id },
+      { agent, callId: llm.ToolCallId('fixture-status'), signal: new AbortController().signal });
+    assert.equal(status.installationStatus, 'not_applicable');
+    assert.equal(status.restart.status, 'requested');
+    assert.equal(status.continuation, undefined);
+  } finally { release.resolve(); await binding.dispose(); }
 });
 
 test('Desktop handoff waits for its notice and native durability with an offline model route', async t => {
@@ -2618,7 +2681,7 @@ for (const { title, cold, relay } of [
   const inputs = resumed.filter(e => e.type === 'user/message' && e.data.source.kind === 'agent-message');
   assert.deepEqual(inputs.map(e => e.data.id), [active.messageId, sent[0].messageId]);
   assert.equal(inputs[1].data.source.senderSessionId, owner.id);
-  assert.match(visible(inputs[1].data), /插件升级/);
+  assert.match(visible(inputs[1].data), /宿主维护中断了你的工作。请在原授权范围内从已有结果继续/);
   assert.ok(stopped.seq < inputs[1].seq);
   assert.deepEqual(resumed.filter(e => e.type === 'turn/end').map(e => e.data.reason.kind), ['aborted', 'completed']);
   assert.equal((await history(after, idle)).filter(e => e.type === 'turn/start').length, 1);

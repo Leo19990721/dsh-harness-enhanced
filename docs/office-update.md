@@ -9,7 +9,7 @@
 ## 先检查，再选一条路径
 
 1. 确认是 Windows Desktop 办公环境，独立同步环境沿用其原维护方式。核对原生插件管理器、各包启用选择和实际运行状态、未完成的批次和本机模型目录。有未结操作先查原回执。**按本机实际能力逐项处理**：主程序版本不同照常检查，较新插件保留并验证可用性；只跳过手动停用、来源不明或无法升级的包及其直接依赖项。保留审批、权限、账号和个人选择，不升级主程序或添加版本豁免。不要输出账号、密钥、代理、历史聊天或配置全文。
-2. 助手自行下载 [办公介质](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/office-0.1.66-r1/dsh-office-0.1.66-r1.zip) 和[同版校验文件](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/office-0.1.66-r1/dsh-office-0.1.66-r1.zip.sha256)。核对仓库 `Leo19990721/dsh-harness-enhanced` 该版本 Release 中同名资产的 SHA-256、大小及校验文件；校验不通过停下，不执行。通过后完整解压到本机新建的独立目录，勿覆盖旧文件。不需要克隆仓库、全局 Node、登录 GitHub 或手工寻找版本。网络中断仅有限重试读取，可复用校验通过的同版介质。不可放宽 TLS、代理或权限设置。
+2. 助手自行下载 [办公介质](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/office-0.1.67-r1/dsh-office-0.1.67-r1.zip) 和[同版校验文件](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/office-0.1.67-r1/dsh-office-0.1.67-r1.zip.sha256)。核对仓库 `Leo19990721/dsh-harness-enhanced` 该版本 Release 中同名资产的 SHA-256、大小及校验文件；校验不通过停下，不执行。通过后完整解压到本机新建的独立目录，勿覆盖旧文件。不需要克隆仓库、全局 Node、登录 GitHub 或手工寻找版本。网络中断仅有限重试读取，可复用校验通过的同版介质。不可放宽 TLS、代理或权限设置。
 3. 下面的脚本用 Windows PowerShell 5.1 `-NoProfile -File` 在解压目录分别运行，子进程 `PSModulePath` 只用系统 WindowsPowerShell 模块目录。不要把命令行传给用户自行拼装。以本机 `DSH_HOME` 为准，不指到其他电脑或账户。先运行 `install-plugins.ps1 -Profile office -PlanOnline`。只校验和暂存，**不加 `-Install`**。待升级归档在本机的 `plugin-packages`，不要删。
 
 ## 已装环境优先在线
@@ -22,7 +22,7 @@
 - **只提交最新计划的 `paths`**。`policyRequired: true` 表示当前是预览，请先完成上述策略检查和设置，再重新运行 `-PlanOnline`，确认 `policyRequired: false`。`prepared` 只表示已准备介质。`blockedBy` 非空时停止在线提交。若阻塞项全部列在 `restore`，按下方离线修复入口先补回原引用；旧归档缺失时可能还要联网获取已核准的原版本。其他不安全或无法解析的引用须先核实，暂缓插件写入。`legacy-reference` 表示个人补丁仍引用旧版压缩模块，保留原主包，请本人确认如何迁移定制。其他配置可单独检查。
 - 对已采用办公版规则的环境运行 `update-office-rules.ps1`（只更新托管区，保留手写追加；已有非办公规则不接管）。运行 `setup-playwright-office.ps1 -Check` 静态检查隔离浏览器，定制或停用原样保留。托管依赖缺失时，等在线批次结清后只修复该项。
 - 保留订阅、模型授权、当前会话、账号池和内网服务。`update-office-models.ps1 -Check` 只核实原设置；返回 2 表示手选、停用、定制或来源待核，不能用另一入口覆盖。
-- 每阶段只提交一次非空 `paths`，沿用计划的 `enabled`，交给 `safe_idle_plugin_upgrade`，`action: install_bundle`，支持 `interrupt` 时显式传 `false`。记录批次号，结束该轮让宿主安装，不在本轮等自己空闲。批次结清后复核实际加载；若需重开，请本人保存工作并从托盘正常退出再打开。不自动重投或强退。
+- 提交前记录本机已启用且运行正常的插件（包括第三方）的包名、模块、行 ID 和运行状态。每阶段只提交一次非空 `paths`，沿用计划的 `enabled`，交给 `safe_idle_plugin_upgrade`，`action: install_bundle`，支持 `interrupt` 时显式传 `false`。记录批次号，结束该轮让宿主安装，不在本轮等自己空闲。批次结清后复核实际加载；如有警告，先按下节检查。
 
 | `phase` | 助手的下一步 |
 |---|---|
@@ -31,7 +31,16 @@
 | `verify-compaction` | 旧主包仍有内嵌压缩，先保留它。核实独立包 `@local/dsh-harness-compaction` 版本、来源、选中状态，且原生 `list_plugins` 中同模块 `harness-compaction` 启用、`fiberPhase` 为 `active`，无未结批次，才可加 `-CompactionActive` 重新规划。未确认时仅处理独立项。 |
 | `update` | 执行本轮其余升级，`enabled: false` 保留原选择。核对主包最后，完成后重新自检。 |
 
-从 `0.1.65-r1` 升级到 `0.1.66-r1`：新增会话备忘录 `1.5.1`、[功能清单](office-capabilities.json)和现场快照比对；主包升级到 `0.1.66`，修复本机 Desktop 主控窗口缺少压缩失败后取回文字入口的问题。其余插件保持原版本。新装备忘录先单独启用，批次结清后重新规划主包更新。已有 `link:` 开发版本、未知来源、手停或定制项保留，勿安装第二个入口。若需回退，`recovery` 保留原主包 `0.1.65`，退回会失去上述修复；撤回首次新增的备忘录须经本人同意，仅停用该包，保留笔记、附件及客户端站点数据。
+从 `0.1.66-r1` 升级到 `0.1.67-r1`：标准安装只更新 Harness Enhanced 主包，新增第三方插件漏载诊断和单独重开 Desktop 的动作。其余七个插件及已有选择保持不变。`recovery` 保留已验真的 `0.1.66` 主包；只回退此次更新会失去这两项新增能力。
+
+从 `0.1.65-r1` 或更早版本升级，还会补会话备忘录 `1.5.1`、[功能清单](office-capabilities.json)、现场快照比对和压缩失败后的文字取回入口。新装备忘录先单独启用，批次结清后重新规划主包更新。已有 `link:` 开发版本、未知来源、手停或定制项保留，勿安装第二个入口。撤回首次新增的备忘录须经本人同意，仅停用该包，保留笔记、附件及客户端站点数据。
+
+## 安装警告和单独重开
+
+1. **先查是否有新失活。** 安装收到警告时，查原批次 `status` 的 `items[].result.activationIssues[]`，只核对 `entry` 和 `reason`：`import_missing` 缺少导入项、`import_failed` 导入失败、`activation_failed` 激活失败、`pending` 尚待确认。不要转发原始日志。用 `list_bundles` 和 `list_plugins` 对照更新前记录，检查原来正常、目前仍选中但运行行缺失或不再活跃的插件，尤其是安装目标之外的第三方条目。手动停用、安装前已有异常及状态未知分别说明；没有更新前记录时，不把现有异常归因于此次更新。安装成功不能代替相关功能验收，勿因警告重投安装。
+2. **先查原批次是否已安排重开。** 若原生回执指向已消失的旧入口，确证插件声明的依赖已移到共享目录、入口和版本相符，且已启用的插件行仍未加载，本批可能按原安全策略尝试一次重开。仅有警告不足以触发重开。查原批次 `status`、`restart.status` 和 `dependencyRecovery[]`，已有安排或已重开时不要再次提交。
+3. **确需单独重开时，由助手在授权范围内执行。** 先提醒保存工作、草稿和附件，重开可能中断任务。仅当本人在主会话本轮明确要求重开 Desktop、没有未结安装或重开批次且当前工具支持时，在该主会话单独调用 `safe_idle_plugin_upgrade`，参数为 `{"action":"restart_desktop"}`，不传 `paths` 或 `enabled`，由本人完成原生审批。更新委托、自动任务、子会话转述和安装警告都不代表单独重开的授权。若入口不可用或执行失败，说明具体原因及未完成事项；只有确需本人操作时，才提示保存工作、从托盘正常退出再打开。不能通过重装插件代替重开。
+4. **重开后复核。** 回查原批次，`restart.status` 为 `verified` 才表示重开已核实。逐项查 `dependencyRecovery[]`：`active` 表示已加载，`unverified` 仍需核查。对照 `continuation` 和原会话回执确认主任务、子会话及目标是否按原意续跑，保留本人手停项。再核对实际版本和受影响的功能；仍有异常就查原因，不循环重装、不反复重开、不强制结束进程。
 
 ## 哪些模型会出现
 
@@ -53,7 +62,7 @@ Gemini 在标准模式直接选择。旧版专属预设已移除；若历史会�
 
 ## 验收
 
-每批结清后查原批次 `status`。首次添加办公标记后，保存工作并正常重开一次，使所有插件按新设置加载。运行 `check-office.ps1 -Json` 和 `update-office-models.ps1 -Check`。按[现场验收](office-setup.md#5-现场验收)重新采集现场入口和工具，用 `check-office.ps1 -LiveSnapshot` 及 `check-office-slots.ps1 -Snapshot` 比对，逐项核对策略、实际版本、备忘录、订阅底栏、压缩和浏览器。安装计划为空、包显示 active 或 CLI 成功都不代表前端生效。保留停用项；缺样本、无对应授权或无法查看界面的项目注明待验。不要发计费消息。批次部分成功时仅在查清原因后继续未执行的独立项。
+每批结清后查原批次 `status`。首次添加办公标记后，确认 Desktop 已在写入标记后正常重开；若尚未重开，按[安装警告和单独重开](#安装警告和单独重开)处理。运行 `check-office.ps1 -Json` 和 `update-office-models.ps1 -Check`。按[现场验收](office-setup.md#5-现场验收)重新采集现场入口和工具，用 `check-office.ps1 -LiveSnapshot` 及 `check-office-slots.ps1 -Snapshot` 比对，逐项核对策略、实际版本、备忘录、订阅底栏、压缩和浏览器。安装计划为空、包显示 active 或 CLI 成功都不代表前端生效。保留停用项；缺样本、无对应授权或无法查看界面的项目注明待验。不要发计费消息。批次部分成功时仅在查清原因后继续未执行的独立项。
 
 **回退前**先说明旧插件可能不识别办公保护。仅撤回本次变动，保留用户补丁和组织政策。旧版订阅增强、工具箱增强、桌控插件不随包分发，须核实本机原归档；缺失时按原发布版本、摘要和锁定记录核对对应归档。不要拿他人的配置补齐。不自动删除办公标记或市场策略；如本人明确要撤回策略，只处理本次新建且内容未改的文件，保留原始文件和改过的文件，正常重开再验收。
 

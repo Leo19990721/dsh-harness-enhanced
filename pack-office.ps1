@@ -143,7 +143,7 @@ try {
     # Older Toolbox Enhanced, Subscriptions and Windows MCP contain retired behavior.
     # Support original references by exact pin, but never redistribute those old binaries.
     $previous = [regex]::Matches($source, "(?m)^    '((?:local-dsh-harness-enhanced|local-dsh-harness-compaction|dsh-toolbox-ui|dshmarket)-[0-9.]+\.tgz)' = @\((\d+), '([0-9a-f]{64})'\)")
-    if ($previous.Count -ne 16) { throw 'Recheck the approved office recovery list.' }
+    if ($previous.Count -ne 17) { throw 'Recheck the approved office recovery list.' }
     foreach ($m in $previous) {
         $asset = $m.Groups[1].Value
         $file = Join-Path $recovery $asset

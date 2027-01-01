@@ -302,6 +302,168 @@ async function setup(t, { install, previous = [], root = makeAgent('root'), desk
     register, jobs, killedJobs, interruptedSubs, pending, archived, flushed, notices, goalsMap, goalResumes };
 }
 
+test('restart_desktop defaults to interrupt, resumes the initiating turn and goal once on a new Host without installing', async t => {
+  const probes = [];
+  let attempts = 0;
+  const h = await setup(t, {
+    root: makeAgent('owner', { status: 'running' }),
+    desktop: {
+      async preflight(_signal, force) { probes.push(force); return true; },
+      async restart(check, _signal, invoked) {
+        attempts++;
+        if (!await check()) return 'interrupted';
+        await invoked();
+        return 'requested';
+      },
+    },
+  });
+  const goal = researchGoal(h);
+  h.root.log.push({ type: 'step/start', data: { turn: 1, step: 1 } });
+  const { id } = await h.current.execute({ action: 'restart_desktop', waitTimeoutMs: 10_000 }, h.exec());
+  assert.ok(id);
+  await h.current.settled();
+  const before = await h.status(id);
+  assert.equal(before.action, 'restart_desktop');
+  assert.equal(before.installationStatus, 'not_applicable');
+  assert.deepEqual(before.items, []);
+  assert.equal(before.restart.status, 'requested');
+  assert.notEqual(before.status, 'completed');
+  assert.deepEqual(probes, [true]);
+  assert.equal(attempts, 1);
+  assert.equal(h.notices.length, 1);
+  assert.doesNotMatch(h.notices[0].text, /插件已保存|插件升级/);
+  for (const a of [h.root, goal]) {
+    assert.equal(a.status, 'idle');
+    assert.equal(a.received.length, 0);
+    assert.ok(h.flushed.includes(a.id));
+  }
+  assert.equal(h.goalsMap.get(goal.id).phase, 'paused');
+  const ledger = async () => JSON.parse(await readFile(join(h.dataDir, 'ledger.json'), 'utf8'));
+  assert.equal((await ledger()).checkpoint.id, id);
+  h.current.stop();
+  h.live.length = 0;
+  const cold = h.mount('0.1.26', 'proc-2');
+  await cold.settled();
+  const after = await h.status(id, cold);
+  assert.equal(after.action, 'restart_desktop');
+  assert.equal(after.installationStatus, 'not_applicable');
+  assert.deepEqual(after.items, []);
+  assert.equal(after.restart.status, 'verified');
+  assert.equal(after.status, 'completed');
+  assert.equal(after.continuation.persisted, 2);
+  assert.equal(after.continuation.needsReview, 0);
+  assert.deepEqual(after.continuation.goals, { expected: 1, armed: 1 });
+  assert.equal(h.goalsMap.get(goal.id).activation, 'armed');
+  assert.equal((await ledger()).checkpoint, undefined);
+  cold.stop();
+  await h.mount('0.1.26', 'proc-2').settled();
+  for (const a of [h.root, goal]) {
+    assert.equal(a.received.length, 1);
+    assert.equal(a.received[0].source.kind, 'plugin:harness-restart');
+  }
+  assert.equal(h.goalResumes.length, 1);
+  assert.equal(attempts, 1);
+  assert.deepEqual(h.calls, []);
+  assert.equal(await readFile(join(h.dir, 'package.json'), 'utf8'), '{}');
+});
+
+test('restart_desktop rejects a missing Desktop; a failed probe never stops work or authorizes same-turn retry', async t => {
+  const missing = await setup(t, { root: makeAgent('owner', { status: 'running' }) });
+  const args = { action: 'restart_desktop' };
+  await assert.rejects(missing.current.execute(args, missing.exec()), /desktop/i);
+  assert.equal((await missing.status()).status, 'not_found');
+  assert.equal(missing.root.cancels.length, 0);
+
+  let probes = 0, attempts = 0;
+  const h = await setup(t, {
+    root: makeAgent('owner', { status: 'running' }),
+    desktop: { async preflight() { probes++; return false; }, async restart() { attempts++; return 'cancelled'; } },
+  });
+  const goal = researchGoal(h);
+  h.jobs.push({ id: 'ongoing', owner: goal.id, status: 'running' });
+  const { id } = await h.current.execute(args, h.exec());
+  await h.current.settled();
+  const row = await h.status(id);
+  assert.equal(row.restart.status, 'manual_required');
+  assert.equal(row.restart.reason, 'quit_unavailable');
+  assert.equal(row.installationStatus, 'not_applicable');
+  assert.match(row.nextStep, /正常退出|手动重开/);
+  assert.doesNotMatch(row.nextStep, /重复安装|插件已保存/);
+  assert.equal(row.continuation, undefined);
+  assert.equal(JSON.parse(await readFile(join(h.dataDir, 'ledger.json'), 'utf8')).checkpoint, undefined);
+  h.root.log.push({ type: 'step/start', data: { turn: 1, step: 2 } });
+  await assert.rejects(h.current.execute(args, { ...h.exec(), callId: 'another-call' }));
+  assert.equal((await h.status()).id, id);
+  assert.equal(probes, 1);
+  h.root.log.push({ type: 'turn/end', data: { turn: 1 } }, { type: 'turn/start', data: { turn: 2 } },
+    { type: 'user/message', surfaceOp: 'append', data: ownerMsg('restart again') });
+  const next = await h.current.execute(args, { ...h.exec(), callId: 'new-turn' });
+  assert.notEqual(next.id, id);
+  await h.current.settled();
+  assert.equal(probes, 2);
+  for (const a of [h.root, goal]) {
+    assert.equal(a.status, 'running');
+    assert.equal(a.cancels.length, 0);
+    assert.equal(a.received.length, 0);
+  }
+  assert.equal(h.goalsMap.get(goal.id).revision, 11);
+  assert.deepEqual(h.killedJobs, []);
+  assert.deepEqual(h.calls, []);
+  assert.equal(attempts, 0);
+  h.current.stop();
+  const cold = h.mount('0.1.26', 'proc-2');
+  await cold.settled();
+  assert.notEqual((await h.status(id, cold)).restart.status, 'verified');
+});
+
+test('restart_desktop cancellation during a pending probe wins before any turn is stopped', async t => {
+  const probe = Promise.withResolvers();
+  let attempts = 0, probing = false;
+  const h = await setup(t, {
+    root: makeAgent('owner', { status: 'running' }),
+    desktop: {
+      preflight() { probing = true; return probe.promise; },
+      async restart() { attempts++; return 'cancelled'; },
+    },
+  });
+  const goal = researchGoal(h);
+  const { id } = await h.current.execute({ action: 'restart_desktop' }, h.exec());
+  try {
+    await until(() => probing, Boolean);
+    assert.equal((await h.status(id)).restart.status, 'waiting');
+    assert.equal((await h.current.execute({ action: 'cancel', id }, h.exec())).status, 'restart_cancelled');
+  } finally { probe.resolve(true); }
+  await h.current.settled();
+  assert.equal((await h.status(id)).restart.status, 'cancelled');
+  assert.equal(attempts, 0);
+  assert.equal(h.root.cancels.length, 0);
+  assert.equal(goal.cancels.length, 0);
+  assert.deepEqual(h.calls, []);
+});
+
+test('restart_desktop helper failure restores sessions in place and a later process does not verify it', async t => {
+  const h = await setup(t, {
+    root: makeAgent('owner', { status: 'running' }),
+    desktop: { async restart() { return 'helper_failed'; } },
+  });
+  const goal = researchGoal(h);
+  const { id } = await h.current.execute({ action: 'restart_desktop' }, h.exec());
+  await h.current.settled();
+  const row = await h.status(id);
+  assert.equal(row.restart.status, 'helper_failed');
+  assert.deepEqual(row.continuation.goals, { expected: 1, armed: 1 });
+  assert.equal(h.root.received.length, 1);
+  assert.equal(goal.received.length, 1);
+  assert.doesNotMatch(h.root.received[0].content[0].text, /插件已保存|插件升级已完成|无需重复安装/);
+  assert.equal(h.calls.length, 0);
+  h.current.stop();
+  const next = h.mount('0.1.26', 'proc-2');
+  await next.settled();
+  assert.notEqual((await h.status(id, next)).restart.status, 'verified');
+  assert.equal(h.root.received.length, 1);
+  assert.equal(h.goalResumes.length, 1);
+});
+
 test('default interrupt mode stops Codex, Antigravity, active goal, subagents and jobs, ignores passive notices, installs and auto-resumes stopped roots', async t => {
   const h = await setup(t);
   const codexRoot = h.register(makeAgent('codex-root', { provider: 'codex', model: 'gpt-6.3-astra', status: 'running' }));

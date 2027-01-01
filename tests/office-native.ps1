@@ -1,11 +1,13 @@
 ﻿#requires -Version 5.1
 # Run in a dedicated Windows PowerShell process; never launch Desktop or pass a user profile.
 # -PreviousKit: verified extracted prior Office ZIP, used for real in-place upgrades and rollbacks.
+# -MainOnly: require the main archive to be the only change, then restore it from recovery without a warm cache.
 # -Upgrade: supply -PriorPackages from the verified 0.1.64-r1 recovery directory for legacy
 # Toolbox Enhanced 0.1.11, Windows MCP 0.2.23 and Subscriptions 0.4.51. Do not redistribute.
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Kit, [Parameter(Mandatory)][string]$DesktopInstallDir, [switch]$LiveBrowser, [switch]$Upgrade, [string]$PreviousKit, [string]$PriorPackages)
+param([Parameter(Mandatory)][string]$Kit, [Parameter(Mandatory)][string]$DesktopInstallDir, [switch]$LiveBrowser, [switch]$Upgrade, [string]$PreviousKit, [string]$PriorPackages, [switch]$MainOnly)
 $ErrorActionPreference = 'Stop'
+if ($MainOnly -and !$PreviousKit) { throw '-MainOnly requires a verified previous kit' }
 $Kit = (Resolve-Path -LiteralPath $Kit).Path
 $catalog = [IO.File]::ReadAllText("$Kit\office-capabilities.json") | ConvertFrom-Json
 $memo = ($catalog.plugins | Where-Object { $_.entries -match ':memo$' }).name
@@ -152,6 +154,11 @@ try {
         }
         $added = $compression -cnotin $before.dsh.profile.bundles
         $addMemo = $memo -cnotin $before.dsh.profile.bundles
+        if ($MainOnly) {
+            if ($changed.Count -ne 1 -or !$changed.ContainsKey('@local/dsh-harness-enhanced') -or
+                (Compare-Object $catalog.plugins.name @($before.dependencies.PSObject.Properties.Name) -CaseSensitive)) { throw 'Expected a main-only revision; other package set or contents changed' }
+            Write-Host 'PASS: exact prior plugin set; only the Harness Enhanced archive differs'
+        }
         $marked = (Test-Path $marker) -and (Test-Path $marketPolicy)
         if ($marked) { Assert-OfficePolicy }
         $candidate = $restore['dsh-subscriptions-enhanced']
@@ -364,8 +371,17 @@ try {
             $archive = $restore[$name]
             $file = Join-Path "$root\plugin-packages" $archive.Name
             if ($env:DSH_HOME -cne $root -or $env:DSH_PROFILE_DIR -cne $dir) { throw 'Fixture escaped' }
+            if ($MainOnly) {
+                # Exercise the kit's rollback media, not just the warm install cache.
+                $held = "$root\prior-main-cache.tgz"
+                if ((Resolve-Path -LiteralPath $file).Path -cne $file -or (Test-Path -LiteralPath $held) -or
+                    $archive.Name -cnotmatch '^local-dsh-harness-enhanced-\d+\.\d+\.\d+\.tgz$' -or
+                    (Get-FileHash -LiteralPath $file).Hash -cne (Get-FileHash -LiteralPath $archive.FullName).Hash) { throw 'Unexpected main cache path or digest' }
+                [IO.File]::Move($file,$held)
+            }
             if ($name -cnotin $priorOnly -and -not (Test-Path -LiteralPath $file)) {
                 [IO.File]::Copy("$Kit\recovery\$($archive.Name)", $file)
+                Write-Host "PASS: restored rollback archive from sealed recovery media: $($archive.Name)"
             }
             if ((Get-FileHash -LiteralPath $file).Hash -cne (Get-FileHash -LiteralPath $archive.FullName).Hash) { throw 'Rollback archive mismatch' }
             & "$DesktopInstallDir\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add --ignore-scripts $file

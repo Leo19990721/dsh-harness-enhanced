@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, readFile, readdir, realpath, unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, posix, resolve } from 'node:path';
+import { dirname, isAbsolute, join, posix, resolve, sep } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
@@ -79,11 +79,11 @@ function sameFile(a, b) {
 
 // lstat rejects links before open; fstat plus the path witness rejects a
 // replacement at open. All consuming reads then use that same descriptor.
-async function withArchive(path, signal, consume) {
+async function withLocalFile(path, signal, consume, manifest = false) {
   const options = { bigint: true };
   signal.throwIfAborted();
   const before = await lstat(path, options);
-  if (!before.isFile() || before.nlink !== 1n || before.size === 0n || before.size > BigInt(MAX_ARCHIVE)
+  if (!before.isFile() || (!manifest && before.nlink !== 1n) || before.size === 0n || before.size > BigInt(manifest ? MAX_MANIFEST : MAX_ARCHIVE)
     || pathKey(await realpath(path)) !== pathKey(path)) throw new Error('Expected a regular local bundle file without symbolic links');
   const fd = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
@@ -95,6 +95,8 @@ async function withArchive(path, signal, consume) {
     return result;
   } finally { await fd.close(); }
 }
+
+const withArchive = (path, signal, consume) => withLocalFile(path, signal, consume);
 
 async function* archiveBytes(fd, size) {
   // Positional reads avoid auto-close and keep the original fd for final fstat.
@@ -211,6 +213,51 @@ function referencedArchives(manifest, profileDir) {
     if (location) paths.add(location);
   }
   return paths;
+}
+
+// Check only declared dependencies under this profile. Do not resolve from
+// the live module cache (it can retain the old pathname), import code, or
+// open a path supplied by the diagnostic. Ambiguity leaves a warning only.
+export async function hoistedDependency(profileDir, { name, entry, line }, version, signal) {
+  if (!PACKAGE_NAME.test(name)) return false;
+  const modules = join(profileDir, 'node_modules');
+  const consumer = join(modules, name);
+  const prefix = `${entry} (${name}): failed to import: Error: ENOENT: no such file or directory, open '`;
+  if (!line.startsWith(prefix + join(consumer, 'node_modules') + sep)) return false;
+  const manifest = async module => {
+    let dir = modules;
+    for (const component of module.split('/')) {
+      dir = join(dir, component);
+      await localDirectory(dir);
+    }
+    return withLocalFile(join(dir, 'package.json'), signal, async fd => JSON.parse(await fd.readFile('utf8')), true);
+  };
+  try {
+    await localDirectory(modules);
+    const pkg = await manifest(name);
+    if (pkg.name !== name || pkg.version !== version) return false;
+    for (const [dependency, range] of Object.entries(pkg.dependencies ?? {})) {
+      if (!PACKAGE_NAME.test(dependency) || typeof range !== 'string') continue;
+      const nested = join(consumer, 'node_modules', dependency);
+      if (!line.startsWith(prefix + nested + sep)) continue;
+      const shared = join(modules, dependency);
+      const dep = await manifest(dependency);
+      if (dep.name !== dependency || dep.exports !== undefined || !semver.satisfies(dep.version, range)) continue;
+      const main = dep.main ?? 'index.js';
+      if (typeof main !== 'string' || !/^(?:\.\/)?(?:[\w-]+\/)*[\w.-]+\.[cm]?js$/u.test(main)
+          || line !== `${prefix}${join(nested, main)}'`) continue;
+      let dir = shared;
+      for (const component of main.split('/').slice(0, -1)) await localDirectory(dir = join(dir, component));
+      if (!(await lstat(join(shared, main))).isFile()) continue;
+      let parent = consumer;
+      for (const component of ['node_modules', ...dependency.split('/')]) {
+        parent = join(parent, component);
+        try { await lstat(parent); } catch (error) { return error.code === 'ENOENT'; }
+        await localDirectory(parent);
+      }
+    }
+  } catch { /* Missing, unreadable or replaced files do not authorize a restart. */ }
+  return false;
 }
 
 // A pnpm tree can outlive the process that owned the native profile lock.

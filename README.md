@@ -86,7 +86,7 @@ Codex 同路由摘要沿用仍可用的推理档位，并在纯新增工具历�
 
 > 请按 https://raw.githubusercontent.com/Leo19990721/dsh-harness-enhanced/main/docs/office-setup.md 帮我安装或更新本机办公版并验收，保留账号、个人设置和权限，不升级主程序。
 
-首次安装时，助手从[办公安装手册](docs/office-setup.md)获取当前办公包和校验文件，核对、解压后发回本机链接。先打开文件夹，保存工作，从托盘退出 Desktop，再双击 `setup-office.cmd`。完成后重开 Desktop，回到原会话继续验收。包内含七个插件和旧版回退介质，间接依赖和浏览器工具仍可能需要联网。旧版若内置增强压缩，先验收独立组件再升级主包。
+首次安装时，助手从[办公安装手册](docs/office-setup.md)获取当前办公包和校验文件，核对、解压后发回本机链接。先打开文件夹，保存工作，从托盘退出 Desktop，再双击 `setup-office.cmd`。完成后重开 Desktop，回到原会话继续验收。包内含[办公功能清单](docs/office-capabilities.json)列出的插件和旧版回退介质，间接依赖和浏览器工具仍可能需要联网。旧版若内置增强压缩，先验收独立组件再升级主包。
 
 已有办公环境优先[在线增量更新](docs/office-update.md)。首次切入办公策略须在升级前写入标记，结清批次后正常重开 Desktop 确认生效。只安装单独的主包并不会自动切换到办公模式。
 
@@ -102,7 +102,7 @@ Codex 同路由摘要沿用仍可用的推理档位，并在纯新增工具历�
 
 | 用途 | 参数 | 安装内容 |
 | --- | --- | --- |
-| **办公/领导推荐** | `-Profile office`（默认） | 工具箱、插件市场、Harness Enhanced、Harness Compaction、Toolbox Enhanced、Windows MCP 增强版、Subscriptions Enhanced。具体版本见[办公版清单](docs/office-setup.md#2-解压后双击安装)。不安装手机远程。 |
+| **办公/领导推荐** | `-Profile office`（默认） | 工具箱、插件市场、Harness Enhanced、Harness Compaction、Toolbox Enhanced、Windows MCP 增强版、Subscriptions Enhanced、会话备忘录。具体版本见[办公版清单](docs/office-capabilities.json)。不安装手机远程。 |
 | **个人全量** | `-Profile full` | 独立版本清单，不跟随办公包更新；另含 `ds-harness-remote` 和 Remote Enhanced `0.1.20`。 |
 
 **先打开 Desktop 一次，等主界面加载完，再从右下角托盘彻底退出。** 仅安装插件时，在[核验并完整解压](docs/office-setup.md#2-解压后双击安装)的办公包目录中运行。个人全量入口只保留在源仓库，不包含在办公介质中。
@@ -117,9 +117,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install-plugins.ps1 -I
 
 [办公版规则](docs/office-AGENTS.md)按需采用，用[更新脚本](docs/update-office-rules.ps1)管理公共区块。个人写作习惯、称呼和本机专属要求放在区块外，后续升级原样保留。
 
-发布维护：`pwsh -NoProfile -File ./pack-office.ps1 -CheckUpdates` 按七项资产独立比对上游，输出 JSON；0 表示已对齐，2 表示有更新，1 表示存在检查失败（仍保留其他结果）。打包后核验 ZIP 摘要，在可信解压目录上运行 `node tests/office-parity.mjs <Kit>`，用 `tests/office-native.ps1` 对比首装、上版升级、内嵌压缩迁移和回退。订阅仓另跑带原生静态服务的客户端测试，覆盖无 Remote 的本机界面。发独立的 `office-…` 标签，附 ZIP、同名 `.sha256` 和机读 `.json`，保留增强插件的 latest 标签。
+发布维护：以[办公功能清单](docs/office-capabilities.json)为成员、目标版本和入口基准，另从安装器核对公开来源、字节数、摘要。`pwsh -NoProfile -File ./pack-office.ps1 -CheckUpdates` 独立比对上游（备忘录用 `memo-v…` 标签），输出 JSON；0 表示已对齐，2 表示有更新，1 表示存在检查失败（仍保留其他结果）。打包后核验 ZIP 摘要，用 `tests/office-verify.ps1 -Zip <ZIP>` 检查归档、公开清单、宿主和策略，用 `tests/office-native.ps1` 对比首装、上版升级、内嵌压缩迁移和回退。订阅仓另跑带原生静态服务的客户端测试，覆盖无 Remote 的本机界面。发独立的 `office-…` 标签，附 ZIP、同名 `.sha256` 和含 `capabilities` 的机读 `.json`，保留增强插件的 latest 标签。
 
-办公电脑上用解压目录的 `check-office.ps1 -Json` 只读核对实装文件、配置及被停用的功能行；它不访问账号，`live: not-tested` 提醒助手按[现场验收](docs/office-setup.md#5-现场验收)单独确认运行结果。只有安装计划为空或包已选中，不代表所有功能都已生效。
+办公电脑上用解压目录的 `check-office.ps1 -Json` 只读核对实装文件、配置及被停用的功能行。`static: passed` 表示静态通过，`live: not-tested` 表示现场待验。按[现场验收](docs/office-setup.md#5-现场验收)提供本机新采集的快照，用 `check-office.ps1 -LiveSnapshot` 核对工具和运行模块，用 `check-office-slots.ps1 -Snapshot` 核对界面入口，再逐项实测。已有本机备忘录开发链接、手停或定制时保留原状。
 
 维护者在 Windows Desktop 环境中可用以下命令复测。`$kit` 和 `$previous` 为已验真解压目录，`$desktop` 为 Desktop 程序目录。队列测试用实际归档和临时安装适配器，独立于原生 CLI 安装测试；不会向当前用户的升级队列提交任务。
 
@@ -156,6 +156,8 @@ try { node --test --test-name-pattern='office stages' tests/safe-idle-upgrade.te
 停用插件后，左侧栏恢复原来的「更多」菜单和固定入口操作。
 
 ## 恢复失败消息
+
+`0.1.66` 补齐本机 Desktop 所有者页面的恢复入口。原有本机 Web 入口保留。验收时先检查 `conversation.chat.turnTail` 的 `harness-enhanced.failed-message` 是否已注册；有入口不等于任意报错都能恢复原文。
 
 切换模型时，如果上下文压缩失败，且一条普通文字已从发送队列取出、尚未进入对话，插件会在「处理失败」下显示「复制原文」。当前会话空闲、输入框为空且可编辑时，还会显示「放回输入框」。放回后可以先检查或修改，再决定是否发送。已有草稿、引用和附件保持原样。
 

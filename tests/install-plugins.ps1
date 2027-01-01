@@ -18,9 +18,12 @@ foreach ($file in @($installer, $common)) {
 }
 Write-Host 'PASS: scripts parse in Windows PowerShell 5.1'
 $installText = [IO.File]::ReadAllText($installer)
-$files = @([regex]::Matches($installText, "(?m)^\s*Asset = '([^']+\.tgz)'\s*$") | ForEach-Object { $_.Groups[1].Value } | Select-Object -First 4)
-$versions = @([regex]::Matches($installText, "(?m)^\s*Version = '([^']+)'\s*$") | ForEach-Object { $_.Groups[1].Value } | Select-Object -First 4)
-Assert ($files.Count -eq 4 -and $versions.Count -eq 4) 'Unexpected office package declarations'
+$public = [regex]::Match($installText,'(?ms)^\$bundles = @\(\r?\n(.*?)^\)\r?$').Groups[1].Value
+$files = @([regex]::Matches($public, "(?m)^\s*Asset = '([^']+\.tgz)'\s*$") | ForEach-Object { $_.Groups[1].Value })
+$versions = @([regex]::Matches($public, "(?m)^\s*Version = '([^']+)'\s*$") | ForEach-Object { $_.Groups[1].Value })
+$catalog = Join-Path $root 'docs\office-capabilities.json'
+$writer = Join-Path $root 'docs\set-office-policy.ps1'
+Assert ($files.Count -gt 0 -and $versions.Count -eq $files.Count) 'Unexpected office package declarations'
 $toolboxAsset = $files[1]
 $toolboxVersion = $versions[1]
 
@@ -73,7 +76,7 @@ function Add-FixturePlugin([string]$Name, [string]$Version, [string]$Spec, [stri
 try {
     $testScripts = Join-Path $base 'scripts'
     [void][IO.Directory]::CreateDirectory($testScripts)
-    Copy-Item -LiteralPath $installer,$common -Destination $testScripts
+    Copy-Item -LiteralPath $installer,$common,$catalog,$writer -Destination $testScripts
     $testInstall = Join-Path $testScripts 'install-plugins.ps1'
     $fakeDesktop = Join-Path $base 'Nonstandard Desktop'
     Write-TestText (Join-Path $fakeDesktop 'DeepSeek Harness.exe') ''
@@ -208,7 +211,7 @@ try {
         Expect-Failure { & $testInstall } ([regex]::Escape($files[1]))
         Assert ($conflict.Hash -eq (Get-FileHash -LiteralPath $conflict.Path).Hash) 'Conflicting staged archive was overwritten'
         Assert (@(Get-ChildItem -LiteralPath $stage -Filter '*.part').Count -eq 0) 'Left a partial file behind'
-        Write-Host 'PASS: all four real assets stage offline, no rewrites, no clobber'
+        Write-Host 'PASS: all pinned real assets stage offline, no rewrites, no clobber'
 
         New-Fixture 'interrupted-download' $false
         $mockAsset = $toolboxAsset
@@ -242,7 +245,7 @@ try {
         Expect-Failure { & $testInstall -Install } 'Desktop.+\u6258\u76d8'
         $desktopRunning = $false
         Assert ((Get-FileHash -LiteralPath $manifestFile).Hash -eq $snapshot) 'Running Desktop profile modified'
-        Assert (@(Get-ChildItem -LiteralPath $stage -Filter '*.tgz').Count -eq 4) 'Did not finish preparing media before telling user to quit'
+        Assert (@(Get-ChildItem -LiteralPath $stage -Filter '*.tgz').Count -eq @($files | Where-Object { $_ -notmatch 'compaction|session-memo' }).Count) 'Did not finish preparing media before telling user to quit'
         Write-Host 'PASS: running Desktop stages assets but leaves the profile untouched'
 
         # A refused CLI add must leave the unrelated additions eligible. Simulate only the
@@ -250,12 +253,13 @@ try {
         New-Fixture 'partial-cli'
         $isolated = Join-Path $base 'partial-scripts'
         [void][IO.Directory]::CreateDirectory($isolated)
-        Copy-Item -LiteralPath $installer,$common -Destination $isolated
+        Copy-Item -LiteralPath $installer,$common,$catalog -Destination $isolated
+        Write-TestText (Join-Path $isolated 'set-office-policy.ps1') 'param($DesktopInstallDir)'
         Copy-Item -LiteralPath $media -Destination $isolated -Recurse
         $events = New-Object Collections.ArrayList
         [IO.File]::AppendAllText((Join-Path $isolated 'desktop-deploy-common.ps1'), @'
 
-function Invoke-DesktopPatch { param($DesktopRoot,$Path,$Action,$BundleManifest); if ($Action -eq 'CheckBundle') { return 'accepted' }; return 'unchanged' }
+function Invoke-DesktopPatch { param($DesktopRoot,$Path,$Action,$BundleManifest); if ($Action -eq 'CheckBundle') { return 'accepted' }; if ($Action -in 'CheckMemo','CheckCompaction') { return 'clear' }; return 'unchanged' }
 '@, $utf8)
         $partialScript = Join-Path $isolated 'install-plugins.ps1'
         $realSource = [IO.File]::ReadAllText($partialScript)
@@ -273,9 +277,9 @@ function Invoke-DesktopPatch { param($DesktopRoot,$Path,$Action,$BundleManifest)
 '@
         [IO.File]::WriteAllText($partialScript, $realSource.Replace('& $launcher plugin --profile desktop add --ignore-scripts @Packages',$simulated), [Text.UTF8Encoding]::new($true))
         Expect-Failure { & $partialScript -Install -SkipCommunityPlugins -DesktopInstallDir $fakeDesktop } 'dsh-windows-mcp.+\u9000\u51fa\u7801 6'
-        Assert ($events.Count -eq 4 -and $events[-1] -eq '@local/dsh-harness-enhanced') 'Independent items after a failed add were skipped'
+        Assert ($events.Count -eq $files.Count -and $events[-1] -eq '@local/dsh-harness-enhanced') 'Independent items after a failed add were skipped'
         $partial = [IO.File]::ReadAllText($manifestFile) | ConvertFrom-Json
-        Assert ('dsh-windows-mcp' -notin $partial.dsh.profile.bundles -and '@local/dsh-toolbox-enhanced' -in $partial.dsh.profile.bundles -and $partial.dsh.profile.bundles.Count -eq 3) 'Independent Toolbox Enhanced install missing'
+        Assert ('dsh-windows-mcp' -notin $partial.dsh.profile.bundles -and '@local/dsh-toolbox-enhanced' -in $partial.dsh.profile.bundles -and $partial.dsh.profile.bundles.Count -eq ($files.Count-1)) 'Independent Toolbox Enhanced install missing'
         Write-Host 'PASS: CLI failure isolated; remaining independent items installed'
 
         $oldHarnessFile = 'local-dsh-harness-enhanced-0.1.21.tgz'
@@ -290,11 +294,11 @@ function Invoke-DesktopPatch { param($DesktopRoot,$Path,$Action,$BundleManifest)
             $desktopRunning = $true
             Expect-Failure { & $testInstall -Install } 'Desktop.+\u6258\u76d8'
             $desktopRunning = $false
-            Assert ([IO.File]::Exists((Join-Path $stage $files[0]))) 'Known release could not proceed offline to stage its upgrade'
+            Assert (![IO.File]::Exists((Join-Path $stage $files[0])) -and [IO.File]::Exists((Join-Path $stage $files[1]))) 'Embedded main upgraded before Compaction confirmation or independent package skipped'
             Write-TestText $oldHarness 'replacement with same expected filename'
             $log = @(& $testInstall -PlanOnline 3>&1)
             Assert ($LASTEXITCODE -eq 3 -and ($log -join "`n") -match '@local/dsh-harness-enhanced.+\u6765\u6e90') 'Counterfeit release not isolated'
-            Write-Host 'PASS: known historical cache can upgrade offline, counterfeit old cache cannot'
+            Write-Host 'PASS: verified old main waits for Compaction confirmation; counterfeit old cache cannot upgrade'
         }
     }
 

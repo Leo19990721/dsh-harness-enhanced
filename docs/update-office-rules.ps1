@@ -40,6 +40,7 @@ if ($before.Contains('<!-- dsh-office:')) {
         @{ Lines=22; Digest='8363f304db9696dafd2dabb17d96848638ced5f5f9f1fc51b295e50c1329a46f' },
         @{ Lines=26; Digest='2a6bbb090fcb55bcda6658488b042d1c0a0f859e3e2216b09127004afe4713d4' },
         @{ Lines=27; Digest='909557fcade7f3ecc85802579f2c8ff7cbd8165fa2c38c75936ced47d9fb4741' },
+        @{ Lines=28; Digest='8b61e87255bc129b24538c051ca275c7899feb51855d86aca7c73cc1bd8b744f' },
         @{ Lines=($template -split "`n").Count; Digest=(Get-RuleDigest $template) }
     )) {
         $prefix = [regex]::Match($before, ('\A(?:[^\r\n]*\r?\n){' + ($release.Lines - 1) + '}[^\r\n]*'))

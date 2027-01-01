@@ -1,0 +1,195 @@
+{
+  "plugins": [
+    {
+      "name": "dsh-subscriptions-enhanced",
+      "version": "0.4.58",
+      "features": [
+        "订阅用量与重置时间",
+        "支持快速档的 Codex 调速及 /fast",
+        "订阅模型选择"
+      ],
+      "entries": [
+        "llm-subscriptions-enhanced"
+      ],
+      "slots": [
+        {
+          "name": "conversation.composer.dock",
+          "id": "subscription-usage",
+          "feature": "订阅用量"
+        },
+        {
+          "name": "conversation.input.right",
+          "id": "codex-speed",
+          "feature": "Codex 调速"
+        }
+      ]
+    },
+    {
+      "name": "@local/dsh-harness-compaction",
+      "version": "0.1.49",
+      "features": [
+        "长会话增强压缩",
+        "切换模型时的上下文预估"
+      ],
+      "entries": [
+        "harness-compaction"
+      ]
+    },
+    {
+      "name": "@local/dsh-harness-enhanced",
+      "version": "0.1.66",
+      "features": [
+        "会话统计与 Token 用量",
+        "目标接续",
+        "子任务协作与诊断",
+        "本机工作区会话查询",
+        "模型可见性",
+        "插件安全升级"
+      ],
+      "entries": [
+        "harness-enhanced",
+        "subagent-all-models",
+        "goal-awareness",
+        "harness-task-continuity",
+        "local-sessions",
+        "subagent-diagnostics",
+        "harness-enhanced-model-visibility"
+      ],
+      "tools": [
+        "get_goal",
+        "goal_checkpoint",
+        "clear_goal",
+        "local_list_sessions",
+        "safe_idle_plugin_upgrade"
+      ],
+      "slots": [
+        {
+          "name": "conversation.composer.dock",
+          "id": "harness-enhanced.cache-window",
+          "feature": "会话统计"
+        },
+        {
+          "name": "conversation.composer.dock",
+          "id": "harness-enhanced.context",
+          "feature": "上下文用量"
+        },
+        {
+          "name": "conversation.input.right",
+          "id": "harness-enhanced.subagent-model-composer",
+          "feature": "子任务模型选择"
+        },
+        {
+          "name": "conversation.session.header.actions",
+          "id": "subagent-catalog",
+          "feature": "子会话目录"
+        },
+        {
+          "name": "conversation.session.header.actions",
+          "id": "harness-enhanced.subagent-model",
+          "feature": "子任务模型"
+        },
+        {
+          "name": "conversation.user.text.node",
+          "id": "harness-enhanced.local-collaboration",
+          "feature": "协作消息标记"
+        },
+        {
+          "name": "conversation.user.text.node",
+          "id": "harness-enhanced.queue-preview",
+          "feature": "排队消息预览"
+        },
+        {
+          "name": "conversation.chat.turnTail",
+          "id": "harness-enhanced.failed-message",
+          "feature": "压缩失败后恢复文字（本机支持时）",
+          "conditional": true
+        }
+      ]
+    },
+    {
+      "name": "@local/dsh-toolbox-enhanced",
+      "version": "0.1.17",
+      "features": [
+        "工具箱增强",
+        "用户技能目录"
+      ],
+      "entries": [
+        "native-toolbox-ui",
+        "native-toolbox-user-skills"
+      ],
+      "slots": [
+        {
+          "name": "sidebar.panellist",
+          "id": "local-toolbox",
+          "feature": "工具箱侧栏"
+        }
+      ]
+    },
+    {
+      "name": "dsh-windows-mcp",
+      "version": "0.2.25",
+      "features": [
+        "Windows MCP 诊断",
+        "按需安装并授权桌控桥接"
+      ],
+      "entries": [
+        "windows-mcp-plugin"
+      ]
+    },
+    {
+      "name": "dsh-toolbox-ui",
+      "version": "2.5.0",
+      "features": [
+        "工具检索与按需加载"
+      ],
+      "entries": [
+        "mcp-manager-ui"
+      ],
+      "tools": [
+        "tool_search"
+      ]
+    },
+    {
+      "name": "dshmarket",
+      "version": "1.89.3",
+      "features": [
+        "插件市场与技能搜索"
+      ],
+      "entries": [
+        "dsh-market"
+      ],
+      "slots": [
+        {
+          "name": "sidebar.panellist",
+          "id": "plugins",
+          "feature": "市场入口",
+          "registrant": "dsh-market"
+        }
+      ]
+    },
+    {
+      "name": "@dsh-local/view-e2ff5d59-9551-4521-add2-dac37b57e782",
+      "version": "1.5.1",
+      "features": [
+        "会话备忘录与自动保存",
+        "图文附件预览",
+        "发送框单张图片移入"
+      ],
+      "entries": [
+        "@dsh-local/view-e2ff5d59-9551-4521-add2-dac37b57e782:memo"
+      ],
+      "slots": [
+        {
+          "name": "conversation.session.panel.section",
+          "id": "@dsh-local/view-e2ff5d59-9551-4521-add2-dac37b57e782:memo",
+          "feature": "备忘录面板"
+        },
+        {
+          "name": "conversation.session.panel.section.actions",
+          "id": "@dsh-local/view-e2ff5d59-9551-4521-add2-dac37b57e782:memo",
+          "feature": "备忘录标题操作"
+        }
+      ]
+    }
+  ]
+}

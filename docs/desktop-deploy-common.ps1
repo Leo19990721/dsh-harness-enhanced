@@ -15,6 +15,44 @@ function Assert-OfficeHome([string]$Root) {
     }
 }
 
+function Get-OfficeCapabilities([string]$Directory, [array]$Pins) {
+    # This list describes public features, never download sources, commands or paths.
+    $catalog = [IO.File]::ReadAllText((Join-Path $Directory 'office-capabilities.json')) | ConvertFrom-Json
+    if ($catalog.plugins -isnot [array] -or !$catalog.plugins.Count -or $catalog.plugins.Count -ne $Pins.Count) {
+        throw '办公功能清单与安装项不一致。请核对完整介质。'
+    }
+    $seen = @{}; $slots = @{}
+    foreach ($spec in $catalog.plugins) {
+        $name = $spec.name
+        if ($name -isnot [string] -or $name -cnotmatch '\A(?:@[a-z0-9-]+/)?[a-z0-9-]+\z' -or $seen.ContainsKey($name) -or
+            @($Pins | Where-Object { $_.Name -ceq $name }).Count -ne 1) { throw "办公插件缺失、重复或未核准：$name" }
+        $pin = $Pins | Where-Object { $_.Name -ceq $name }
+        if ($spec.version -isnot [string] -or $spec.version -cne $pin.Version) { throw "办公版插件版本与功能清单不一致：$name" }
+        $seen[$name] = $true
+        if ($spec.PSObject.Properties['slots']) {
+            if ($spec.slots -isnot [array]) { throw "界面清单格式有误：$name" }
+            foreach ($slot in $spec.slots) {
+                foreach ($field in 'name','id','feature') {
+                    if ($slot.$field -isnot [string] -or [string]::IsNullOrWhiteSpace($slot.$field) -or $slot.$field -match '[\x00-\x1f]') { throw "界面清单字段有误：$name / $field" }
+                }
+                $key = $slot.name + "`n" + $slot.id
+                if ($slots.ContainsKey($key) -or ($slot.PSObject.Properties['conditional'] -and $slot.conditional -isnot [bool])) { throw "界面清单重复或条件错误：$name" }
+                $slots[$key] = $true
+            }
+        }
+        foreach ($field in 'features','entries','tools') {
+            if ($field -ne 'features' -and !$spec.PSObject.Properties[$field]) { continue }
+            $values = $spec.$field
+            if ($values -isnot [array] -or ($field -eq 'features' -and !$values.Count) -or @($values | Select-Object -Unique).Count -ne $values.Count) { throw "功能清单格式有误：$name / $field" }
+            foreach ($value in $values) {
+                if ($value -isnot [string] -or [string]::IsNullOrWhiteSpace($value) -or $value -match '[\x00-\x1f]' -or
+                    ($field -ne 'features' -and $value -cnotmatch '\A[\w.@/:-]+\z')) { throw "功能清单含无效项目：$name / $field" }
+            }
+        }
+    }
+    return $catalog
+}
+
 function Resolve-DesktopCandidates([string[]]$Candidates) {
     foreach ($candidate in $Candidates) {
         if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
@@ -107,7 +145,7 @@ function Invoke-DesktopPatch {
     param(
         [string]$DesktopRoot,
         [string]$Path,
-        [ValidateSet('Normalize', 'FindPlaywright', 'InspectPlaywright', 'AddPlaywright', 'RepairPlaywright', 'ProbePlaywright', 'OfficeModels', 'CheckModels', 'CheckBundle', 'OfficeToolbox', 'CheckRegistry', 'CheckCompaction', 'CheckOffice', 'SetOfficePolicy', 'CheckOfficePolicy')][string]$Action,
+        [ValidateSet('Normalize', 'FindPlaywright', 'InspectPlaywright', 'AddPlaywright', 'RepairPlaywright', 'ProbePlaywright', 'OfficeModels', 'CheckModels', 'CheckBundle', 'OfficeToolbox', 'CheckRegistry', 'CheckCompaction', 'CheckMemo', 'CheckOffice', 'SetOfficePolicy', 'CheckOfficePolicy')][string]$Action,
         [object]$BundleManifest,
         [hashtable]$Provider,
         [System.Collections.IDictionary]$PlaywrightConfig,
@@ -124,7 +162,8 @@ function Invoke-DesktopPatch {
         }
     }
     if ($Action -eq 'CheckRegistry') { $params.registry = $Provider }
-    if ($Action -eq 'CheckOffice') { $params.kit = $PSScriptRoot }
+    if ($Action -eq 'CheckMemo') { $params.memo = $Provider.name }
+    if ($Action -eq 'CheckOffice') { $params.kit = $PSScriptRoot; $params.snapshot = $Provider.snapshot }
     if ($Action -in 'OfficeModels','CheckModels') {
         $params.models = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'office-models.json')) | ConvertFrom-Json
         $params.provider = $Provider
@@ -243,6 +282,62 @@ async function update() {
     } catch { return 'custom'; }
   }
   if (input.action === 'CheckCompaction') return compactionChoice();
+  if (input.action === 'CheckMemo') {
+    // A removed bundle can still have a disabled row, a generated view or a custom override.
+    const name = input.memo, id = name + ':memo';
+    const profile = path.dirname(file), home = path.dirname(input.home);
+    for (const root of [home,profile]) {
+      if (fs.existsSync(path.join(root,'created-plugins',name.slice('@dsh-local/view-'.length)))) return 'custom';
+    }
+    const conflict = p => {
+      const doc = parse(fs.readFileSync(p,'utf8'));
+      let custom = false;
+      yaml.visit(doc,{Map(_key,row) {
+        const key = resolve(row.get('id',true),doc), mod = resolve(row.get('name',true),doc);
+        const remove = resolve(row.get('remove',true),doc);
+        if (key?.tag || mod?.tag || key?.value === id || key?.value === 'include:'+id ||
+            [name,'cordis:include','@deepseek-ai/cordis-plugin-include'].includes(mod?.value) ||
+            row.has('<<') || remove?.value === id || (yaml.isSeq(remove) && remove.items.some(item=>resolve(item,doc)?.value===id))) custom = true;
+      }});
+      return custom;
+    };
+    for (const p of [file,input.home]) if (fs.existsSync(p) && conflict(p)) return 'custom';
+    // An alias can own the same package or insert the same row even when the canonical key is absent.
+    const pkg = JSON.parse(fs.readFileSync(path.join(profile,'package.json'),'utf8').replace(/^\uFEFF/,''));
+    const selected = pkg.dsh?.profile?.bundles ?? [];
+    const keys = new Set(selected), links = new Set();
+    for (const group of ['dependencies','devDependencies','optionalDependencies','peerDependencies']) {
+      for (const [key,spec] of Object.entries(pkg[group]??{})) {
+        if (key === name) continue;
+        if (typeof spec === 'string' && (spec === 'npm:'+name || spec.startsWith('npm:'+name+'@'))) return 'custom';
+        if (typeof spec === 'string' && /^\s*link:/i.test(spec)) links.add(key);
+        keys.add(key);
+      }
+    }
+    for (const key of keys) {
+      if (key === name) continue;
+      if (typeof key !== 'string' || !/^(?:@[\w.-]+\/)?[\w-][\w.-]*$/.test(key)) return 'custom';
+      const dir = path.join(profile,'node_modules',key);
+      const stat = fs.lstatSync(dir,{throwIfNoEntry:false});
+      if (!stat) { if (links.has(key)) return 'custom'; continue; }
+      if (stat.isSymbolicLink()) {
+        const target = fs.readlinkSync(dir);
+        if (/^[\\/]{2}/.test(target)) return 'custom';
+      }
+      const info = path.join(dir,'package.json');
+      if (!fs.existsSync(info)) { if (links.has(key)) return 'custom'; continue; }
+      const other = JSON.parse(fs.readFileSync(info,'utf8').replace(/^\uFEFF/,''));
+      if (other.name === name) return 'custom';
+      if (!selected.includes(key) || !other.dsh?.bundle?.patch) continue;
+      const root = fs.realpathSync(dir);
+      for (const part of [].concat(other.dsh.bundle.patch)) {
+        const p = path.resolve(root,part);
+        if (!p.startsWith(root+path.sep)) return 'custom';
+        if (fs.existsSync(p) && (!fs.realpathSync(p).startsWith(root+path.sep) || conflict(p))) return 'custom';
+      }
+    }
+    return 'clear';
+  }
   // Keep defaults separate from the user's Cordis patch. Only create missing
   // files; a personal policy, an admin override or an ambiguous path is never replaced.
   function officePolicy(write, entries) {
@@ -326,12 +421,29 @@ async function update() {
     const boot = load('@deepseek-ai/dsh-app-boot');
     const profile = path.dirname(file), anchor = path.join(process.argv[2], 'package.json');
     const readJson = p => JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, ''));
-    const pins = readJson(path.join(input.kit, 'office-manifest.json')).plugins;
+    const inventory = readJson(path.join(input.kit, 'office-manifest.json'));
+    const pins = inventory.plugins, catalog = readJson(path.join(input.kit, 'office-capabilities.json'));
+    if (!isDeepStrictEqual(catalog,inventory.capabilities) || !Array.isArray(catalog.plugins) ||
+        new Set(catalog.plugins.map(c=>c.name)).size !== pins.length || catalog.plugins.length !== pins.length ||
+        new Set(pins.map(p=>p.name)).size !== pins.length) throw Error('Inconsistent office capabilities');
+    const snapshot = input.snapshot ? readJson(input.snapshot) : {};
+    if (input.snapshot) {
+      const age = Date.now() - Date.parse(snapshot?.capturedAt);
+      if (typeof snapshot?.machine !== 'string' || snapshot.machine.toLowerCase() !== require('node:os').hostname().toLowerCase() ||
+          !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(snapshot.capturedAt) ||
+          !Number.isFinite(age) || age < -30000 || age > 600000) throw Error('Invalid snapshot origin or time');
+    }
+    if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot) || (input.snapshot && !snapshot.entries && !snapshot.tools) ||
+        (snapshot.entries !== undefined && (!Array.isArray(snapshot.entries) || snapshot.entries.some(e=>typeof e?.patchId !== 'string' ||
+          typeof e.enabled !== 'boolean' || !(e.fiberPhase === null || typeof e.fiberPhase === 'string')))) ||
+        (snapshot.tools !== undefined && (!Array.isArray(snapshot.tools) || snapshot.tools.some(t=>typeof t !== 'string')))) throw Error('Invalid snapshot');
+    const observed = [], liveIssues = [];
     const selection = readJson(path.join(profile, 'package.json')).dsh.profile.bundles;
     const issues = [], checks = [], layers = [], loaded = new Map();
     if (compactionChoice() === 'legacy-reference') issues.push('@local/dsh-harness-enhanced:legacy-reference');
     if (!Array.isArray(pins) || !pins.length || !Array.isArray(selection)) throw new Error('Missing office inventory');
     const packageName = /^(?:@[\w.-]+\/)?[\w-][\w.-]*$/;
+    const moduleId = /^(?:@[\w.-]+\/)?[\w-][\w.-]*(?:\/[\w-][\w.-]*)*$/;
     for (const name of selection) {
       try {
         if (!packageName.test(name)) throw new Error();
@@ -383,28 +495,52 @@ async function update() {
       const { name, version } = pin;
       if (!packageName.test(name)) throw new Error('Invalid kit');
       const record = loaded.get(name);
-      const check = { name, target:version, rows:[] };
+      const spec = catalog.plugins.find(c=>c.name===name);
+      if (!spec) throw Error('Missing office capabilities');
+      const check = { name, target:version, rows:[], features:spec.features, entries:spec.entries??[], tools:spec.tools??[] };
       checks.push(check);
+      if (record && record.pkg.version === version) {
+        try {
+          check.files = await compare(record.dir,pin);
+          if (check.files.different) issues.push(name+':file-drift');
+        } catch { issues.push(name+':verify-files'); }
+      }
+      for (const id of check.entries) {
+        const matches = snapshot.entries?.filter(row=>row.patchId === id);
+        const moduleName = check.files?.different === 0 && record.patches.flatMap(p=>p.insert??[]).find(row=>row.id===id)?.name;
+        const state = !matches ? 'not-tested' : !matches.length ? 'missing' : matches.length !== 1 ? 'duplicate'
+          : !matches[0].enabled ? 'disabled' : ![null,'active'].includes(matches[0].fiberPhase) ? 'inactive'
+          : !moduleName || !matches[0].moduleName ? 'pending' : moduleName !== matches[0].moduleName ? 'wrong-module'
+          : matches[0].fiberPhase === null ? 'pending' : 'active';
+        observed.push({name,entry:id,state});
+        if (!['not-tested','pending','active'].includes(state)) liveIssues.push(`${name}:${id}:${state}`);
+      }
+      for (const tool of check.tools) {
+        // Tool search is not exposed when the user keeps all tools resident.
+        const state = !snapshot.tools ? 'not-tested' : snapshot.tools.includes(tool) ? 'listed' : tool === 'tool_search' ? 'pending' : 'missing';
+        observed.push({name,tool,state});
+        if (state === 'missing') liveIssues.push(`${name}:${tool}:missing-tool`);
+      }
       if (!record) {
         const installed = fs.existsSync(path.join(profile,'node_modules',name,'package.json'));
         issues.push(name+':'+(selection.includes(name)?'unresolved':installed?'not-selected':'missing'));
         continue;
       }
-      const {dir,pkg,patches} = record;
+      const {pkg,patches} = record;
       if (pkg.version !== version) issues.push(name+':other-version');
-      else try {
-        check.files = await compare(dir,pin);
-        if (check.files.different) issues.push(name+':file-drift');
-      } catch { issues.push(name+':verify-files'); }
       if (typeof boot.evaluatePluginCompatibility !== 'function' || boot.evaluatePluginCompatibility(pkg)) issues.push(name+':check-compatibility');
       const expected = patches.flatMap(p => p.insert ?? []).filter(r => r.id && r.name);
       if (!expected.length) issues.push(name+':check-entries');
+      for (const id of check.entries) {
+        const found = expected.filter(r=>r.id===id);
+        if (found.length !== 1) issues.push(`${name}:${id}:${found.length?'duplicate-entry':'missing-entry'}`);
+      }
       for (const spec of expected) {
         const row = entries.find(entry => entry.id === spec.id);
         const state = !row || row.name !== spec.name ? 'overridden' : row.disabled === true ? 'disabled'
           : row.disabled === undefined || row.disabled === false ? 'selected' : 'conditional';
-        const id = /^[\w-]+$/.test(spec.id) ? spec.id : 'custom';
-        check.rows.push({id,state});
+        const id = check.entries.includes(spec.id) || /^[\w-]+$/.test(spec.id) ? spec.id : 'custom';
+        check.rows.push({id,state,...(check.files?.different === 0 && check.entries.includes(id) && moduleId.test(spec.name) ? {moduleName:spec.name} : {})});
         if (state !== 'selected' && id !== 'windows-mcp-bridge') issues.push(name+':'+id+':'+state);
       }
     }
@@ -417,7 +553,8 @@ async function update() {
       try { return fs.statSync(path.join(dir,'agy.exe')).isFile(); } catch { return false; }
     });
     const bridge = checks.flatMap(c=>c.rows).find(row=>row.id==='windows-mcp-bridge')?.state ?? 'missing';
-    return JSON.stringify({scope:'disk-and-selection',live:'not-tested',checks,policy,issues:[...new Set(issues)],bridge,agyFound});
+    return JSON.stringify({scope:'disk-and-selection',static:issues.length?'review':'passed',live:input.snapshot?'snapshot-only':'not-tested',
+      functional:'not-tested',checks,policy,issues:[...new Set(issues)],observed,liveIssues,bridge,agyFound});
   }
   function findPlaywright(doc) {
     const rows = new Set();

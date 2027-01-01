@@ -16,11 +16,15 @@ const digest = sha(await readFile(zip));
 assert.match(asset, /^dsh-office-\d+\.\d+\.\d+-r\d+\.zip$/);
 assert.equal((await readFile(zip + '.sha256', 'utf8')).trim(), `${digest}  ${asset}`);
 const manifest = await readFile(zip.replace(/\.zip$/, '.json'), 'utf8');
-const { tag, asset: expected, plugins } = JSON.parse(manifest);
+const { tag, asset: expected, plugins, capabilities } = JSON.parse(manifest);
 assert.equal(expected, asset);
 assert.equal(`dsh-${tag}.zip`, asset);
-assert.equal(new Set(plugins.map(p => p.name)).size, 7);
-assert.equal(plugins.length, 7);
+assert.deepEqual(capabilities, JSON.parse(await readFile(new URL('../docs/office-capabilities.json', import.meta.url),'utf8')));
+assert.ok(plugins.length);
+assert.equal(new Set(plugins.map(p => p.name)).size, plugins.length);
+assert.equal(new Set(plugins.map(p => p.asset)).size, plugins.length);
+const versions = rows => rows.map(({name,version})=>`${name}@${version}`).sort();
+assert.deepEqual(versions(plugins),versions(capabilities.plugins));
 const checkName = name => {
   assert.ok(!/(^\/|:|\\|(?:^|\/)\.\.(?:\/|$)|(?:^|\/)(?:\.git|\.dsh|\.npmrc|\.env|cookies|credentials)(?:\.|\/|$)|\.(?:pem|key|pfx|sqlite|bak|log|jsonl)$)/i.test(name), `review path: ${name}`);
 };
@@ -45,7 +49,9 @@ try {
   assert.ok(contents.length === paths.length && contents.every(line => /^[-d]/.test(line)), 'Unexpected entry type');
   run(['-xf', zip, '-C', unpacked]);
   assert.equal(await readFile(join(unpacked,'office-manifest.json'),'utf8'), manifest);
+  assert.deepEqual(JSON.parse(await readFile(join(unpacked,'office-capabilities.json'),'utf8')), capabilities);
   const installer = await readFile(join(unpacked,'install-plugins.ps1'),'utf8');
+  assert.ok(installer.includes(`$officeKitLock = '${sha(manifest).toUpperCase()}'`));
   assert.ok(!/ds-harness-remote|dsh-remote-enhanced|['"]full['"]/i.test(installer), 'personal profile in Office installer');
   const current = new Map(plugins.map(p => [p.asset, p.sha256]));
   let recovery = 0, members = 0;
@@ -75,6 +81,12 @@ try {
       entry.on('end', () => files.push([entry.path, Buffer.concat(chunks)]));
     }});
     assert.ok(names.has('package/package.json') && names.size === files.length);
+    if (file.startsWith('bundles/')) {
+      const pkg = JSON.parse(files.find(([part])=>part==='package/package.json')[1]);
+      const pin = plugins.find(p=>p.asset===name);
+      assert.deepEqual([pkg.name,pkg.version],[pin.name,pin.version]);
+      assert.ok(installer.includes(`Asset = '${name}'`) && installer.includes(`ExpectedHash = '${pin.sha256}'`));
+    }
     for (const [part, data] of files) {
       check(`${file}/${part}`,data);
       if (file.startsWith('bundles/dsh-windows-mcp-') && part.endsWith('.js')) {

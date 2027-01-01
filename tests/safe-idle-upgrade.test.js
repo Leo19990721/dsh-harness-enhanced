@@ -214,13 +214,12 @@ test('checks the whole archive batch, reserves one batch during validation, and 
 });
 
 // Optional release check: real archives and queue, no live Desktop or package writes.
-if (process.env.OFFICE_VERIFIED_KIT) test('office stages only the new backend with activation; existing selections survive updates', async t => {
+if (process.env.OFFICE_VERIFIED_KIT) test('office stages new backend and memo separately; existing selections survive updates', async t => {
   const kit = process.env.OFFICE_VERIFIED_KIT;
   const { plugins } = JSON.parse(await readFile(join(kit, 'office-manifest.json'), 'utf8'));
-  // Include all changed packages, intentionally submitting self first: only
-  // the backend is a new activation, and the queue must upgrade its owner last.
-  const updates = [self, 'dsh-subscriptions-enhanced', 'dsh-windows-mcp', '@local/dsh-toolbox-enhanced', 'dsh-toolbox-ui'];
-  for (const [enabled, names] of [[true, ['@local/dsh-harness-compaction']], [false, updates]]) {
+  const memo = plugins.find(p=>p.asset.startsWith('dsh-session-memo-')).name;
+  const updates = [self, ...plugins.map(p=>p.name).filter(name=>name!==self)];
+  for (const [enabled, names] of [[true, ['@local/dsh-harness-compaction']], [true,[memo]], [false, updates]]) {
     const input = names.map(name => plugins.find(p => p.name === name));
     const paths = input.map(p => join(kit,'bundles',p.asset));
     const rows = enabled ? input : [...input.slice(1), input[0]];

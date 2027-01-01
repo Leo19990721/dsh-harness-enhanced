@@ -188,9 +188,20 @@ window.__ModuleLoader__.load({
       };
     }
 
+    function recoveryPageAllowed(view) {
+      const here = view.location;
+      if (here?.protocol === 'dsh-app:') {
+        return here.host === 'app' && !here.username && !here.password && view.__DSH_TRANSPORT__?.ownsHost === true;
+      }
+      return view.__DSH_TRANSPORT__ === undefined && (here?.protocol === 'http:' || here?.protocol === 'https:');
+    }
+
     async function lookupFailedMessage(view, sessionId, proof, signal) {
+      if (!recoveryPageAllowed(view)) return null;
       const url = new URL(FAILED_MESSAGE_PATH.slice(1), view.document.baseURI);
-      if (url.origin !== view.location.origin) return null;
+      // Custom schemes can share the opaque origin "null". Desktop forwards only the exact app route.
+      if (url.protocol !== view.location.protocol || url.host !== view.location.host || url.username || url.password) return null;
+      if (url.protocol === 'dsh-app:' ? url.pathname !== FAILED_MESSAGE_PATH : url.origin !== view.location.origin) return null;
       url.search = new URLSearchParams({ sessionId, ...proof }).toString();
       const response = await view.fetch(url, { signal, credentials: 'same-origin', cache: 'no-store', redirect: 'error' });
       if (response.status !== 200 || !/^application\/json(?:;|$)/i.test(response.headers.get('content-type') ?? '')) return null;
@@ -201,7 +212,7 @@ window.__ModuleLoader__.load({
     }
 
     function registerFailedMessage(ctx, React, view = window) {
-      if (view.__DSH_TRANSPORT__ !== undefined || ctx.connection.isLoopback !== true) return;
+      if (ctx.connection.isLoopback !== true || !recoveryPageAllowed(view)) return;
       const slot = 'conversation.chat.turnTail';
       const ns = 'harnessEnhanced.failedMessage';
       const generationSource = ctx.connection.generation;

@@ -1,4 +1,4 @@
-﻿#requires -Version 7.4
+#requires -Version 7.4
 # Exercise Windows PowerShell against a local, already extracted office kit. Never run the CLI.
 # -PriorPackages points to the verified 0.1.64-r1 recovery directory (or a separate copy
 # of Toolbox Enhanced 0.1.11, Windows MCP 0.2.23 and Subscriptions 0.4.51). Do not redistribute.
@@ -160,8 +160,8 @@ try {
     Set-Packages $true
     $log = Run 0 install-plugins @('-PlanOnline','-CompactionActive')
     $plan = (($log -split "`n" | Where-Object { $_.StartsWith('OFFICE_PLAN=') }).Substring(12)) | ConvertFrom-Json
-    $expected = @(Get-ChildItem "$kitDir\bundles" -Filter '*.tgz' | Where-Object Name -cne $backendAsset | ForEach-Object Name)
-    if ($plan.enabled -ne $false -or $plan.paths.Count -ne 6 -or $plan.paths[-1] -notlike '*\local-dsh-harness-enhanced-*.tgz' -or (Compare-Object $plan.paths @($expected | ForEach-Object { "$stage\$_" }))) { throw "Unexpected online plan: $log" }
+    $expected = @(([IO.File]::ReadAllText("$kitDir\office-manifest.json") | ConvertFrom-Json).plugins | Where-Object { $manifest.dependencies[$_.name] -and !$manifest.dependencies[$_.name].EndsWith('/'+$_.asset) } | ForEach-Object asset)
+    if ($plan.enabled -ne $false -or $plan.paths.Count -ne $expected.Count -or $plan.paths[-1] -notlike '*\local-dsh-harness-enhanced-*.tgz' -or (Compare-Object $plan.paths @($expected | ForEach-Object { "$stage\$_" }))) { throw "Unexpected online plan: $log" }
     foreach ($asset in $expected) { if ((Get-FileHash "$stage\$asset").Hash -ne (Get-FileHash "$kitDir\bundles\$asset").Hash) { throw "Incorrect staged archive: $asset" } }
     if ($before -ne (Get-FileHash "$profileDir\package.json").Hash -or [IO.File]::ReadAllText($patch) -cne $initial) { throw 'plan wrote profile' }
     $manifest.dependencies.'dsh-toolbox-ui' = '^2.0.5'
@@ -223,7 +223,7 @@ packages:
     $actualKit = $kitDir
     $compatKit = Join-Path $testDir 'compat'
     [void][IO.Directory]::CreateDirectory($compatKit)
-    Copy-Item -LiteralPath "$actualKit\install-plugins.ps1" -Destination $compatKit
+    Copy-Item -LiteralPath "$actualKit\install-plugins.ps1","$actualKit\office-capabilities.json","$actualKit\office-manifest.json" -Destination $compatKit
     Copy-Item -LiteralPath "$actualKit\bundles","$actualKit\recovery" -Destination $compatKit -Recurse
     $common = [IO.File]::ReadAllText("$actualKit\desktop-deploy-common.ps1")
     $older = $common.Replace('boot.evaluatePluginCompatibility(input.bundle)', "boot.evaluatePluginCompatibility(input.bundle, {}, '0.3.0-rc.4')")

@@ -7,6 +7,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $docs = Join-Path $PSScriptRoot 'docs'
+. (Join-Path $docs 'desktop-deploy-common.ps1')
 $source = [IO.File]::ReadAllText((Join-Path $docs 'install-plugins.ps1'))
 # The source also serves a separate personal install. Strip its one explicit section,
 # not matching lines inside arbitrary code; the distributed installer accepts only office.
@@ -20,13 +21,24 @@ if ($parseErrors.Count) { throw 'Invalid office-only installer.' }
 # Read only the data rows for the office profile, never run the installer while packing.
 $office = [regex]::Match($source, '(?ms)^\$bundles = @\(\r?\n(.*?)^\)\r?$')
 $rows = [regex]::Matches($office.Groups[1].Value, '(?s)@\{([^{}]+)\}')
-if ($rows.Count -ne 5) { throw 'Expected five office release declarations.' }
-$names = @('@local/dsh-harness-enhanced','@local/dsh-harness-compaction','@local/dsh-toolbox-enhanced','dsh-windows-mcp','dsh-subscriptions-enhanced')
+# Security boundary independent of membership: only these public origins may supply releases.
+$origins = @{
+    '@local/dsh-harness-enhanced' = 'dsh-harness-enhanced'
+    '@local/dsh-harness-compaction' = 'dsh-harness-enhanced'
+    '@local/dsh-toolbox-enhanced' = 'dsh-toolbox-enhanced'
+    'dsh-windows-mcp' = 'dsh-windows-mcp-enhanced'
+    'dsh-subscriptions-enhanced' = 'dsh-plugin-subscriptions-enhanced'
+    '@dsh-local/view-e2ff5d59-9551-4521-add2-dac37b57e782' = 'dsh-harness-enhanced'
+}
 $pins = foreach ($row in $rows) {
     $fields = @{}
     foreach ($m in [regex]::Matches($row.Groups[1].Value, "(\w+)\s*=\s*(?:'([^']+)'|(\d+))")) { $fields[$m.Groups[1].Value] = $m.Groups[2].Value + $m.Groups[3].Value }
-    if ($fields.Name -cnotin $names -or $fields.Asset -cnotmatch '^[a-z0-9.-]+\.tgz$' -or $fields.Repo -cnotmatch '^dsh-[a-z-]+$') { throw 'Invalid office package declaration.' }
-    $names = @($names | Where-Object { $_ -cne $fields.Name })
+    $memo = $fields.Name -clike '@dsh-local/view-*'
+    if ($fields.Name -cnotin $origins.Keys -or $fields.Repo -cne $origins[$fields.Name] -or
+        $fields.Version -cnotmatch '^\d+\.\d+\.\d+$' -or $fields.ExpectedSize -cnotmatch '^[1-9]\d*$' -or $fields.ExpectedHash -cnotmatch '^[a-f0-9]{64}$' -or
+        $fields.Asset -cnotmatch '^[a-z0-9.-]+\.tgz$' -or !$fields.Asset.EndsWith("-$($fields.Version).tgz") -or
+        ($memo -and ($fields.TagPrefix -cne 'memo-v' -or $fields.Asset -cne "dsh-session-memo-$($fields.Version).tgz")) -or
+        (!$memo -and $fields.TagPrefix)) { throw "Invalid office package declaration: $($fields.Name)" }
     $fields
 }
 # The setup guide's Release URL owns the office revision. Bump rN in both guides
@@ -38,30 +50,34 @@ if (-not $revision.Success) { throw 'Set the office revision in office-setup.md 
 $release = "$baseVersion-r$($revision.Groups[1].Value)"
 $tag = "office-$release"
 $assetName = "dsh-office-$release.zip"
-$npm = foreach ($name in 'dsh-toolbox-ui','dshmarket') {
-    $m = [regex]::Match($source, "(?ms)^    Name = '$name'; Version = '([^']+)'; Asset = '([^']+)'\r?\n    RegistryUrl = '([^']+)'\r?\n    ExpectedSize = (\d+); ExpectedHash = '([0-9a-f]{64})'")
+$npm = foreach ($m in [regex]::Matches($source, "(?m)^    Name = '(?<name>[a-z0-9-]+)'; Version = '(\d+\.\d+\.\d+)'; Asset = '([^']+)'\r?\n    RegistryUrl = '([^']+)'\r?\n    ExpectedSize = (\d+); ExpectedHash = '([0-9a-f]{64})'")) {
+    $name = $m.Groups['name'].Value
     $version = $m.Groups[1].Value
     $asset = $m.Groups[2].Value
-    if (-not $m.Success -or $asset -cne "$name-$version.tgz" -or $asset -cnotmatch '^[a-z0-9.-]+\.tgz$' -or
+    if ($name -cnotin 'dsh-toolbox-ui','dshmarket' -or $asset -cne "$name-$version.tgz" -or $asset -cnotmatch '^[a-z0-9.-]+\.tgz$' -or
         $m.Groups[3].Value -cne "https://registry.npmjs.org/$name/-/$asset") { throw "Invalid npm pin: $name" }
     @{Name=$name;Version=$version;Asset=$asset;ExpectedSize=[long]$m.Groups[4].Value;ExpectedHash=$m.Groups[5].Value}
 }
+$all = @($pins) + @($npm)
+$capabilities = Get-OfficeCapabilities $docs $all
+if (@($all.Asset | Select-Object -Unique).Count -ne $all.Count) { throw 'Duplicate release asset' }
 if ($CheckUpdates) {
     # Read-only upstream discovery. A newer tag is a review candidate, never an install instruction.
     $updates = @(); $errors = @(); $releases = @{}
-    foreach ($pin in ($pins + $npm)) {
+    foreach ($pin in $all) {
         try {
             if ($pin.Repo) {
                 if (-not $releases.ContainsKey($pin.Repo)) {
                     $releases[$pin.Repo] = Invoke-RestMethod "https://api.github.com/repos/Leo19990721/$($pin.Repo)/releases?per_page=100" -TimeoutSec 25
                 }
-                # Harness and Compaction ship independently under the same repository's version tags.
+                # Shared repository: a release counts only for its own tag family AND asset.
+                $tagPrefix = $pin.TagPrefix ?? 'v'
                 $prefix = $pin.Asset.Substring(0, $pin.Asset.Length - $pin.Version.Length - 4)
                 $latest = $releases[$pin.Repo] | Where-Object {
-                    -not $_.draft -and -not $_.prerelease -and $_.tag_name -cmatch '^v\d+\.\d+\.\d+$' -and
-                    ($prefix + $_.tag_name.Substring(1) + '.tgz') -cin $_.assets.name
+                    -not $_.draft -and -not $_.prerelease -and $_.tag_name -cmatch ('^'+[regex]::Escape($tagPrefix)+'\d+\.\d+\.\d+$') -and
+                    ($prefix + $_.tag_name.Substring($tagPrefix.Length) + '.tgz') -cin $_.assets.name
                 } |
-                    ForEach-Object { $_.tag_name.Substring(1) } | Sort-Object { [version]$_ } -Descending | Select-Object -First 1
+                    ForEach-Object { $_.tag_name.Substring($tagPrefix.Length) } | Sort-Object { [version]$_ } -Descending | Select-Object -First 1
             } else {
                 $latest = (Invoke-RestMethod "https://registry.npmjs.org/$($pin.Name)/latest" -TimeoutSec 25).version
             }
@@ -95,8 +111,7 @@ $stage = Join-Path $output ('kit-' + [guid]::NewGuid().ToString('N'))
 $media = Join-Path $stage 'bundles'
 [void][IO.Directory]::CreateDirectory($media)
 try {
-    [IO.File]::WriteAllText((Join-Path $stage 'install-plugins.ps1'),$source,[Text.UTF8Encoding]::new($true))
-    $files = 'setup-office.cmd','setup-office.ps1','set-office-policy.ps1','check-office.ps1','desktop-deploy-common.ps1','setup-playwright-office.ps1','update-office-rules.ps1','office-AGENTS.md','office-setup.md','office-update.md','office-models.json','update-office-models.ps1'
+    $files = 'setup-office.cmd','setup-office.ps1','set-office-policy.ps1','check-office.ps1','check-office-slots.ps1','desktop-deploy-common.ps1','setup-playwright-office.ps1','update-office-rules.ps1','office-AGENTS.md','office-setup.md','office-update.md','office-models.json','update-office-models.ps1','office-capabilities.json'
     foreach ($file in $files) {
         $path = Join-Path $docs $file
         if ($file.EndsWith('.ps1') -and [BitConverter]::ToString([IO.File]::ReadAllBytes($path), 0, 3) -ne 'EF-BB-BF') { throw "Windows PowerShell requires UTF-8 BOM for this kit: $file" }
@@ -128,7 +143,7 @@ try {
     # Older Toolbox Enhanced, Subscriptions and Windows MCP contain retired behavior.
     # Support original references by exact pin, but never redistribute those old binaries.
     $previous = [regex]::Matches($source, "(?m)^    '((?:local-dsh-harness-enhanced|local-dsh-harness-compaction|dsh-toolbox-ui|dshmarket)-[0-9.]+\.tgz)' = @\((\d+), '([0-9a-f]{64})'\)")
-    if ($previous.Count -ne 15) { throw 'Recheck the approved office recovery list.' }
+    if ($previous.Count -ne 16) { throw 'Recheck the approved office recovery list.' }
     foreach ($m in $previous) {
         $asset = $m.Groups[1].Value
         $file = Join-Path $recovery $asset
@@ -139,11 +154,17 @@ try {
         if ($pkg.name -cin '@local/dsh-harness-enhanced','@local/dsh-harness-compaction') { $prefix = 'local-' + $prefix }
         if ($LASTEXITCODE -or -not $pkg.dsh.bundle.patch -or $asset -cne "$prefix-$($pkg.version).tgz") { throw "Invalid rollback package: $asset" }
     }
-    $plugins = foreach ($pin in ($pins + $npm)) {
+    $plugins = foreach ($pin in $all) {
         [ordered]@{name=$pin.Name;version=$pin.Version;sha256=$pin.ExpectedHash;asset=$pin.Asset}
     }
-    $manifest = [ordered]@{tag=$tag;asset=$assetName;plugins=$plugins} | ConvertTo-Json -Depth 4
+    $staged = Get-OfficeCapabilities $stage $all
+    if (($staged | ConvertTo-Json -Depth 10) -cne ($capabilities | ConvertTo-Json -Depth 10)) { throw 'Office capabilities changed during packaging.' }
+    $manifest = [ordered]@{tag=$tag;asset=$assetName;plugins=$plugins;capabilities=$capabilities} | ConvertTo-Json -Depth 10
     [IO.File]::WriteAllText((Join-Path $stage 'office-manifest.json'), "$manifest`n")
+    if (!$source.Contains("`$officeKitLock = ''")) { throw 'Missing office inventory verification.' }
+    $lockHash = (Get-FileHash -LiteralPath (Join-Path $stage 'office-manifest.json')).Hash
+    $source = $source.Replace("`$officeKitLock = ''", "`$officeKitLock = '$lockHash'")
+    [IO.File]::WriteAllText((Join-Path $stage 'install-plugins.ps1'),$source,[Text.UTF8Encoding]::new($true))
     Compress-Archive -LiteralPath @(Get-ChildItem -LiteralPath $stage | ForEach-Object FullName) -DestinationPath $zip
     $hash = (Get-FileHash -LiteralPath $zip).Hash.ToLowerInvariant()
     [IO.File]::WriteAllText("$zip.sha256", "$hash  $([IO.Path]::GetFileName($zip))`n")

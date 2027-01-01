@@ -7,6 +7,9 @@
 param([Parameter(Mandatory)][string]$Kit, [Parameter(Mandatory)][string]$DesktopInstallDir, [switch]$LiveBrowser, [switch]$Upgrade, [string]$PreviousKit, [string]$PriorPackages)
 $ErrorActionPreference = 'Stop'
 $Kit = (Resolve-Path -LiteralPath $Kit).Path
+$catalog = [IO.File]::ReadAllText("$Kit\office-capabilities.json") | ConvertFrom-Json
+$memo = ($catalog.plugins | Where-Object { $_.entries -match ':memo$' }).name
+if (!$memo) { throw 'Missing memo capability' }
 $root = Join-Path ([IO.Path]::GetTempPath()) ('office-native-' + [guid]::NewGuid().ToString('N'))
 $dir = Join-Path $root 'profiles\desktop'
 $exe = Join-Path $DesktopInstallDir 'DeepSeek Harness.exe'
@@ -114,6 +117,7 @@ try {
     $errorText = $p.StandardError.ReadToEnd(); $p.WaitForExit()
     if ($p.ExitCode) { throw $errorText }
     [IO.File]::AppendAllText("$dir\pnpm-workspace.yaml", "`nstoreDir: '$($root.Replace('\','/'))/store'`n")
+    $nativeBundles = @(([IO.File]::ReadAllText($manifest) | ConvertFrom-Json).dsh.profile.bundles)
     if ($PreviousKit) {
         if ($Upgrade) { throw 'Choose either the legacy fixture or an earlier extracted kit' }
         $next = $Kit
@@ -140,14 +144,16 @@ try {
             }
             if ($old.name -cin $priorOnly) {
                 if (Test-Path -LiteralPath "$Kit\recovery\$($archive.Name)") { throw 'Redistributed site-specific legacy bundle' }
-                $original = Join-Path "$root\plugin-packages" $archive.Name
-            } else { $original = Join-Path "$Kit\recovery" $archive.Name }
-            if ((Get-FileHash -LiteralPath $archive.FullName).Hash -cne (Get-FileHash -LiteralPath $original).Hash) { throw "Missing or changed recovery archive: $archive" }
+                $originalFile = Join-Path "$root\plugin-packages" $archive.Name
+            } else { $originalFile = Join-Path "$Kit\recovery" $archive.Name }
+            if ((Get-FileHash -LiteralPath $archive.FullName).Hash -cne (Get-FileHash -LiteralPath $originalFile).Hash) { throw "Missing or changed recovery archive: $archive" }
             $changed[$old.name] = Join-Path "$root\plugin-packages" $nextArchive[0].Name
             $restore[$old.name] = $archive
         }
         $added = $compression -cnotin $before.dsh.profile.bundles
-        if ((Test-Path $marker) -or (Test-Path $marketPolicy)) { throw 'Unexpected policy in previous profile' }
+        $addMemo = $memo -cnotin $before.dsh.profile.bundles
+        $marked = (Test-Path $marker) -and (Test-Path $marketPolicy)
+        if ($marked) { Assert-OfficePolicy }
         $candidate = $restore['dsh-subscriptions-enhanced']
         if ($candidate.Name -ceq 'dsh-subscriptions-enhanced-0.4.57.tgz') {
             $oldPath = "$root\plugin-packages\$($candidate.Name)"
@@ -179,9 +185,18 @@ try {
             if ($LASTEXITCODE) { throw 'Independent compaction add failed' }
             Assert-CompressionActive
         }
-        if (-not $added -and -not $changed.Count) { throw 'Expected distinct kits for upgrade validation' }
+        if ($addMemo) {
+            $stageMemo = Get-OnlinePlan
+            if ($stageMemo.phase -cne 'install-memo' -or !$stageMemo.enabled -or $stageMemo.paths.Count -ne 1 -or
+                $stageMemo.paths[0] -cnotlike "$root\plugin-packages\dsh-session-memo-*.tgz" -or "${memo}:missing" -cnotin $stageMemo.audit -or
+                $stageMemo.policyRequired) { throw "Expected separate Memo activation: $($stageMemo|ConvertTo-Json -Compress)" }
+            & $cli plugin --profile desktop add --ignore-scripts $stageMemo.paths[0]
+            if ($LASTEXITCODE) { throw 'Memo add failed' }
+            Write-Host 'PASS: only Memo newly enabled in an independent batch'
+        }
+        if (!$addMemo -and -not $added -and -not $changed.Count) { throw 'Expected distinct kits for upgrade validation' }
         $plan = Get-OnlinePlan
-        if (-not $added -and (-not $plan.policyRequired -or 'office-policy:missing' -cnotin $plan.audit)) { throw "Unmarked profile was not reported: $($plan.audit)" }
+        if (!$marked -and -not $added -and (-not $plan.policyRequired -or 'office-policy:missing' -cnotin $plan.audit)) { throw "Unmarked profile was not reported: $($plan.audit)" }
         if ($plan.phase -cne 'update' -or $plan.paths.Count -ne $changed.Count -or ($changed.Count -and (Compare-Object @($changed.Values) $plan.paths)) -or
             $plan.enabled -ne $false -or $plan.blockedBy.Count -or $plan.repair.Count -or $plan.preserved.Count) { throw "Unexpected upgrade plan: $($plan | ConvertTo-Json -Compress)" }
     } elseif ($Upgrade) {
@@ -269,7 +284,8 @@ try {
     Install-Kit -Verified:$Upgrade
     Assert-OfficePolicy
     $doc = [IO.File]::ReadAllText($manifest) | ConvertFrom-Json
-    if (@($doc.dependencies.PSObject.Properties).Count -ne 7 -or $doc.dsh.profile.bundles.Count -ne 10) { throw 'Incorrect bundle count' }
+    if ((Compare-Object $catalog.plugins.name @($doc.dependencies.PSObject.Properties.Name) -CaseSensitive) -or
+        (Compare-Object ($nativeBundles + $catalog.plugins.name) $doc.dsh.profile.bundles -CaseSensitive)) { throw 'Installed bundles differ from the public inventory' }
     Assert-CompressionActive
     foreach ($item in Get-ChildItem "$Kit\bundles" -Filter '*.tgz') {
         $package = (& tar.exe -xOzf $item.FullName package/package.json | Out-String) | ConvertFrom-Json
@@ -284,6 +300,7 @@ try {
         }
         $expected = @($before.dsh.profile.bundles)
         if ($added) { $expected += $compression }
+        if ($addMemo) { $expected += $memo }
         if ((Compare-Object $expected $doc.dsh.profile.bundles) -or $config -cne $selection) { throw 'Prior choices changed' }
         Write-Host "PASS: added Compaction=$added, replacements=[$($changed.Keys -join ', ')], recovery archives, original selection and patch retained"
     } elseif ($Upgrade) {
@@ -332,6 +349,11 @@ try {
         # Roll back just the changed packages in the disposable profile. Retain post-upgrade edits.
         [IO.File]::AppendAllText($patch, "`n# user edit since upgrade`n")
         $edited = (Get-FileHash -LiteralPath $patch).Hash
+        if ($addMemo) {
+            if ($env:DSH_HOME -cne $root -or $env:DSH_PROFILE_DIR -cne $dir) { throw 'Fixture escaped' }
+            & $cli plugin --profile desktop remove --config.ignore-scripts=true $memo
+            if ($LASTEXITCODE) { throw 'Memo rollback failed' }
+        }
         if ($added) {
             if ($env:DSH_HOME -cne $root -or $env:DSH_PROFILE_DIR -cne $dir) { throw 'Fixture escaped' }
             # pnpm 11's remove rejects the add-only --ignore-scripts flag; pass the config explicitly.
@@ -353,6 +375,7 @@ try {
             Write-Host "PASS: native rollback to $name@$($pkg.version)"
         }
         $restored = [IO.File]::ReadAllText($manifest) | ConvertFrom-Json
+        if ($addMemo -and $restored.dependencies.PSObject.Properties[$memo]) { throw 'New memo dependency left behind' }
         if ($added -and $restored.dependencies.PSObject.Properties[$compression]) { throw 'New compaction dependency left behind' }
         foreach ($dep in $before.dependencies.PSObject.Properties) {
             if ($restored.dependencies.($dep.Name) -cne $dep.Value) { throw "Rollback dependency mismatch: $($dep.Name)" }
@@ -360,8 +383,10 @@ try {
         if ((Compare-Object $before.dsh.profile.bundles $restored.dsh.profile.bundles) -or (Get-FileHash -LiteralPath $patch).Hash -cne $edited) { throw 'Rollback changed user selections' }
         Assert-OfficePolicy
         $afterRollback = Get-OnlinePlan
-        if (-not $afterRollback.paths.Count -or '@local/dsh-harness-enhanced:other-version' -cnotin $afterRollback.audit -or
-            'dsh-subscriptions-enhanced:other-version' -cnotin $afterRollback.audit) { throw 'Policy marker incorrectly reported rolled-back code as current' }
+        if (-not $afterRollback.paths.Count -or ($addMemo -and "${memo}:missing" -cnotin $afterRollback.audit)) { throw 'Rollback not detected' }
+        foreach ($name in $restore.Keys) {
+            if ("${name}:other-version" -cnotin $afterRollback.audit) { throw "Rolled-back code reported as current: $name" }
+        }
         Write-Host 'PASS: rollback retained prior dependencies, selection and subsequent settings'
     }
     if ($LiveBrowser) {

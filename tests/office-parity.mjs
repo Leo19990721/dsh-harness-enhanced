@@ -16,17 +16,18 @@ assert.equal(process.argv.length, 3, 'Usage: node tests/office-parity.mjs <trust
 const kit = resolve(process.argv[2]);
 const files = (await readdir(join(kit, 'bundles'))).filter(f => f.endsWith('.tgz'));
 const main = '@local/dsh-harness-enhanced', backend = '@local/dsh-harness-compaction';
-// Independent of the packer's list: dropping a split component from both the
-// installer and its generated manifest must fail the release check.
-const required = [main, backend, 'dsh-subscriptions-enhanced', '@local/dsh-toolbox-enhanced',
-  'dsh-toolbox-ui', 'dshmarket', 'dsh-windows-mcp'];
 const json = async file => JSON.parse(await readFile(file, 'utf8'));
+const catalog = await json(join(tests,'../docs/office-capabilities.json'));
+assert.deepEqual(await json(join(kit,'office-capabilities.json')),catalog);
+const required = catalog.plugins.map(p=>p.name);
+assert.equal(new Set(required).size,required.length);
 const manifest = await json(join(kit, 'office-manifest.json')).catch(error => {
   if (error.code !== 'ENOENT') throw error;
   const missing = files.some(file => file.startsWith('local-dsh-harness-compaction-')) ? '' : `; missing ${backend}`;
   throw Error(`Missing office-manifest.json${missing}`);
 });
 const { plugins } = manifest;
+assert.deepEqual(manifest.capabilities,catalog);
 assert.deepEqual(plugins.map(p => p.name).sort(), required.sort(), 'Office capability set differs from the common bundles');
 assert.deepEqual(plugins.map(p => p.asset).sort(), files.sort(), 'The manifest must cover exactly the shipped archives');
 console.log(`${manifest.tag}: ${plugins.map(p => `${p.name}@${p.version}`).join(', ')}`);
@@ -49,6 +50,7 @@ function run(script, arg, names = [], environment = env) {
 }
 
 try {
+  await copyFile(join(kit,'office-capabilities.json'),join(root,'office-capabilities.json'));
   for (const { name, asset, version, sha256 } of plugins) {
     const file = join(kit, 'bundles', asset);
     assert.equal(createHash('sha256').update(await readFile(file)).digest('hex'), sha256, `Bad digest: ${asset}`);

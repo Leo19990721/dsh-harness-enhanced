@@ -7,7 +7,7 @@ Stages Windows Desktop bundles. The default profile is office.
 Open Desktop once and fully quit it from the tray before using -Install.
 Keep the .tgz files in the DSH home's plugin-packages directory for future updates.
 .PARAMETER PlanOnline
-Verify and stage office upgrades. New Compaction gets a separate batch. Prints one OFFICE_PLAN JSON line.
+Verify and stage office upgrades. New Compaction and Memo get separate batches. Prints one OFFICE_PLAN JSON line.
 No CLI, profile writes or installation. Do not submit paths while policyRequired is true.
 .PARAMETER CompactionActive
 Use only after verifying the live harness-compaction row. Required to replace an embedded backend.
@@ -43,11 +43,11 @@ $requiredCommunity = @()
 $bundles = @(
     @{
         Repo = 'dsh-harness-enhanced'
-        Version = '0.1.65'
-        Asset = 'local-dsh-harness-enhanced-0.1.65.tgz'
+        Version = '0.1.66'
+        Asset = 'local-dsh-harness-enhanced-0.1.66.tgz'
         Name = '@local/dsh-harness-enhanced'
-        ExpectedSize = 265543
-        ExpectedHash = 'd68e023fd63313137c3674c2bcca8029b4a07addce18d21ba7de6838dce4649a'
+        ExpectedSize = 265968
+        ExpectedHash = '8688f57508a86ba6bd9a949eb7e3ca3e6d5dde0a5b5eb94b975461f7dd133473'
     }
     @{
         Repo = 'dsh-toolbox-enhanced'
@@ -81,7 +81,17 @@ $bundles = @(
         ExpectedSize = 21172
         ExpectedHash = '0dd0304d07d93df6e128306896a5a0374b60201909750cd2e2fb201c5fec4825'
     }
+    @{
+        Repo = 'dsh-harness-enhanced'
+        TagPrefix = 'memo-v'
+        Version = '1.5.1'
+        Asset = 'dsh-session-memo-1.5.1.tgz'
+        Name = '@dsh-local/view-e2ff5d59-9551-4521-add2-dac37b57e782'
+        ExpectedSize = 79508
+        ExpectedHash = '982788430c0e389a917dd6bd2752c4c93edf5af05ecb5a0a7777fce3a99e97d4'
+    }
 )
+$memoName = ($bundles | Where-Object TagPrefix -ceq 'memo-v').Name
 $compactionName = '@local/dsh-harness-compaction'
 $harnessName = '@local/dsh-harness-enhanced'
 
@@ -90,6 +100,7 @@ $owner = 'Leo19990721'
 # Known prior media, not inferred from the profile. Old Toolbox Enhanced, Windows MCP and subscription
 # archives are identified by digest for in-place upgrades but never redistributed.
 $knownReleases = @{
+    'local-dsh-harness-enhanced-0.1.65.tgz' = @(265543, 'd68e023fd63313137c3674c2bcca8029b4a07addce18d21ba7de6838dce4649a')
     'local-dsh-harness-enhanced-0.1.64.tgz' = @(262914, '7ec48646069617a3982a3422fe6c1e0425ab6f96a17bbfbc048f4d2dfdef110e')
     'dsh-toolbox-enhanced-0.1.16.tgz' = @(48281, '4e42ca520258767980f01859c6ea0192e644d026c6d188b1e317a53e0eb43428')
     'dsh-windows-mcp-0.2.24.tgz' = @(121589, '633bc66db6f0e90a155647f662cf0274285f21362a8a5ffbb90818fc1d2231d4')
@@ -143,7 +154,7 @@ function Invoke-ReleaseRequest([hashtable]$Request, [switch]$Json) {
 }
 
 function Get-ReleaseAsset([hashtable]$Bundle) {
-    $tag = 'v' + $Bundle.Version
+    $tag = if ($Bundle.TagPrefix) { $Bundle.TagPrefix + $Bundle.Version } else { 'v' + $Bundle.Version }
     $api = "https://api.github.com/repos/$owner/$($Bundle.Repo)/releases/tags/$tag"
     $headers = @{ Accept = 'application/vnd.github+json'; 'X-GitHub-Api-Version' = '2022-11-28' }
     $release = Invoke-ReleaseRequest @{ Uri = $api; Headers = $headers; MaximumRedirection = 0; TimeoutSec = 30 } -Json
@@ -468,7 +479,7 @@ $marketRelease = @{
 }
 #region PersonalProfile
 if ($Profile -eq 'full') {
-    $bundles = @($bundles | Where-Object Name -cne $compactionName)
+    $bundles = @($bundles | Where-Object { $_.Name -cnotin $compactionName,$memoName })
     $community += 'ds-harness-remote'
     $requiredCommunity += 'dsh-toolbox-ui','ds-harness-remote'
     $bundles += @{
@@ -492,6 +503,23 @@ if ($Profile -eq 'full') {
 }
 #endregion PersonalProfile
 $communityReleases = @{ 'dsh-toolbox-ui' = $toolboxUiRelease; 'dshmarket' = $marketRelease }
+$officeKitLock = ''
+if ($Profile -eq 'office') {
+    $pins = @($bundles) + @($communityReleases.Values)
+    $catalog = Get-OfficeCapabilities $PSScriptRoot $pins
+    if ($officeKitLock) {
+        $inventory = Join-Path $PSScriptRoot 'office-manifest.json'
+        if ((Get-FileHash -LiteralPath $inventory).Hash -cne $officeKitLock) { throw '办公包清单损坏，请重新核对介质。' }
+        $locked = Read-PluginJson $inventory
+        if (($locked.capabilities | ConvertTo-Json -Depth 10) -cne ($catalog | ConvertTo-Json -Depth 10) -or
+            $locked.plugins.Count -ne $pins.Count) { throw '办公包功能清单不一致，请重新核对介质。' }
+        foreach ($pin in $pins) {
+            $row = @($locked.plugins | Where-Object { $_.name -ceq $pin.Name })
+            if ($row.Count -ne 1 -or $row[0].version -cne $pin.Version -or $row[0].asset -cne $pin.Asset -or
+                $row[0].sha256 -cne $pin.ExpectedHash) { throw "办公包安装项与清单不符：$($pin.Name)" }
+        }
+    }
+}
 
 function Test-PublicCommunity([hashtable]$State) {
     $version = $State.Installed.version
@@ -584,6 +612,17 @@ function Get-PluginPlan([object]$Manifest) {
         }
         try {
             $state = Get-ProfilePlugin $Manifest $bundle.Name
+            if ($bundle.Name -ceq $memoName) {
+                if ($state.Spec -and ($state.Spec -notmatch '^file:.+\.tgz$' -or $state.Temporary)) {
+                    $unresolved += "${memoName}：保留原开发链接或自定义来源，不重复安装备忘录。"
+                    continue
+                }
+                $choice = Invoke-DesktopPatch -Action CheckMemo -DesktopRoot $desktopRoot -Path $patch -HomePatchPath (Join-Path $dshHome 'cordis.patch.yml') -Provider @{name=$memoName}
+                if ($choice -cne 'clear') {
+                    $unresolved += "${memoName}：保留已停用、自定义或无法核实的备忘录入口，不重复安装。"
+                    continue
+                }
+            }
             if ($bundle.Name -ceq $harnessName -and $row -ceq 'legacy-reference' -and -not $state.Broken) { continue }
             if ($bundle.Name -ceq $compactionName -and $row -cne 'clear') {
                 $unresolved += "${compactionName}：保留已停用、自定义或无法核实的压缩配置，请核对实际运行状态。"
@@ -752,7 +791,8 @@ function Prepare-OfficeItems([hashtable]$Plan) {
     foreach ($item in ($Plan.Packages | Sort-Object { if ($_.Bundle.Name -ceq $compactionName) { -2 } elseif ($_.Bundle.Name -ceq 'dsh-toolbox-ui') { -1 } elseif ($_.Bundle.Name -ceq $harnessName) { 1 } else { 0 } })) {
         $name = $item.Bundle.Name
         $newCompaction = $name -ceq $compactionName -and -not $item.State.Spec
-        if ($PlanOnline -and -not $newCompaction -and ($item.Recovery -or -not $item.State.Installed -or -not $item.State.Enabled -or
+        $newMemo = $name -ceq $memoName -and -not $item.State.Spec
+        if ($PlanOnline -and -not ($newCompaction -or $newMemo) -and ($item.Recovery -or -not $item.State.Installed -or -not $item.State.Enabled -or
             $item.State.Temporary -or $item.State.Broken -or (Compare-BundleVersion $item.State.Installed.version $item.Bundle.Version) -ge 0)) {
             $repair += $name
             continue
@@ -789,6 +829,9 @@ function Prepare-OfficeItems([hashtable]$Plan) {
             if ($PlanOnline -and $name -ceq $compactionName) {
                 $Plan.Phase = 'install-compaction'
                 $Plan.EnableNew = $newCompaction
+            } elseif ($PlanOnline -and $newMemo -and $Plan.Phase -ne 'install-compaction') {
+                $Plan.Phase = 'install-memo'
+                $Plan.EnableNew = $true
             }
         } catch { $Plan.Unresolved += "${name}：$($_.Exception.Message)" }
     }
@@ -908,6 +951,8 @@ function Invoke-OfficeInstallation {
         if (-not $blockedBy.Count) {
             if ($plan.Phase -eq 'install-compaction') {
                 $paths = @($plan.Packages | Where-Object { $_.Bundle.Name -ceq $compactionName } | ForEach-Object Path)
+            } elseif ($plan.Phase -eq 'install-memo') {
+                $paths = @($plan.Packages | Where-Object { $_.Bundle.Name -ceq $memoName } | ForEach-Object Path)
             } else { $paths = $prepared }
         }
         Write-Output ('OFFICE_PLAN=' + (@{ phase = $plan.Phase; paths = $paths; prepared = $prepared; blockedBy = $blockedBy; enabled = ($plan.EnableNew -and $paths.Count -gt 0); preserved = $plan.Unresolved; repair = $plan.Repair; restore = $restoreNames; audit = $issues; policyRequired = $policyRequired } | ConvertTo-Json -Compress))

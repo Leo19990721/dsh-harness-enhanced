@@ -67,11 +67,11 @@ $bundles = @(
     }
     @{
         Repo = 'dsh-plugin-subscriptions-enhanced'
-        Version = '0.4.58'
-        Asset = 'dsh-subscriptions-enhanced-0.4.58.tgz'
+        Version = '0.4.59'
+        Asset = 'dsh-subscriptions-enhanced-0.4.59.tgz'
         Name = 'dsh-subscriptions-enhanced'
-        ExpectedSize = 393834
-        ExpectedHash = 'bcd956b623207030e76f57226d2e1ff5d17841074bbfe3b39aae057212d0f7ec'
+        ExpectedSize = 396310
+        ExpectedHash = '9ddadf3ba070d5d15de8c6df1631c60f0d7612213bcd4272d02ad3ba2a65f65c'
     }
     @{
         Repo = 'dsh-harness-enhanced'
@@ -105,6 +105,7 @@ $knownReleases = @{
     'local-dsh-harness-enhanced-0.1.64.tgz' = @(262914, '7ec48646069617a3982a3422fe6c1e0425ab6f96a17bbfbc048f4d2dfdef110e')
     'dsh-toolbox-enhanced-0.1.16.tgz' = @(48281, '4e42ca520258767980f01859c6ea0192e644d026c6d188b1e317a53e0eb43428')
     'dsh-windows-mcp-0.2.24.tgz' = @(121589, '633bc66db6f0e90a155647f662cf0274285f21362a8a5ffbb90818fc1d2231d4')
+    'dsh-subscriptions-enhanced-0.4.58.tgz' = @(393834, 'bcd956b623207030e76f57226d2e1ff5d17841074bbfe3b39aae057212d0f7ec')
     # 0.1.64-r2 was an unpublished candidate. Only recognize its exact subscription archive.
     'dsh-subscriptions-enhanced-0.4.57.tgz' = @(394114, '1a1f2116c58fee4f3ad9c9591214739388862628f36a828b7bb4d304bea8474e')
     'dsh-subscriptions-enhanced-0.4.56.tgz' = @(393639, '99a298d2100e633bcd798fa016426fe71be3f5272deddf93d4c2fdccbc97cf47')

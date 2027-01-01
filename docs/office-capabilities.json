@@ -2,14 +2,18 @@
   "plugins": [
     {
       "name": "dsh-subscriptions-enhanced",
-      "version": "0.4.58",
+      "version": "0.4.59",
       "features": [
         "订阅用量与重置时间",
         "支持快速档的 Codex 调速及 /fast",
-        "订阅模型选择"
+        "订阅模型选择",
+        "Codex 会话独立上下文 /window"
       ],
       "entries": [
         "llm-subscriptions-enhanced"
+      ],
+      "tools": [
+        "codex_session_window"
       ],
       "slots": [
         {

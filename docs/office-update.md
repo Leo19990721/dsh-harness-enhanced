@@ -9,7 +9,7 @@
 ## 先检查，再选一条路径
 
 1. 确认是 Windows Desktop 办公环境，独立同步环境沿用其原维护方式。核对原生插件管理器、各包启用选择和实际运行状态、未完成的批次和本机模型目录。有未结操作先查原回执。**按本机实际能力逐项处理**：主程序版本不同照常检查，较新插件保留并验证可用性；只跳过手动停用、来源不明或无法升级的包及其直接依赖项。保留审批、权限、账号和个人选择，不升级主程序或添加版本豁免。不要输出账号、密钥、代理、历史聊天或配置全文。
-2. 助手自行下载 [办公介质](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/office-0.1.67-r1/dsh-office-0.1.67-r1.zip) 和[同版校验文件](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/office-0.1.67-r1/dsh-office-0.1.67-r1.zip.sha256)。核对仓库 `Leo19990721/dsh-harness-enhanced` 该版本 Release 中同名资产的 SHA-256、大小及校验文件；校验不通过停下，不执行。通过后完整解压到本机新建的独立目录，勿覆盖旧文件。不需要克隆仓库、全局 Node、登录 GitHub 或手工寻找版本。网络中断仅有限重试读取，可复用校验通过的同版介质。不可放宽 TLS、代理或权限设置。
+2. 助手自行下载 [办公介质](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/office-0.1.67-r2/dsh-office-0.1.67-r2.zip) 和[同版校验文件](https://github.com/Leo19990721/dsh-harness-enhanced/releases/download/office-0.1.67-r2/dsh-office-0.1.67-r2.zip.sha256)。核对仓库 `Leo19990721/dsh-harness-enhanced` 该版本 Release 中同名资产的 SHA-256、大小及校验文件；校验不通过停下，不执行。通过后完整解压到本机新建的独立目录，勿覆盖旧文件。不需要克隆仓库、全局 Node、登录 GitHub 或手工寻找版本。网络中断仅有限重试读取，可复用校验通过的同版介质。不可放宽 TLS、代理或权限设置。
 3. 下面的脚本用 Windows PowerShell 5.1 `-NoProfile -File` 在解压目录分别运行，子进程 `PSModulePath` 只用系统 WindowsPowerShell 模块目录。不要把命令行传给用户自行拼装。以本机 `DSH_HOME` 为准，不指到其他电脑或账户。先运行 `install-plugins.ps1 -Profile office -PlanOnline`。只校验和暂存，**不加 `-Install`**。待升级归档在本机的 `plugin-packages`，不要删。
 
 ## 已装环境优先在线
@@ -31,7 +31,9 @@
 | `verify-compaction` | 旧主包仍有内嵌压缩，先保留它。核实独立包 `@local/dsh-harness-compaction` 版本、来源、选中状态，且原生 `list_plugins` 中同模块 `harness-compaction` 启用、`fiberPhase` 为 `active`，无未结批次，才可加 `-CompactionActive` 重新规划。未确认时仅处理独立项。 |
 | `update` | 执行本轮其余升级，`enabled: false` 保留原选择。核对主包最后，完成后重新自检。 |
 
-从 `0.1.66-r1` 升级到 `0.1.67-r1`：标准安装只更新 Harness Enhanced 主包，新增第三方插件漏载诊断和单独重开 Desktop 的动作。其余七个插件及已有选择保持不变。`recovery` 保留已验真的 `0.1.66` 主包；只回退此次更新会失去这两项新增能力。
+从 `0.1.67-r1` 升级到 `0.1.67-r2`：标准安装只更新订阅增强到 `0.4.59`。直接选择 Codex 后，可用 `/window` 查询本会话的上下文窗口，助手可用 `codex_session_window` 查询或按本人要求调整。其余七个插件及已有选择保持不变。回退时核对本机原 `0.4.58` 归档，只回退订阅增强；旧版没有会话独立窗口功能。
+
+从 `0.1.66-r1` 升级还会更新 Harness Enhanced 主包，新增第三方插件漏载诊断和单独重开 Desktop 的动作。`recovery` 保留已验真的 `0.1.66` 主包；回退主包会失去这两项新增能力。
 
 从 `0.1.65-r1` 或更早版本升级，还会补会话备忘录 `1.5.1`、[功能清单](office-capabilities.json)、现场快照比对和压缩失败后的文字取回入口。新装备忘录先单独启用，批次结清后重新规划主包更新。已有 `link:` 开发版本、未知来源、手停或定制项保留，勿安装第二个入口。撤回首次新增的备忘录须经本人同意，仅停用该包，保留笔记、附件及客户端站点数据。
 
@@ -54,7 +56,7 @@ Gemini 在标准模式直接选择。旧版专属预设已移除；若历史会�
 
 没有在途操作（包括已结清前一批）且确需修复时，给出已验真目录和 `setup-office.cmd` 的本机链接。请本人保存工作、从托盘退出 Desktop 后双击一次，再重开。返回 2 核对保留项；1 核实失败步骤及已完成动作。旧内嵌版按上表先验收独立压缩；若没有在线升级工具，确认通过后再退出，用 `install-plugins.ps1 -Profile office -Install -CompactionActive` 续迁。文件变化先查清是否为定制，不能把重跑同版本当成自动修复。首次部署详见[办公电脑安装手册](office-setup.md)。
 
-从 [0.1.64-r1](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/office-0.1.64-r1) 升级还需更新订阅增强到 `0.4.58`、桌控到 `0.2.25`、工具箱增强到 `0.1.17`，补独立压缩 `0.1.49`。恢复无 Remote 时的订阅额度与调速；更新办公规则和自检。回退新增的独立压缩时，先确认原来未装且没有后续依赖或用户定制，经本人同意仅停用该包；正常重开后核对原生或原内嵌后端。
+从 [0.1.64-r1](https://github.com/Leo19990721/dsh-harness-enhanced/releases/tag/office-0.1.64-r1) 升级还需更新桌控到 `0.2.25`、工具箱增强到 `0.1.17`，补独立压缩 `0.1.49`。恢复无 Remote 时的订阅额度与调速；更新办公规则和自检。回退新增的独立压缩时，先确认原来未装且没有后续依赖或用户定制，经本人同意仅停用该包；正常重开后核对原生或原内嵌后端。
 
 工具箱 `dsh-toolbox-ui` 更新到 `2.5.0`，保留 `2.4.3` 回退介质。市场 `dshmarket 1.89.3` 保持不变。本机原生检查拒绝工具箱新版时，保留可用版本；缺失或更早的版本可使用经校验且通过本机检查的 `2.4.2`。不降级，不覆盖手动停用、加载模式、分组或工具选择。
 

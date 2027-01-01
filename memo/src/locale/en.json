@@ -1,0 +1,36 @@
+{
+  "meta": {
+    "title": "Session notes",
+    "description": "Right-click a draft image to move it to this session’s notes. Paste or drop files and hover to preview. Notes are stored locally and removed when you clear site data."
+  },
+  "ui": {
+    "title": "Notes",
+    "hint": "Write a note or paste files…",
+    "local": "Autosaves locally",
+    "saved": "Saved",
+    "remove": "Remove attachment",
+    "saveAs": "Save as…",
+    "fileError": "Could not save the attachment. Check local storage and try again.",
+    "toMemo": "Move to notes",
+    "moveFailed": "Could not move the image. Check the original image and local storage.",
+    "draftChanged": "Image saved to notes. Check your draft.",
+    "rename": "Edit link text",
+    "confirm": "Save",
+    "cancel": "Cancel",
+    "saving": "Saving…",
+    "image": "Image",
+    "file": "File",
+    "readFiles": "Could not load attachments. Reopen the panel.",
+    "changed": "Selection changed. Select the text again.",
+    "undo": "Undo",
+    "redo": "Redo",
+    "cut": "Cut",
+    "copySelection": "Copy",
+    "paste": "Paste",
+    "selectAll": "Select all",
+    "editError": "Action unavailable. Use the keyboard shortcut.",
+    "loadError": "Couldn’t load your notes.",
+    "saveError": "Save failed. Copy your notes to keep them.",
+    "retry": "Retry"
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "name": "@dsh-local/view-e2ff5d59-9551-4521-add2-dac37b57e782",
+  "version": "1.5.1",
+  "description": "Local session notes with inline previews and single-image moves from the composer.",
+  "type": "module",
+  "private": true,
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["index.js", "client.js", "cordis.patch.yml", "locale/*.json", "icon.svg"],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-session-panel", "@deepseek-ai/dsh-client-ui-context-menu", "@deepseek-ai/dsh-api-session-controller", "@deepseek-ai/dsh-client-ui-conversation"]
+    }
+  }
+}

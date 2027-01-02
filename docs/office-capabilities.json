@@ -142,20 +142,28 @@
     },
     {
       "name": "dsh-toolbox-ui",
-      "version": "2.5.0",
+      "version": "2.6.0",
       "features": [
-        "工具检索与按需加载"
+        "工具检索与按需加载",
+        "会话调用记录"
       ],
       "entries": [
         "mcp-manager-ui"
       ],
       "tools": [
         "tool_search"
+      ],
+      "slots": [
+        {
+          "name": "conversation.input.left",
+          "id": "call-log",
+          "feature": "调用记录"
+        }
       ]
     },
     {
       "name": "dshmarket",
-      "version": "1.89.3",
+      "version": "1.89.4",
       "features": [
         "插件市场与技能搜索"
       ],

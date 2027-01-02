@@ -348,7 +348,8 @@ function Invoke-DesktopPatch { param($DesktopRoot,$Path,$Action,$BundleManifest)
             $env:NODE_USE_SYSTEM_CA = '1'
             & $oldCli plugin --profile desktop add --ignore-scripts 'dshmarket@1.88.0' '--registry=https://registry.npmjs.org'
             Assert ($LASTEXITCODE -eq 0) 'Old Desktop could not install public Marketplace 1.88.0'
-            Copy-Item -LiteralPath (Join-Path $PublishedPackages 'dshmarket-1.89.3.tgz') -Destination $media
+            $marketVersion = (([IO.File]::ReadAllText($catalog) | ConvertFrom-Json).plugins | Where-Object name -ceq 'dshmarket').version
+            Copy-Item -LiteralPath (Join-Path $PublishedPackages "dshmarket-$marketVersion.tgz") -Destination $media
             $savedMarket = Get-Content -LiteralPath $manifestFile -Raw -Encoding UTF8 | ConvertFrom-Json
             $savedMarket.dsh.profile.bundles = @($savedMarket.dsh.profile.bundles | Where-Object { $_ -ne 'dshmarket' })
             Write-TestText $manifestFile ($savedMarket | ConvertTo-Json -Depth 8)
@@ -401,8 +402,8 @@ function Invoke-DesktopPatch { param($DesktopRoot,$Path,$Action,$BundleManifest)
         }
         if ($PreviousDesktopInstallDir) {
             $market = Get-Content -LiteralPath (Join-Path $profile 'node_modules\dshmarket\package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-            Assert ($market.version -eq '1.89.3') 'New Desktop did not upgrade Marketplace 1.88.0 to 1.89.3'
-            Write-Host 'PASS: real public Marketplace 1.88.0 to 1.89.3 on new Desktop; disabled/custom installs preserved'
+            Assert ($market.version -eq $marketVersion) "New Desktop did not upgrade Marketplace 1.88.0 to $marketVersion"
+            Write-Host "PASS: real public Marketplace 1.88.0 to $marketVersion on new Desktop; disabled/custom installs preserved"
         }
         $toolbox = Get-Content -LiteralPath (Join-Path $profile 'node_modules\@local\dsh-toolbox-enhanced\package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
         Assert ($toolbox.version -eq $toolboxVersion) 'Native CLI did not install the real Toolbox archive'

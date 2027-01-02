@@ -100,6 +100,8 @@ $owner = 'Leo19990721'
 # Known prior media, not inferred from the profile. Old Toolbox Enhanced, Windows MCP and subscription
 # archives are identified by digest for in-place upgrades but never redistributed.
 $knownReleases = @{
+    'dsh-toolbox-ui-2.5.0.tgz' = @(1096954, 'a93ed4fa8d9ff114d47f4037a83401c2a88acb45ab5080baec0ceb166c05818c')
+    'dshmarket-1.89.3.tgz' = @(1389491, 'b6cc0f34bc0ee68d0bc629665f90c8b929d161a415c7b32fb7ebe24df236e60a')
     'local-dsh-harness-enhanced-0.1.66.tgz' = @(265968, '8688f57508a86ba6bd9a949eb7e3ca3e6d5dde0a5b5eb94b975461f7dd133473')
     'local-dsh-harness-enhanced-0.1.65.tgz' = @(265543, 'd68e023fd63313137c3674c2bcca8029b4a07addce18d21ba7de6838dce4649a')
     'local-dsh-harness-enhanced-0.1.64.tgz' = @(262914, '7ec48646069617a3982a3422fe6c1e0425ab6f96a17bbfbc048f4d2dfdef110e')
@@ -459,6 +461,8 @@ function Restore-LockedRelease([hashtable]$Recovery, [hashtable]$State) {
 
 # Only known public npm archives may be migrated, including prior office kits.
 $communityIntegrity = @{
+    'dsh-toolbox-ui@2.5.0' = 'sha512-8gpkOt0zZNrJzmQM6GRzkkRXB8eq6WjP0xhGOXPRH+sy0FDy6hgJ0Ulm/C0IT/cqxKWaSlkQh/u447TK5hC3MA=='
+    'dshmarket@1.89.3' = 'sha512-Hn9decDrhXv57yDbaHkxjAlj1LcBUu7iIiWJMy9TKtqyTl3z6QGp+bxjaFP+qwfTn5zOY/fJtlXGCLiysZ/3eA=='
     'dsh-toolbox-ui@2.4.3' = 'sha512-WhHtBYvLxSd48SxtJkgmGFC0H35+DI80bcmQ2f4eimeIFwslD4/pjNgZX42g25iSrNuRKpK8svZkxfxQhCKNJA=='
     'dsh-toolbox-ui@2.4.2' = 'sha512-cLJ/OXkSK3QLUTFZP4/tY+vuJH1h7jjCF6iTZO6xlVKgP3waqlswUjWLeGX8GcWqGRMLc6ujRU6kKLLutiClJg=='
     'dsh-toolbox-ui@2.0.5' = 'sha512-Fnnaqg0s57Z6m4lfp95H8GkoS12kDvoLMNZlCgeDuYc+Lahah7jcKJGCHjAQBsM18cCm7Hff7By8Uz20SBKt3w=='
@@ -469,15 +473,15 @@ $communityIntegrity = @{
     'dsh-toolbox-ui@1.16.1' = 'sha512-2G0AzY/04+yA5qhe1HaYwJoh8rVO9/UBt1751+vs2T+6a30oT7/8I1vD0wnKacvobKdLL55gd3ogbchE0mcNAA=='
 }
 $toolboxUiRelease = @{
-    Name = 'dsh-toolbox-ui'; Version = '2.5.0'; Asset = 'dsh-toolbox-ui-2.5.0.tgz'
-    RegistryUrl = 'https://registry.npmjs.org/dsh-toolbox-ui/-/dsh-toolbox-ui-2.5.0.tgz'
-    ExpectedSize = 1096954; ExpectedHash = 'a93ed4fa8d9ff114d47f4037a83401c2a88acb45ab5080baec0ceb166c05818c'
+    Name = 'dsh-toolbox-ui'; Version = '2.6.0'; Asset = 'dsh-toolbox-ui-2.6.0.tgz'
+    RegistryUrl = 'https://registry.npmjs.org/dsh-toolbox-ui/-/dsh-toolbox-ui-2.6.0.tgz'
+    ExpectedSize = 1150193; ExpectedHash = '7c5952bd44410105bac85dfb169a4ecdcb7a947d88722551fd5e088c3c549790'
     FallbackVersion = '2.4.2'
 }
 $marketRelease = @{
-    Name = 'dshmarket'; Version = '1.89.3'; Asset = 'dshmarket-1.89.3.tgz'
-    RegistryUrl = 'https://registry.npmjs.org/dshmarket/-/dshmarket-1.89.3.tgz'
-    ExpectedSize = 1389491; ExpectedHash = 'b6cc0f34bc0ee68d0bc629665f90c8b929d161a415c7b32fb7ebe24df236e60a'
+    Name = 'dshmarket'; Version = '1.89.4'; Asset = 'dshmarket-1.89.4.tgz'
+    RegistryUrl = 'https://registry.npmjs.org/dshmarket/-/dshmarket-1.89.4.tgz'
+    ExpectedSize = 1391881; ExpectedHash = '3dd61bcfe2f2be5f98792e59986d5ff1dee27c62fe380ce033152e09a37f00d7'
 }
 #region PersonalProfile
 if ($Profile -eq 'full') {
